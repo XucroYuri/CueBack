@@ -14,6 +14,19 @@
     <section aria-labelledby="personal-heading">
       <h2 id="personal-heading">个人媒体库</h2>
       <p>选择这台电脑上的影视目录，查找并播放片段。</p>
+      <div id="model-panel" class="model-panel" data-state="loading" aria-labelledby="model-heading">
+        <div class="model-heading">
+          <span id="model-indicator" class="model-indicator" aria-hidden="true"></span>
+          <strong id="model-heading">语义检索模型</strong>
+          <span id="model-badge" class="model-badge">读取中</span>
+        </div>
+        <p id="model-status" class="model-status" role="status" aria-live="polite">正在读取模型绑定…</p>
+        <code id="model-path" class="model-path" hidden></code>
+        <div class="model-actions">
+          <button id="choose-model" type="button" disabled>选择 .litertlm 模型</button>
+          <button id="clear-model" class="quiet" type="button" disabled>清除绑定</button>
+        </div>
+      </div>
       <button id="personal" class="primary" type="button">打开个人媒体库</button>
       <p id="personal-status" class="status" role="status"></p>
     </section>

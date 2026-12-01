@@ -1,9 +1,12 @@
 use command_group::{CommandGroup, GroupChild};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::env;
-use std::io::{self, BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
@@ -12,14 +15,87 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 const START_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_HELLO: usize = 8192;
+const MODEL_SETTINGS_FILE: &str = "launcher.json";
+const MODEL_SETTINGS_VERSION: u8 = 1;
+const MAX_MODEL_SETTINGS: u64 = 16 * 1024;
 const HELLO_ERROR: &str =
     "个人助手未返回有效的本机启动链接。请检查 FFmpeg、ffprobe 和已配置的模型文件。";
+
+static NEXT_SETTINGS_TEMP: AtomicU64 = AtomicU64::new(0);
 
 type Startup = oneshot::Receiver<Result<Url, String>>;
 
 #[derive(Deserialize)]
 struct Hello {
     url: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct DesktopSettings {
+    version: u8,
+    #[serde(default)]
+    model: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelState {
+    Unset,
+    Ready,
+    Missing,
+    Invalid,
+    Error,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelStatus {
+    pub state: ModelState,
+    pub path: Option<String>,
+    pub file_name: Option<String>,
+    pub message: String,
+}
+
+impl ModelStatus {
+    fn unset() -> Self {
+        Self {
+            state: ModelState::Unset,
+            path: None,
+            file_name: None,
+            message: "未绑定语义模型。仍可检索片名与字幕；CueBack 不会自动下载模型。".into(),
+        }
+    }
+
+    fn ready(path: &Path) -> Self {
+        Self {
+            state: ModelState::Ready,
+            path: path.to_str().map(str::to_owned),
+            file_name: path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+            message: "模型已绑定，打开个人媒体库时加载。".into(),
+        }
+    }
+
+    fn problem(state: ModelState, path: &Path, message: String) -> Self {
+        Self {
+            state,
+            path: Some(path.to_string_lossy().into_owned()),
+            file_name: path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+            message,
+        }
+    }
+
+    fn config_error() -> Self {
+        Self {
+            state: ModelState::Error,
+            path: None,
+            file_name: None,
+            message: "模型绑定配置无法读取。请重新选择模型或清除绑定。".into(),
+        }
+    }
 }
 
 fn launch_url(line: &[u8]) -> Result<Url, String> {
@@ -104,6 +180,249 @@ fn program(app: &AppHandle) -> Result<Command, String> {
     Err("安装包缺少个人助手，请重新安装 CueBack。".into())
 }
 
+fn settings_path(directory: &Path) -> PathBuf {
+    directory.join(MODEL_SETTINGS_FILE)
+}
+
+fn read_settings(directory: &Path) -> Result<Option<DesktopSettings>, String> {
+    let path = settings_path(directory);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("无法读取模型绑定配置。{error}")),
+    };
+    if !metadata.file_type().is_file() {
+        return Err("模型绑定配置不是普通文件。".into());
+    }
+    if metadata.len() > MAX_MODEL_SETTINGS {
+        return Err("模型绑定配置超出允许大小。".into());
+    }
+    let data = fs::read(&path).map_err(|error| format!("无法读取模型绑定配置。{error}"))?;
+    if data.len() as u64 > MAX_MODEL_SETTINGS {
+        return Err("模型绑定配置超出允许大小。".into());
+    }
+    let settings: DesktopSettings =
+        serde_json::from_slice(&data).map_err(|_| "模型绑定配置格式无效。".to_owned())?;
+    if settings.version != MODEL_SETTINGS_VERSION {
+        return Err("模型绑定配置版本不受支持。".into());
+    }
+    Ok(Some(settings))
+}
+
+fn inspect_model_path(path: &Path) -> Result<PathBuf, ModelStatus> {
+    let extension_ok = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("litertlm"));
+    if !path.is_absolute() || !extension_ok {
+        return Err(ModelStatus::problem(
+            ModelState::Invalid,
+            path,
+            "请选择绝对路径下的普通 .litertlm 模型文件。".into(),
+        ));
+    }
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(ModelStatus::problem(
+                ModelState::Missing,
+                path,
+                "已绑定的模型文件不存在。请重新选择或清除绑定。".into(),
+            ));
+        }
+        Err(error) => {
+            return Err(ModelStatus::problem(
+                ModelState::Invalid,
+                path,
+                format!("无法检查模型文件：{error}"),
+            ));
+        }
+    };
+    if !metadata.file_type().is_file() {
+        return Err(ModelStatus::problem(
+            ModelState::Invalid,
+            path,
+            "模型必须是普通 .litertlm 文件，不能是目录或符号链接。".into(),
+        ));
+    }
+    let mut signature = [0_u8; 8];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut signature))
+        .map_err(|error| {
+            ModelStatus::problem(
+                ModelState::Invalid,
+                path,
+                format!("无法读取模型文件头：{error}"),
+            )
+        })?;
+    if signature != *b"LITERTLM" {
+        return Err(ModelStatus::problem(
+            ModelState::Invalid,
+            path,
+            "模型文件缺少有效的 LiteRT-LM 文件头。".into(),
+        ));
+    }
+    let canonical = fs::canonicalize(path).map_err(|error| {
+        ModelStatus::problem(
+            ModelState::Invalid,
+            path,
+            format!("无法解析模型文件路径：{error}"),
+        )
+    })?;
+    if canonical.to_str().is_none() {
+        return Err(ModelStatus::problem(
+            ModelState::Invalid,
+            path,
+            "模型路径无法用 UTF-8 表示。".into(),
+        ));
+    }
+    Ok(canonical)
+}
+
+fn model_status_at(directory: &Path) -> ModelStatus {
+    match read_settings(directory) {
+        Ok(Some(DesktopSettings {
+            model: Some(path), ..
+        })) => match inspect_model_path(&path) {
+            Ok(canonical) => ModelStatus::ready(&canonical),
+            Err(status) => status,
+        },
+        Ok(_) => ModelStatus::unset(),
+        Err(_) => ModelStatus::config_error(),
+    }
+}
+
+fn bound_model_for_launch_at(directory: &Path) -> Result<Option<PathBuf>, String> {
+    let settings = read_settings(directory)
+        .map_err(|_| "模型绑定配置无法读取。请重新选择模型或清除绑定。".to_owned())?;
+    let Some(path) = settings.and_then(|settings| settings.model) else {
+        return Ok(None);
+    };
+    inspect_model_path(&path)
+        .map(Some)
+        .map_err(|status| status.message)
+}
+
+fn write_settings(directory: &Path, model: Option<&Path>) -> Result<(), String> {
+    fs::create_dir_all(directory).map_err(|error| format!("无法建立本机数据目录。{error}"))?;
+    let settings = DesktopSettings {
+        version: MODEL_SETTINGS_VERSION,
+        model: model.map(Path::to_path_buf),
+    };
+    let mut body =
+        serde_json::to_vec(&settings).map_err(|error| format!("无法编码模型绑定配置。{error}"))?;
+    body.push(b'\n');
+    if body.len() as u64 > MAX_MODEL_SETTINGS {
+        return Err("模型绑定配置超出允许大小。".into());
+    }
+
+    let (mut file, temporary) = create_settings_temp(directory)?;
+    let result = (|| {
+        file.write_all(&body)
+            .and_then(|_| file.sync_all())
+            .map_err(|error| format!("无法写入模型绑定配置。{error}"))?;
+        drop(file);
+        replace_file(&temporary, &settings_path(directory))
+            .map_err(|error| format!("无法保存模型绑定配置。{error}"))?;
+        sync_directory(directory).map_err(|error| format!("无法同步模型绑定配置。{error}"))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn create_settings_temp(directory: &Path) -> Result<(File, PathBuf), String> {
+    for _ in 0..32 {
+        let sequence = NEXT_SETTINGS_TEMP.fetch_add(1, Ordering::Relaxed);
+        let temporary = directory.join(format!(
+            ".{MODEL_SETTINGS_FILE}.{}.{sequence}.tmp",
+            std::process::id()
+        ));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temporary) {
+            Ok(file) => return Ok((file, temporary)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("无法建立模型绑定配置临时文件。{error}")),
+        }
+    }
+    Err("无法建立唯一的模型绑定配置临时文件。".into())
+}
+
+#[cfg(unix)]
+fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::rename(source, destination)
+}
+
+#[cfg(windows)]
+fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            existing_file_name: *const u16,
+            new_file_name: *const u16,
+            flags: u32,
+        ) -> i32;
+    }
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    let source: Vec<u16> = source
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let destination: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let result = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn sync_directory(directory: &Path) -> io::Result<()> {
+    File::open(directory)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_directory: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+fn service_args(data_dir: &Path, model: Option<&Path>) -> Vec<OsString> {
+    let mut args: Vec<OsString> = ["serve", "--host", "127.0.0.1", "--port", "0", "--data-dir"]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    args.push(data_dir.as_os_str().to_owned());
+    if let Some(model) = model {
+        args.push(OsString::from("--model"));
+        args.push(model.as_os_str().to_owned());
+    }
+    args
+}
+
 fn tool_path() -> Result<std::ffi::OsString, String> {
     let mut paths = Vec::new();
     if let Some(dir) = env::var_os("CUEBACK_FFMPEG_DIR")
@@ -133,6 +452,26 @@ fn tool_path() -> Result<std::ffi::OsString, String> {
 }
 
 impl PersonalService {
+    pub fn model_status(app: &AppHandle) -> ModelStatus {
+        match app.path().app_local_data_dir() {
+            Ok(directory) => model_status_at(&directory),
+            Err(_) => ModelStatus::config_error(),
+        }
+    }
+
+    pub fn select_model(app: &AppHandle, path: &Path) -> Result<ModelStatus, String> {
+        let directory = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+        let canonical = inspect_model_path(path).map_err(|status| status.message)?;
+        write_settings(&directory, Some(&canonical))?;
+        Ok(model_status_at(&directory))
+    }
+
+    pub fn clear_model(app: &AppHandle) -> Result<ModelStatus, String> {
+        let directory = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+        write_settings(&directory, None)?;
+        Ok(model_status_at(&directory))
+    }
+
     pub fn current(&self) -> Option<(String, bool)> {
         self.state
             .lock()
@@ -145,11 +484,12 @@ impl PersonalService {
     pub fn start(&self, app: &AppHandle, label: &str) -> Result<Startup, String> {
         let data = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&data).map_err(|e| format!("无法建立本机数据目录。{e}"))?;
+        let model = bound_model_for_launch_at(&data)?;
         let mut command = program(app)?;
         command
-            .args(["serve", "--host", "127.0.0.1", "--port", "0", "--data-dir"])
-            .arg(data)
+            .args(service_args(&data, model.as_deref()))
             .env("PATH", tool_path()?)
+            .env_remove("CUEBACK_MODEL")
             .env("PYTHONUNBUFFERED", "1")
             .env("CUEBACK_DESKTOP_PIPE", "1")
             .stdin(Stdio::piped())
@@ -240,6 +580,33 @@ impl PersonalService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let id = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!(
+                "cueback-desktop-{name}-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn accepts_only_the_helpers_loopback_handshake() {
@@ -258,5 +625,169 @@ mod tests {
         }
         assert!(launch_url(&valid[..valid.len() - 1]).is_err());
         assert!(launch_url(&vec![b'x'; MAX_HELLO + 1]).is_err());
+    }
+
+    #[test]
+    fn service_args_add_only_the_saved_model_path() {
+        let data = Path::new("/tmp/cueback data");
+        let model = Path::new("/tmp/model files/embedding.litertlm");
+        assert_eq!(
+            service_args(data, None),
+            vec![
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--data-dir",
+                "/tmp/cueback data"
+            ]
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            service_args(data, Some(model)),
+            vec![
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--data-dir",
+                "/tmp/cueback data",
+                "--model",
+                "/tmp/model files/embedding.litertlm"
+            ]
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn model_binding_accepts_only_regular_litertlm_files() {
+        let temporary = TempDir::new("model-validation");
+        let model = temporary.path().join("Embedding.LITERTLM");
+        fs::write(&model, b"LITERTLM-test").unwrap();
+        assert_eq!(
+            inspect_model_path(&model).unwrap(),
+            fs::canonicalize(&model).unwrap()
+        );
+
+        let wrong_extension = temporary.path().join("embedding.bin");
+        fs::write(&wrong_extension, b"not a model").unwrap();
+        assert_eq!(
+            inspect_model_path(&wrong_extension).unwrap_err().state,
+            ModelState::Invalid
+        );
+
+        let wrong_header = temporary.path().join("fake.litertlm");
+        fs::write(&wrong_header, b"not a LiteRT-LM model").unwrap();
+        let status = inspect_model_path(&wrong_header).unwrap_err();
+        assert_eq!(status.state, ModelState::Invalid);
+        assert!(status.message.contains("文件头"));
+
+        let directory = temporary.path().join("folder.litertlm");
+        fs::create_dir(&directory).unwrap();
+        assert_eq!(
+            inspect_model_path(&directory).unwrap_err().state,
+            ModelState::Invalid
+        );
+
+        let absent = temporary.path().join("absent.litertlm");
+        assert_eq!(
+            inspect_model_path(&absent).unwrap_err().state,
+            ModelState::Missing
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = temporary.path().join("linked.litertlm");
+            symlink(&model, &link).unwrap();
+            assert_eq!(
+                inspect_model_path(&link).unwrap_err().state,
+                ModelState::Invalid
+            );
+        }
+    }
+
+    #[test]
+    fn model_binding_is_persisted_atomically_and_can_be_replaced() {
+        let temporary = TempDir::new("model-persistence");
+        let first = temporary.path().join("first.litertlm");
+        let second = temporary.path().join("second.litertlm");
+        fs::write(&first, b"LITERTLM-first").unwrap();
+        fs::write(&second, b"LITERTLM-second").unwrap();
+
+        let first_canonical = inspect_model_path(&first).unwrap();
+        write_settings(temporary.path(), Some(&first_canonical)).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(settings_path(temporary.path())).unwrap()).unwrap();
+        assert_eq!(saved["version"], MODEL_SETTINGS_VERSION);
+        assert_eq!(
+            saved["model"].as_str().map(Path::new),
+            Some(first_canonical.as_path())
+        );
+        assert_eq!(model_status_at(temporary.path()).state, ModelState::Ready);
+
+        let second_canonical = inspect_model_path(&second).unwrap();
+        write_settings(temporary.path(), Some(&second_canonical)).unwrap();
+        assert_eq!(
+            bound_model_for_launch_at(temporary.path()).unwrap(),
+            Some(second_canonical)
+        );
+        assert!(fs::read_dir(temporary.path()).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")));
+    }
+
+    #[test]
+    fn missing_and_cleared_models_are_never_silently_ignored() {
+        let temporary = TempDir::new("model-missing");
+        let model = temporary.path().join("gone.litertlm");
+        fs::write(&model, b"LITERTLM-test").unwrap();
+        write_settings(temporary.path(), Some(&inspect_model_path(&model).unwrap())).unwrap();
+        fs::remove_file(&model).unwrap();
+
+        assert_eq!(model_status_at(temporary.path()).state, ModelState::Missing);
+        let error = bound_model_for_launch_at(temporary.path()).unwrap_err();
+        assert!(error.contains("不存在"));
+        assert!(error.contains("重新选择或清除"));
+
+        write_settings(temporary.path(), None).unwrap();
+        assert_eq!(model_status_at(temporary.path()).state, ModelState::Unset);
+        assert_eq!(bound_model_for_launch_at(temporary.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn malformed_or_relative_bindings_do_not_disable_the_model_by_accident() {
+        let temporary = TempDir::new("model-invalid-config");
+        fs::write(
+            settings_path(temporary.path()),
+            br#"{"version":1,"model":"relative/model.litertlm"}"#,
+        )
+        .unwrap();
+        assert_eq!(model_status_at(temporary.path()).state, ModelState::Invalid);
+        assert!(bound_model_for_launch_at(temporary.path()).is_err());
+
+        fs::write(settings_path(temporary.path()), b"not json").unwrap();
+        assert_eq!(model_status_at(temporary.path()).state, ModelState::Error);
+        assert!(bound_model_for_launch_at(temporary.path()).is_err());
+    }
+
+    #[test]
+    fn oversized_model_settings_are_rejected() {
+        let temporary = TempDir::new("model-large-config");
+        fs::write(
+            settings_path(temporary.path()),
+            vec![b'x'; MAX_MODEL_SETTINGS as usize + 1],
+        )
+        .unwrap();
+        assert_eq!(model_status_at(temporary.path()).state, ModelState::Error);
+        assert!(bound_model_for_launch_at(temporary.path()).is_err());
     }
 }

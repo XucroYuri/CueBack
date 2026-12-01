@@ -2,6 +2,7 @@
 
 mod service;
 
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::ipc::CapabilityBuilder;
@@ -11,7 +12,7 @@ use tauri::{
 };
 use tauri_plugin_dialog::DialogExt;
 
-use service::PersonalService;
+use service::{ModelStatus, PersonalService};
 
 static NEXT_WINDOW: AtomicU64 = AtomicU64::new(1);
 
@@ -25,7 +26,13 @@ fn launcher_page(url: &Url) -> bool {
     } else {
         url.scheme() == "tauri" && url.host_str() == Some("localhost")
     };
-    trusted && url.port().is_none() && matches!(url.path(), "" | "/" | "/index.html")
+    trusted
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && matches!(url.path(), "" | "/" | "/index.html")
 }
 
 fn require_launcher(window: &WebviewWindow) -> Result<(), String> {
@@ -33,6 +40,49 @@ fn require_launcher(window: &WebviewWindow) -> Result<(), String> {
         Ok(())
     } else {
         Err("请从 CueBack 启动器打开媒体库。".into())
+    }
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+enum LauncherAction {
+    Start,
+    ModelStatus,
+    ChooseModel,
+    ClearModel,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LauncherResponse {
+    launched: bool,
+    canceled: bool,
+    model: ModelStatus,
+}
+
+impl LauncherResponse {
+    fn launched(model: ModelStatus) -> Self {
+        Self {
+            launched: true,
+            canceled: false,
+            model,
+        }
+    }
+
+    fn configured(model: ModelStatus) -> Self {
+        Self {
+            launched: false,
+            canceled: false,
+            model,
+        }
+    }
+
+    fn canceled(model: ModelStatus) -> Self {
+        Self {
+            launched: false,
+            canceled: true,
+            model,
+        }
     }
 }
 
@@ -72,15 +122,60 @@ fn open_personal_window(app: &AppHandle, label: &str, launch_url: Url) -> Result
 }
 
 #[tauri::command]
-async fn start_personal(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+async fn start_personal(
+    window: WebviewWindow,
+    app: AppHandle,
+    action: Option<LauncherAction>,
+) -> Result<LauncherResponse, String> {
     require_launcher(&window)?;
+    match action.unwrap_or(LauncherAction::Start) {
+        LauncherAction::ModelStatus => {
+            return Ok(LauncherResponse::configured(PersonalService::model_status(
+                &app,
+            )));
+        }
+        LauncherAction::ChooseModel => {
+            let service = app.state::<PersonalService>();
+            let _starting = service.launch_gate.lock().await;
+            require_launcher(&window)?;
+            let chosen = app
+                .dialog()
+                .file()
+                .set_parent(&window)
+                .set_title("选择本地 .litertlm 模型")
+                .add_filter("LiteRT-LM 模型", &["litertlm"])
+                .blocking_pick_file();
+            require_launcher(&window)?;
+            let Some(path) = chosen else {
+                return Ok(LauncherResponse::canceled(PersonalService::model_status(
+                    &app,
+                )));
+            };
+            let path = path.into_path().map_err(|error| error.to_string())?;
+            let model = PersonalService::select_model(&app, &path)?;
+            return Ok(LauncherResponse::configured(model));
+        }
+        LauncherAction::ClearModel => {
+            let service = app.state::<PersonalService>();
+            let _starting = service.launch_gate.lock().await;
+            require_launcher(&window)?;
+            let model = PersonalService::clear_model(&app)?;
+            return Ok(LauncherResponse::configured(model));
+        }
+        LauncherAction::Start => {}
+    }
+
     let service = app.state::<PersonalService>();
     // Concurrent clicks and a second invocation during startup share one helper.
     let _starting = service.launch_gate.lock().await;
+    require_launcher(&window)?;
     if let Some((label, running)) = service.current() {
         if let Some(personal) = app.get_webview_window(&label) {
             if running {
-                return personal.set_focus().map_err(|e| e.to_string());
+                personal.set_focus().map_err(|e| e.to_string())?;
+                return Ok(LauncherResponse::launched(PersonalService::model_status(
+                    &app,
+                )));
             }
             personal.destroy().map_err(|e| e.to_string())?;
         }
@@ -95,7 +190,10 @@ async fn start_personal(window: WebviewWindow, app: AppHandle) -> Result<(), Str
     if result.is_err() {
         service.close(&label);
     }
-    result
+    result?;
+    Ok(LauncherResponse::launched(PersonalService::model_status(
+        &app,
+    )))
 }
 
 #[tauri::command]
@@ -205,8 +303,8 @@ fn main() {
                 WebviewUrl::App(PathBuf::from("index.html")),
             )
             .title("CueBack 闪回")
-            .inner_size(640.0, 580.0)
-            .min_inner_size(360.0, 440.0)
+            .inner_size(660.0, 720.0)
+            .min_inner_size(360.0, 540.0)
             .on_navigation(launcher_page)
             .on_new_window(|_, _| NewWindowResponse::Deny)
             .build()?;
@@ -251,6 +349,52 @@ mod tests {
             "https://media.example/#x",
         ] {
             assert!(team_url(address).is_err());
+        }
+    }
+
+    #[test]
+    fn launcher_actions_are_fixed_and_cannot_carry_paths() {
+        for (source, expected) in [
+            ("\"start\"", LauncherAction::Start),
+            ("\"modelStatus\"", LauncherAction::ModelStatus),
+            ("\"chooseModel\"", LauncherAction::ChooseModel),
+            ("\"clearModel\"", LauncherAction::ClearModel),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<LauncherAction>(source).unwrap(),
+                expected
+            );
+        }
+        for source in [
+            "\"custom\"",
+            "{\"path\":\"/etc/passwd\"}",
+            "\"choose_model\"",
+            "null",
+        ] {
+            assert!(serde_json::from_str::<LauncherAction>(source).is_err());
+        }
+    }
+
+    #[test]
+    fn only_the_bundled_launcher_entry_is_trusted() {
+        let (entry, other_page, with_query, with_port) = if cfg!(windows) {
+            (
+                "http://tauri.localhost/index.html",
+                "http://tauri.localhost/other.html",
+                "http://tauri.localhost/index.html?next=1",
+                "http://tauri.localhost:9000/index.html",
+            )
+        } else {
+            (
+                "tauri://localhost/index.html",
+                "tauri://localhost/other.html",
+                "tauri://localhost/index.html?next=1",
+                "tauri://localhost:9000/index.html",
+            )
+        };
+        assert!(launcher_page(&Url::parse(entry).unwrap()));
+        for address in [other_page, with_query, with_port] {
+            assert!(!launcher_page(&Url::parse(address).unwrap()));
         }
     }
 }
