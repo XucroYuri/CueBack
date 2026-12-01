@@ -1,0 +1,165 @@
+# 可选向量索引内核 POC
+
+`cueback/vector_index.py` 是已有 SQLite 精确检索之外的可选候选层。它没有接入
+`catalog.py` 或 `server.py`，因此默认行为完全不变；主 agent 可以在
+`Catalog.search` 的语义候选阶段调用它，也可以在依赖缺失或任何安全校验失败时继续使用
+`Catalog.search`。
+
+本 POC 只验证候选召回与工程防护，不声称生产级、百万级或百倍加速。它不替代词法、
+字幕覆盖和最终融合排序。
+
+## 集成 API
+
+```python
+from cueback.vector_index import VectorIndex
+
+index = VectorIndex.from_catalog(catalog, cache_dir=None)
+allowed = ["library-id-already-authorized-by-server"]
+
+info = index.refresh(
+    ["library-id-already-authorized-by-server"],
+    encoder,
+    allowed_library_ids=allowed,
+)
+
+outcome = index.search(
+    query,
+    ["library-id-already-authorized-by-server"],
+    limit,
+    encoder,
+    allowed_library_ids=allowed,
+)
+
+if outcome.exact:
+    results = list(outcome.catalog_results)
+else:
+    candidates = list(outcome.candidates)  # 交给现有 Catalog 排序层
+```
+
+`allowed_library_ids` 是必填的具体库 ID 集合，不接受通配符。调用方必须先从
+`Access`/会话权限解析出该用户的库授权，不能让用户输入直接充当这个集合。请求的
+`library_ids` 必须是授权集合的子集，否则立即抛出 `PermissionError`，不进入精确
+回退。
+
+`SearchOutcome.backend` 为 `"usearch"` 时，`candidates` 是**视频窗口候选**，带
+`clip_id/library_id/asset_id/revision/start_ms/end_ms/similarity`；为 `"catalog"`
+时，`catalog_results` 是 `Catalog.search` 的安全精确结果，`fallback_reason` 标明
+回退原因。没有 USearch、索引损坏、缓存失效、建索引失败或查询期间发现数据变化时都走
+这个回退。主动传入非法 ACL 仍然抛错，不会被回退掩盖。
+
+`refresh` 返回每个已授权库的 `IndexInfo`。USearch 未安装时返回
+`backend="catalog"` 的状态，不创建索引，也不要求安装依赖。`backend_status()` 可
+用于启动日志。
+
+## 可复现证据
+
+以下数据来自 2026-12-02 的本机 POC 运行，不是生产基准：
+
+- Python 3.14.4，Linux x86-64，12 个逻辑 CPU
+- USearch 2.26.6，NumPy 2.5.5
+- 10,000 个 768 维、确定性正态随机并 L2 归一化的合成向量
+- 20 个确定性查询，`recall@100` 按 ANN 与精确 NumPy 余弦的 top-100 交集计算
+- 索引参数：`cos`、`f32`、`connectivity=64`、`expansion_add=512`、
+  `expansion_search=512`
+
+同一命令独立运行三次，取中位数（括号内为三次范围）：
+
+| 指标 | 中位数（范围） |
+| --- | ---: |
+| ANN `recall@100` 均值 | 0.9965（0.9940–0.9975） |
+| 单次查询 `recall@100` 最小/最大 | 0.9800 / 1.0000 |
+| 冷建立索引 | 9.043 s（8.481–10.638 s） |
+| 热建索引（校验并复用缓存） | 0.109 s（0.087–0.115 s） |
+| 冷查询（首次载入索引） | 0.178 s（0.147–0.189 s） |
+| 热查询均值 | 0.054 s（0.045–0.065 s） |
+| NumPy 精确 top-100 参照 | 0.005 s（0.004–0.008 s） |
+| catalog 式 SQLite + Python 精确语义扫描 | 0.829 s（0.684–0.831 s；每次运行取 3 个样本） |
+
+热查询仍做来源签名、候选行、候选向量摘要和素材文件校验，不只是 USearch 的
+`search()`。表中的精确 Python 扫描只测语义遍历阶段，不含 `Catalog.search` 的
+字幕融合和素材解析，不能当作完整接口耗时。这个结果只说明 POC 有继续验证的价值；
+不据此声称百倍加速或生产 SLA。合成随机向量也不代表 EmbeddingGemma 的实际邻域
+分布。
+
+复现命令：
+
+```bash
+# 依赖只安装到工作区外的用户缓存；pyproject.toml 未改。
+python3 -m venv ~/.cache/cueback-vector-poc/venv
+~/.cache/cueback-vector-poc/venv/bin/python -m pip install -r requirements-accelerator.txt
+
+~/.cache/cueback-vector-poc/venv/bin/python -B \
+  scripts/vector_index_bench.py \
+  --count 10000 --dimensions 768 --queries 20 --top 100
+```
+
+脚本默认在系统临时目录创建合成目录数据库、索引和查询缓存，不写入仓库。没有
+USearch 时脚本报告依赖不可用并以 2 退出；应用侧仍可使用 `VectorIndex.search` 的
+精确回退。
+
+## 快照、版本与失效
+
+索引缓存按 `(library_id, model_fingerprint)` 分区：
+
+- `index_version`、缓存格式、度量/量化/构图参数和 USearch 版本不匹配时拒绝旧索引。
+- `model_fingerprint` 来自现有编码器，不匹配就换一套索引，绝不把旧模型向量混入新
+  查询。
+- `shape_digest` 覆盖库路径/根标识/状态、资产版本/文件签名/字幕签名、窗口 ID、
+  起止时间、标题和向量字节长度。
+- `data_digest` 覆盖全部窗口向量的 SHA-256。
+- 数据库和 WAL 的 inode、大小、mtime、ctime 组成来源签名；只有来源签名与当前
+  一致时才直接信任缓存。否则重新构建；构建期间来源变化则重试，避免发布旧快照。
+- 查询结束前在新的只读快照中重新核对候选行、当前模型指纹、资产版本、向量 SHA-256
+  和素材文件身份。任何一项不匹配都回退到精确 `Catalog.search`。
+
+这些组合防护覆盖了未同步删除、重新扫描前的旧向量、模型换代、索引损坏和发布过程中
+的半成品。生成的旧 generation 目录不会自动回收，避免删除正在被其他进程读取的文件。
+
+## ACL 与锁
+
+- 每个库独立建一个 USearch 索引，查询只打开请求的库索引，再按相似度合并；不会把
+  不同库放进同一图，也不会用“先查全库再过滤”的方式处理权限。
+- 请求库必须先通过 `allowed_library_ids` 子集检查；候选返回前再次要求其
+  `library_id` 属于请求范围。
+- 单个库的构建、缓存复用和发布都在 `fcntl.flock`（POSIX）或
+  `msvcrt.locking`（Windows）的文件锁内进行，并叠加进程内线程锁。
+- 新 generation 的索引、manifest 和文件摘要全部写完并 `fsync` 后，才用原子
+  `os.replace` 切换当前指针。失败时旧指针保持不变；搜索不会退回读取过期指针。
+- 索引文件载入前校验 SHA-256；载入失败、构建失败或并发变化都走精确回退。
+
+本地缓存目录权限为仅当前用户可访问。默认位置在工作区外：
+
+- Linux：`$XDG_CACHE_HOME/cueback/vector-index` 或
+  `~/.cache/cueback/vector-index`
+- macOS：`~/Library/Caches/CueBack/vector-index`
+- Windows：`%LOCALAPPDATA%\CueBack\vector-index`
+- 可用 `CUEBACK_VECTOR_INDEX_DIR` 覆盖
+
+## 验证命令
+
+无依赖的单元测试覆盖 ACL、只读快照、模型指纹、版本/资产失效、删除向量、损坏索引、
+失败发布和锁串行化：
+
+```bash
+python3 -B -m unittest tests.test_vector_index -v
+```
+
+真实 USearch 的 10,000 向量 `recall@100` 测试需要显式开启：
+
+```bash
+CUEBACK_TEST_USEARCH=1 \
+  ~/.cache/cueback-vector-poc/venv/bin/python -B \
+  -m unittest tests.test_vector_index.USearchRecallTests -v
+```
+
+## 已知边界
+
+- 这是候选内核，不是完整的 `Catalog.search` 替代品；词法匹配、字幕时间和最终融合
+  仍由 catalog 负责。
+- 合成向量只验证工程与近似召回，未证明真实模型、真实影片或多租户并发下的效果。
+- 热路径仍解析 manifest 并校验候选，不是常驻内存的成熟 ANN 服务。
+- 未实现后台重建队列、跨进程读缓存、generation 自动 GC、监控指标或崩溃恢复。
+- 索引缓存是本地单机文件；没有对卸载卷/NAS 原生 ACL、对象存储或分布式一致性做
+  验收。
+- 由于写入范围限制，本 POC 没有接入 `catalog.py`/`server.py`。接入时必须保留
+  `Access` 计算出的授权集合，并在最终返回前沿用 catalog 的素材身份校验。

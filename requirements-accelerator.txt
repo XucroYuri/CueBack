@@ -1,0 +1,2 @@
+# Experimental vector-candidate prototype, not yet connected to production search.
+usearch==2.26.6
