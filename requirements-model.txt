@@ -1,0 +1,2 @@
+# Optional local EmbeddingGemma 2 runtime. The model file and FFmpeg are separate.
+litert-lm-api==0.20.0

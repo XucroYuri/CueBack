@@ -12,6 +12,7 @@ dist/
 *.sqlite*
 *.litertlm
 *.safetensors
+team.json
 node_modules/
 target/
 .DS_Store

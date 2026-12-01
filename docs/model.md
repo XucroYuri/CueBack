@@ -1,0 +1,64 @@
+# 本地 EmbeddingGemma 2
+
+CueBack 的语义检索使用 LiteRT-LM Python API 的 `EmbeddingEngine` 和 EmbeddingGemma 2 740M 多模态权重。文本、视觉和音频均走 CPU 后端。准备好权重、Python 运行时与 FFmpeg 后，启动、编码和检索都可断网运行。[官方 740M 权重](https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm) · [LiteRT-LM Python API](https://github.com/google-ai-edge/LiteRT-LM/blob/v0.20.0/python/litert_lm/embedding_engine.py)
+
+## 准备权重与运行时
+
+在仓库根目录执行。需要 `uv`、`curl`、`sha256sum`，以及可通过 `PATH` 找到的 `ffmpeg` 和 `ffprobe`。本机实测 Python 3.12.15、FFmpeg 8.0.1 和 LiteRT-LM API 0.20.0。模型、虚拟环境和安装缓存都在工作区外。[模型依赖](../requirements-model.txt) · [官方 Python wheels](https://pypi.org/project/litert-lm-api/0.20.0/#files)
+
+```sh
+cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/cueback-embeddinggemma2"
+model="$cache_dir/embeddinggemma-2-740m.litertlm"
+revision=66011bd4f00a8b36a1d3c4ae7bf908b4891b4881
+sha256=e7a8a2204b91e0f96e92960e84a09a89212e1633dcb7575a9bf3378b4df77f4c
+hf_base="${CUEBACK_HF_BASE:-https://huggingface.co}"
+mkdir -p "$cache_dir"
+
+uv venv --python 3.12 "$cache_dir/venv"
+UV_CACHE_DIR="$cache_dir/uv-cache" uv pip install --python "$cache_dir/venv/bin/python" \
+  --default-index https://pypi.org/simple -r requirements-model.txt
+
+if [ ! -f "$model" ]; then
+  curl --fail --show-error --location --continue-at - \
+    --output "$model.part" \
+    "$hf_base/litert-community/embeddinggemma-2-740m-litert-lm/resolve/$revision/embeddinggemma-2-740m.litertlm?download=true" &&
+  printf '%s  %s\n' "$sha256" "$model.part" | sha256sum -c - &&
+  mv -- "$model.part" "$model"
+fi
+printf '%s  %s\n' "$sha256" "$model" | sha256sum -c -
+```
+
+该通用权重为 484,622,336 字节。本机直连 Hugging Face 失败，使用 `export CUEBACK_HF_BASE=https://hf-mirror.com` 后下载并通过同一 SHA-256 校验。Linux x86-64 的官方 API wheel 为 28,668,953 字节，隔离环境安装后约占 71 MiB。部署已有机器时也可导入校验过的本地权重和对应平台的 wheel。[固定权重版本](https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm/tree/66011bd4f00a8b36a1d3c4ae7bf908b4891b4881)
+
+## 运行并复验
+
+```sh
+"$cache_dir/venv/bin/python" -B -m cueback serve --model "$model"
+"$cache_dir/venv/bin/python" -B -m 验证.模型推理 --model "$model"
+python3 -B -m unittest discover -s tests -p test_embedding.py -v
+```
+
+在支持 Bubblewrap 的 Linux 上，可以用只读文件系统和独立网络命名空间运行同一 [合成片验证](../验证/模型推理.py)。脚本使用临时目录生成两段颜色和音调不同的片段，另保存同画面的无音轨对照。它核对维数、单位模长、中文查询的余弦排序、音轨对向量的影响和重复输出，并输出可跨进程核对的向量摘要。
+
+```sh
+bwrap --unshare-net --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp -- \
+  "$cache_dir/venv/bin/python" -B -m 验证.模型推理 --model "$model"
+```
+
+## 编码约定
+
+- `make_encoder(path)` 接受本机 `.litertlm` 普通文件。初始化时核对元数据包含文本、视觉、音频和 768 维嵌入能力。`fingerprint` 覆盖模型文件的完整 SHA-256、LiteRT-LM API 版本、CPU 设置、FFmpeg/FFprobe 构建标识和预处理。相同内容的权重更换存放目录后指纹保持一致。运行期间应将权重视为不可变文件。
+- `encode_query(text)` 接受 UTF-8 长度最多 1,536 字节的非空查询，去除首尾空白并添加官方检索前缀。`encode_clip(path, start_ms, end_ms)` 接受最多 16 秒的半开区间，从第一条非封面视频轨道读取区间内首次呈现的帧，此后每隔至少约 1 秒取下一帧，最多 16 帧。按显示比例缩放到 384×384 并补齐画面，依帧 PTS 生成段内 `MM:SS` 标签。两个入口都返回同一空间的 768 维 L2 单位向量。[模型卡的查询前缀](https://gemma.ai/models/embeddinggemma/model-card-v2/#best-practices) · [官方视频帧时间戳说明](https://huggingface.co/docs/transformers/main/en/model_doc/embedding_gemma2#video-frame-sampling-controls)
+- 第一条音轨经 FFmpeg 转为同区间的 16 kHz 单声道 WAV。存在音轨时，采样失败或区间内读不到样本会报错。没有音轨的视频按时序画面编码。LiteRT-LM 将带时间标签的帧和整段 WAV 作为一个内容序列编码，视觉使用 70 token 签名，输入超过 2,048 token 时返回错误。
+- 每个编码器串行处理调用并支持 `close()`。FFmpeg 子进程只允许文件输入协议，并受超时、输出字节、轨道数及解码像素限制。帧和音频经内存传输，LiteRT-LM 编译缓存关闭。无帧的区间、损坏或不支持的编解码格式和模型不兼容都会产生显式错误。
+
+## 本机实测
+
+Linux x86-64，Intel Xeon E-2286G。在只有 `lo` 的网络命名空间和只读工作区、权重目录下，查询、有声片段和纯画面都输出 768 维单位向量。合成验证的两次独立进程，指纹、七个向量的 SHA-256 和余弦分数完全相同。
+
+| 查询 | 红色片段（440 Hz） | 蓝色片段（880 Hz） |
+| --- | ---: | ---: |
+| 红色画面 | **0.7581** | 0.7076 |
+| 蓝色画面 | 0.6973 | **0.7759** |
+
+同样的红色画面有音轨与去除音轨的余弦为 0.9714。一轮中模型初始化 3.23 秒，短查询 0.19–0.30 秒，2 秒有声片段 3.26–4.89 秒。另以 16 秒有声合成窗口试跑，编码需 43.67 秒，进程峰值 RSS 为 2.02 GiB。共享实例上的查询可能等待正在编码的窗口。以上结果覆盖合成素材上的可执行性、跨模态分数与同机复现。真实影片召回率、其他硬件的耗时及跨平台逐值复现仍需以目标设备和素材验证。
