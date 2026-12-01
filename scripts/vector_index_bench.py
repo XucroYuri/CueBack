@@ -13,6 +13,7 @@ import struct
 import sys
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 
 import numpy as np
@@ -49,7 +50,7 @@ def build_catalog(base: Path, count: int, dimensions: int, seed: int):
     library_id = catalog.add_library(str(root))["id"]
     asset_path = root / "synthetic.mp4"
     asset_path.write_bytes(b"synthetic benchmark")
-    with sqlite3.connect(catalog._database) as db:
+    with closing(sqlite3.connect(catalog._database)) as db, db:
         db.execute("PRAGMA foreign_keys=ON")
         db.execute(
             "INSERT INTO assets VALUES (?,?,?,?,?,?,?,?)",
@@ -83,7 +84,7 @@ def catalog_style_semantic_scan(database: Path, library_id: str, fingerprint: st
     unpack = struct.Struct(f"<{len(query)}f").unpack
     unit = tuple(float(value) for value in query)
     uri = database.resolve().as_uri() + "?mode=ro"
-    with sqlite3.connect(uri, uri=True, timeout=30) as db:
+    with closing(sqlite3.connect(uri, uri=True, timeout=30)) as db:
         rows = db.execute(
             """SELECT c.id, v.embedding
                FROM assets a
@@ -158,6 +159,7 @@ def main() -> int:
         recalls = []
         exact_times = []
         catalog_times = []
+        paired_numpy_times = []
         for number in range(args.queries):
             started = time.perf_counter()
             exact = exact_top(matrix, query_matrix[number], args.top)
@@ -172,12 +174,15 @@ def main() -> int:
             approximate = {candidate.clip_id for candidate in outcome.candidates}
             recalls.append(len(exact & approximate) / args.top)
             if number < min(args.queries, 3):
+                paired_numpy_times.append(exact_times[-1])
                 started = time.perf_counter()
-                catalog_style_semantic_scan(
+                catalog_exact = catalog_style_semantic_scan(
                     catalog._database, library_id, FINGERPRINT,
                     query_matrix[number], args.top,
                 )
                 catalog_times.append(time.perf_counter() - started)
+                if catalog_exact != exact:
+                    raise RuntimeError('NumPy 和 SQLite 参考实现 top-k 不一致，不能直接比较。')
 
         cold_query = searches[0]
         warm_queries = searches[1:]
@@ -214,6 +219,7 @@ def main() -> int:
                     sum(catalog_times) / len(catalog_times) if catalog_times else 0.0
                 ),
                 "catalog_style_exact_samples": len(catalog_times),
+                "paired_numpy_exact_mean": sum(paired_numpy_times) / len(paired_numpy_times) if paired_numpy_times else 0.0,
             },
             "index": {
                 "cold_cache_hit": cold_info.cache_hit,
@@ -247,6 +253,9 @@ def main() -> int:
                 f"{report['seconds']['catalog_style_exact_mean'] * 1000:.1f} ms mean "
                 f"({len(catalog_times)} samples, semantic stage only)"
             )
+            if paired_numpy_times:
+                print(f"paired NumPy exact mean {report['seconds']['paired_numpy_exact_mean'] * 1000:.1f} ms "
+                      f"on the same {len(catalog_times)} queries; exact top-k sets identical")
             print(
                 f"USearch {status['version']}; cold cache hit={cold_info.cache_hit}; "
                 f"hot cache hit={hot_info.cache_hit}"
