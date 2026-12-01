@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.venv*/
+.build/
+build/
+dist/
+*.egg-info/
+*.spec
+.env
+.env.*
+.cueback/
+*.sqlite*
+*.litertlm
+*.safetensors
+node_modules/
+target/
+.DS_Store
