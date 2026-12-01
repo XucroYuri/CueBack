@@ -393,9 +393,7 @@
     return state.onlySaved ? allowedHits(group)[0] : group.first;
   }
   function filmMeta(clip) {
-    const rev = String(clip.revision);
-    const shortRev = rev.length > 14 ? `${rev.slice(0, 12)}…` : rev;
-    return `${libraryName(clip.library_id)}　版本 ${shortRev}`;
+    return libraryName(clip.library_id);
   }
   function displayResults(previous, restore = false) {
     const list = $('result-list');
