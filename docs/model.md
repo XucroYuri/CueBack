@@ -60,6 +60,13 @@ bwrap --unshare-net --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp -- \
 "$cache_dir/venv/bin/python" -B -m 验证.剧情查询 --model "$model"
 ```
 
+完整工作台也通过真实模型复验。以仓库两部原创分镜的预览与续播素材重组片源，补齐站台分镜的前情并追加色条，另加入纯蓝色视频。三部片源均无字幕。输入「男主与女主深情对视，慢慢靠近对方，脸越凑越近，即将吻在一起」时，《站台微光》和《雨夜窗边》依次排在干扰项前。测试验证了起播帧静止、点击起播、在 `00:16.000` 保持暂停、从同一片源续看和切换第二候选。出点来自 16 秒切窗，临吻时刻的精确定位仍需单独评测。
+
+```sh
+CUEBACK_TEST_MODEL="$model" CUEBACK_PYTHON="$cache_dir/venv/bin/python" \
+  node tests/ui_workbench.mjs
+```
+
 Linux x86-64，Intel Xeon E-2286G。在只有 `lo` 的网络命名空间和只读工作区、权重目录下，查询、有声片段和纯画面都输出 768 维单位向量。合成验证的两次独立进程，指纹、七个向量的 SHA-256 和余弦分数完全相同。
 
 | 查询 | 红色片段（440 Hz） | 蓝色片段（880 Hz） |

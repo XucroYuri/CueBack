@@ -1,7 +1,7 @@
 // Real browser smoke test, no npm dependencies. Requires Chrome, FFmpeg and Python.
 import assert from 'node:assert/strict';
 import {spawn, spawnSync} from 'node:child_process';
-import {mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync} from 'node:fs';
+import {mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, realpathSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, dirname, basename} from 'node:path';
 import {createInterface} from 'node:readline';
@@ -12,16 +12,45 @@ const tempRoot = realpathSync(tmpdir());
 assert.equal(dirname(root), tempRoot);
 assert.ok(basename(root).startsWith('cueback-ui-smoke-'));
 const media = join(root, 'media'); mkdirSync(media);
-const made = spawnSync('ffmpeg', ['-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
-  'testsrc2=size=320x180:rate=24:duration=5', '-c:v', 'libx264', '-threads', '1',
-  '-pix_fmt', 'yuv420p', join(media, '站台.mp4')], {encoding:'utf8'});
-assert.equal(made.status, 0, made.stderr);
-writeFileSync(join(media, '站台.srt'), '1\n00:00:01,000 --> 00:00:03,000\n两人慢慢靠近\n', 'utf8');
+const model = process.env.CUEBACK_TEST_MODEL;
+const sceneQuery = '男主与女主深情对视，慢慢靠近对方，脸越凑越近，即将吻在一起';
+function makeVideo(args) {
+  const result = spawnSync('ffmpeg', ['-nostdin', '-v', 'error', ...args], {encoding:'utf8'});
+  assert.equal(result.status, 0, result.stderr);
+}
+function makeFixtures() {
+  if (!model) {
+    makeVideo(['-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24:duration=5',
+      '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', join(media, '站台.mp4')]);
+    writeFileSync(join(media, '站台.srt'), '1\n00:00:01,000 --> 00:00:03,000\n两人慢慢靠近\n');
+    return;
+  }
+  const page = readFileSync(new URL('../CueBack-片段播放示例.html', import.meta.url), 'utf8');
+  const match = page.match(/<script type="application\/json" id="media-library">(.*?)<\/script>/s);
+  assert.ok(match, 'Missing committed storyboard media');
+  const clips = JSON.parse(match[1]);
+  for (const [key, preroll] of [['a', 2], ['b', 0]]) {
+    const prefix = 'data:video/mp4;base64,';
+    const inputs = ['clip', 'tail'].map(part => {
+      const data = clips[key][part];
+      assert.ok(data.startsWith(prefix));
+      const path = join(root, `${key}-${part}.mp4`);
+      writeFileSync(path, Buffer.from(data.slice(prefix.length), 'base64'));
+      return path;
+    });
+    // Rejoin the storyboard and its continuation, then extend it to test resuming after out-point.
+    makeVideo(['-i', inputs[0], '-i', inputs[1], '-f', 'lavfi', '-i', 'smptebars=s=384x216:r=24:d=8',
+      '-filter_complex', `[0:v]tpad=start_mode=clone:start_duration=${preroll},scale=384:216,setsar=1[scene];`
+        + '[1:v]scale=384:216,setsar=1[tail];[scene][tail][2:v]concat=n=3:v=1:a=0',
+      '-an', '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', join(media, `asset-${key}.mp4`)]);
+  }
+  makeVideo(['-f', 'lavfi', '-i', 'color=blue:s=320x180:r=24:d=3', '-c:v', 'libx264',
+    '-threads', '1', '-pix_fmt', 'yuv420p', join(media, 'asset-c.mp4')]);
+}
 const python = process.env.CUEBACK_PYTHON || 'python3';
 const chromePath = process.env.CUEBACK_CHROME || 'google-chrome';
-const service = spawn(python, ['-m', 'cueback', 'serve', '--data-dir', join(root, 'data')], {stdio:['ignore','pipe','pipe']});
+let service;
 let chrome, stderr = '', buffer = Buffer.alloc(0), nextId = 0, session;
-service.stderr.on('data', bytes => { stderr = (stderr + bytes).slice(-2000); });
 const pending = new Map();
 function call(method, params={}, sessionId=session) {
   const id = ++nextId;
@@ -54,10 +83,17 @@ async function shutdown(process) {
   if (process.exitCode===null && process.signalCode===null) { process.kill('SIGKILL'); await done; }
 }
 try {
+  makeFixtures();
+  const args = ['-m', 'cueback', 'serve', '--data-dir', join(root, 'data')];
+  if (model) args.push('--model', model);
+  const env = {...process.env};
+  delete env.CUEBACK_MODEL;
+  service = spawn(python, args, {env, stdio:['ignore','pipe','pipe']});
+  service.stderr.on('data', bytes => { stderr = (stderr + bytes).slice(-2000); });
   const first = createInterface({input:service.stdout});
   const start = await Promise.race([
     new Promise((resolve,reject) => {first.once('line',resolve);service.once('error',reject);service.once('exit',()=>reject(Error(`Service exited: ${stderr}`)));}),
-    new Promise((_,reject) => { const timer=setTimeout(()=>reject(Error(`Service failed to start: ${stderr}`)),12000); timer.unref(); })
+    new Promise((_,reject) => { const timer=setTimeout(()=>reject(Error(`Service failed to start: ${stderr}`)), model ? 90000 : 12000); timer.unref(); })
   ]);
   const launch = JSON.parse(start).url;
   assert.equal(new URL(launch).hostname,'127.0.0.1');
@@ -87,22 +123,44 @@ try {
   await waitFor("document.querySelector('#service')?.textContent.includes('个人')");
   await click('#add-library');
   await js(`document.getElementById('library-path').value=${JSON.stringify(media)}; document.getElementById('library-form').requestSubmit()`);
-  await waitFor("document.querySelectorAll('.candidate').length === 1",20000);
-  await js("document.getElementById('query').value='慢慢靠近';document.getElementById('search-form').requestSubmit()");
-  await waitFor("document.querySelector('.candidate .evidence')?.textContent.includes('慢慢靠近')",20000);
-  await waitFor("document.querySelector('.candidate img')?.naturalWidth > 0",20000);
-  await click('#play-toggle');
+  const count = model ? 3 : 1;
+  await waitFor(`document.querySelectorAll('.candidate').length === ${count}`, model ? 300000 : 20000);
+  if (model) await waitFor("document.querySelector('#library-list .library-select small')?.textContent.startsWith('可检索')",300000);
+  await js(`document.getElementById('query').value=${JSON.stringify(model ? sceneQuery : '慢慢靠近')};document.getElementById('search-form').requestSubmit()`);
+  const evidence = model ? '余弦' : '慢慢靠近';
+  await waitFor(`document.querySelector('.candidate .evidence')?.textContent.includes(${JSON.stringify(evidence)})`,30000);
+  await waitFor(`document.querySelectorAll('.candidate[data-state="ready"] img:not([hidden])').length === ${count}`,30000);
+  await waitFor("!document.getElementById('screen-poster').hidden");
+  assert.ok(await js("!document.querySelector('video') || document.querySelector('video').paused"));
+  assert.equal(await js("document.getElementById('clock').textContent"), '00:00.000');
+  if (model) {
+    const titles = await js("Array.from(document.querySelectorAll('.candidate-title'), e => e.textContent)");
+    assert.deepEqual(titles.slice(0, 2).sort(), ['asset-a', 'asset-b']);
+    console.log('Natural-language candidate order:', titles.join(', '));
+  }
+  await click('.candidate');
   await waitFor("document.querySelector('video')?.currentTime > 0.1");
-  await waitFor("document.querySelector('video')?.ended && !document.getElementById('continue').hidden",10000);
+  await waitFor("document.querySelector('video')?.ended && !document.getElementById('end-actions').hidden",25000);
   const position = await js("document.getElementById('play-state').textContent");
-  assert.ok(position.includes('03.000'), position);
+  assert.ok(position.includes(model ? '16.000' : '03.000'), position);
+  assert.ok(await js("document.querySelector('video').paused && !document.getElementById('continue').hidden"));
+  const previewPath = await js("new URL(document.querySelector('video').currentSrc).pathname");
   await click('#continue');
   await waitFor("document.getElementById('play-state').textContent.includes('续看原片')",10000);
+  assert.equal(await js("new URL(document.querySelector('video').currentSrc).pathname"), previewPath.replace(/\/preview$/, '/continue'));
+  if (model) {
+    await click('.candidate:nth-of-type(2)');
+    await waitFor("document.querySelector('video')?.currentTime > 0.1");
+    assert.equal(await js("document.querySelectorAll('video').length"), 1);
+    const switched = await js("new URL(document.querySelector('video').currentSrc).pathname");
+    assert.ok(switched.endsWith('/preview') && switched !== previewPath);
+    console.log(`Storyboard preview held at ${position} and continued the same clip. Switching selected a separate clip.`);
+  }
   await js("document.getElementById('query').value='';document.getElementById('search-form').requestSubmit()");
-  await waitFor("document.querySelectorAll('.candidate').length === 1 && !document.getElementById('result-count').textContent.includes('命中')");
+  await waitFor(`document.querySelectorAll('.candidate').length === ${count} && !document.getElementById('result-count').textContent.includes('命中')`);
   await call('Emulation.setDeviceMetricsOverride',{width:375,height:820,deviceScaleFactor:1,mobile:true});
   assert.ok(await js('document.documentElement.scrollWidth <= 375'));
-  console.log('Workbench passed: real library import, initial browsing, subtitle search, start preview, automatic out-point pause, same-file continuation, clear-search browsing and narrow viewport.');
+  console.log(`Workbench passed: library import, browsing, ${model ? 'real-model semantic search' : 'subtitle search'}, preview, out-point pause, same-file continuation and narrow viewport.`);
 } finally {
   if (chrome) {
     try { await call('Browser.close'); } catch {}
