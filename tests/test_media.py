@@ -41,7 +41,7 @@ class MediaBoundaryTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             root = Path(folder); source = root / 'vfr.mp4'
             run(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i','testsrc2=size=160x90:rate=4:duration=11',
-                 '-vf',r"select='eq(n,0)+eq(n,1)+eq(n,41)'",'-fps_mode','vfr',
+                 '-vf',r"select='eq(n,0)+eq(n,1)+eq(n,43)'",'-fps_mode','vfr',
                  '-c:v','libx264','-threads','1','-pix_fmt','yuv420p',str(source)], check=True)
             cache=PreviewCache(root)
             try:
