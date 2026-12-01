@@ -176,8 +176,12 @@ def _duration_ms(path: Path) -> int:
         if duration is not None and duration > 0:
             ends.append((start or 0) + duration)
     origin = _number(fmt.get("start_time"))
+    stream_origin = min(starts, default=None)
+    # The container start is rounded to microseconds. Recover the exact PTS when they agree.
+    if stream_origin is not None and (origin is None or abs(stream_origin - origin) <= Fraction(1, 1_000_000)):
+        origin = stream_origin
     if origin is None:
-        origin = min(starts, default=0)
+        origin = 0
     if len(ends) == len(streams):
         length = max(ends) - origin
     else:
@@ -295,12 +299,16 @@ def _clip_rows(asset_id, revision, duration_ms, sidecars, include_windows):
 
 
 @contextmanager
-def _publication(db, library_id, token):
+def _publication(db, library_id, token, *, require_root=True):
     with db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT scan_token FROM libraries WHERE id=?", (library_id,)).fetchone()
-        if row is None or row[0] != token:
+        row = db.execute("SELECT scan_token,path,root_key FROM libraries WHERE id=?", (library_id,)).fetchone()
+        if row is None or row['scan_token'] != token:
             raise _Superseded("另一个进程已开始重新扫描此库")
+        if require_root:
+            root = _root_info(Path(row['path']))
+            if root is None or _root_key(root) != row['root_key']:
+                raise CatalogError('片库根目录已更换或离线。')
         yield
 
 
@@ -315,6 +323,8 @@ def _index_file(db, library_id, token, root, source, sidecars, encoder):
     same_file = old is not None and old["file_sig"] == file_sig
     revision = old["revision"] if same_file else _media_hash(source)
     new_revision = old is None or old["revision"] != revision
+    if new_revision and _signature(_stat(source)) != file_sig:
+        raise CatalogError("素材在扫描期间发生变化")
     duration_ms = _duration_ms(source) if new_revision else old["duration_ms"]
     if new_revision or sub_sig != old["subtitle_sig"]:
         # Only TEMP receives writes while reading subtitles or generating windows.
@@ -500,7 +510,7 @@ class Catalog:
         directory = Path(data_dir).expanduser().resolve()
         directory.mkdir(parents=True, exist_ok=True)
         self._database = directory / "catalog.sqlite3"
-        with closing(self._connect()) as db:
+        with _lock_for(self._database), closing(self._connect()) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
 
@@ -556,9 +566,14 @@ class Catalog:
                               CREATE TEMP TABLE staged_vectors (clip_id TEXT PRIMARY KEY, embedding BLOB NOT NULL);""")
             initial = _root_info(root)
             error, error_count, complete = None, 0, False
+            if initial is not None and row['root_key'] != _root_key(initial):
+                # A replaced mount must never inherit the previous library's grants.
+                initial = None
             if initial is not None:
                 try:
                     for source, sidecars in _walk(root):
+                        if _root_key(_stat(root, directory=True)) != _root_key(initial):
+                            raise OSError("片库根目录在扫描期间发生变化")
                         try:
                             _index_file(db, library_id, token, root, source, sidecars, encoder)
                         except _Superseded:
@@ -579,7 +594,7 @@ class Catalog:
                 if db.execute("SELECT 1 FROM assets WHERE library_id=? LIMIT 1", (library_id,)).fetchone():
                     online = False
             status = "offline" if not online else "error" if error else "ready"
-            with _publication(db, library_id, token):
+            with _publication(db, library_id, token, require_root=bool(online)):
                 if online and complete:
                     db.execute("DELETE FROM assets WHERE library_id=? AND id NOT IN (SELECT id FROM seen)", (library_id,))
                 db.execute("UPDATE libraries SET status=?, scan_token=NULL, root_key=coalesce(?,root_key) WHERE id=?",
@@ -608,8 +623,11 @@ class Catalog:
                 lib = db.execute("SELECT path,status FROM libraries WHERE id=?", (library_id,)).fetchone()
                 if lib is None:
                     raise KeyError(library_id)
-                if lib["status"] != "offline" and _root_info(Path(lib["path"])) is not None:
-                    db.execute("INSERT INTO scope VALUES (?)", (library_id,))
+                root_info = _root_info(Path(lib['path']))
+                if lib['status'] != 'offline' and root_info is not None:
+                    stored = db.execute('SELECT root_key FROM libraries WHERE id=?', (library_id,)).fetchone()
+                    if stored and stored['root_key'] == _root_key(root_info):
+                        db.execute('INSERT INTO scope VALUES (?)', (library_id,))
             if query:
                 rows = _ranked_rows(db, query, model_query)
             else:
@@ -642,9 +660,15 @@ class Catalog:
         if not isinstance(clip_id, str):
             raise ValueError("片段 ID 无效")
         with closing(self._connect()) as db:
+            db.execute('BEGIN')
             row = db.execute(_RESULT + " WHERE c.id=?", (clip_id,)).fetchone()
             if row is None:
                 raise KeyError(clip_id)
+            library = db.execute('SELECT path,status,root_key FROM libraries WHERE id=?', (row['library_id'],)).fetchone()
+            root_info = _root_info(Path(library['path'])) if library else None
+            if not library or library['status'] == 'offline' or root_info is None or _root_key(root_info) != library['root_key']:
+                raise FileNotFoundError('片库根目录已更换或离线。')
             result = _result(row)
             result["path"] = str(_current_path(row))
+            result["file_sig"] = row["file_sig"]
             return result

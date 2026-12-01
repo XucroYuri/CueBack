@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>CueBack 闪回 · 影视片段检索</title>
+  <link rel="stylesheet" href="./style.css">
+  <script src="./app.js" defer></script>
+</head>
+<body data-panel="results">
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+    <defs>
+      <symbol id="i-brand" viewBox="0 0 32 32"><path d="M5.5 10.5v15h19"/><rect x="9.5" y="6" width="18.5" height="15.5" rx="2.5"/><path class="solid" d="m16.5 10 6 3.7-6 3.8z"/></symbol>
+      <symbol id="i-folders" viewBox="0 0 24 24"><path d="M3 7v12a2 2 0 0 0 2 2h13"/><path d="M6 5a2 2 0 0 1 2-2h4l2 3h6a1 1 0 0 1 1 1v9a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2z"/></symbol>
+      <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+      <symbol id="i-film" viewBox="0 0 24 24"><rect x="2.5" y="4.5" width="19" height="15" rx="2"/><path d="M7 4.5v15m10-15v15M3 9h4m-4 6h4m10-6h4m-4 6h4"/></symbol>
+      <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8m-4-3v3"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.7" cy="10.7" r="6.7"/><path d="m16 16 4.7 4.7"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-.7 6M20 4v6h-6"/></symbol>
+      <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="M6 5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16l-6-4-6 4z"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="m4.5 12 5 5 10-11"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+      <symbol id="i-return" viewBox="0 0 24 24"><path d="M20 6v7a2 2 0 0 1-2 2H5m5-5-5 5 5 5"/></symbol>
+      <symbol id="i-back" viewBox="0 0 24 24"><path d="m10 5-7 7 7 7m-7-7h18"/></symbol>
+      <symbol id="i-expand" viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/></symbol>
+      <symbol id="i-play" viewBox="0 0 24 24"><path class="solid" d="M7 4.7a.7.7 0 0 1 1-.6l12 7.3a.7.7 0 0 1 0 1.2L8 19.9a.7.7 0 0 1-1-.6z"/></symbol>
+      <symbol id="i-pause" viewBox="0 0 24 24"><path class="solid" d="M6 4h4v16H6zm8 0h4v16h-4z"/></symbol>
+      <symbol id="i-repeat" viewBox="0 0 24 24"><path d="M3.5 10a8.5 8.5 0 1 1 1.1 7M3.5 4.5V10H9"/></symbol>
+      <symbol id="i-sound" viewBox="0 0 24 24"><path d="m11 4-5.5 5H2v6h3.5l5.5 5zm4 4a5.5 5.5 0 0 1 0 8m3-11a9.5 9.5 0 0 1 0 14"/></symbol>
+      <symbol id="i-mute" viewBox="0 0 24 24"><path d="m11 4-5.5 5H2v6h3.5l5.5 5zm5 5 5 6m0-6-5 6"/></symbol>
+      <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.3m3.5 0h.3m3.5 0h.3m3.5 0h.3M6 12h.3m3.5 0h.3m3.5 0h.3m3.5 0h.3M8 15h8"/></symbol>
+      <symbol id="i-library" viewBox="0 0 24 24"><path d="M3 6h4v14H3zm7-3h4v17h-4zm6 3 3-1 4 14-3 1z"/></symbol>
+      <symbol id="i-cues" viewBox="0 0 24 24"><path d="M4 5v14m5-13h11M9 12h8m-8 6h11"/></symbol>
+      <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.1"/></symbol>
+    </defs>
+  </svg>
+  <a class="skip" href="#query">跳到搜索</a>
+  <header class="mast">
+    <div class="brand"><svg class="brand-mark" aria-hidden="true"><use href="#i-brand"/></svg><strong lang="en">CueBack</strong><span class="brand-cn">闪回</span></div>
+    <div class="mast-tools"><span class="service" id="service" role="status">连接服务中</span><button class="icon-btn" id="keys-open" type="button" aria-label="查看键盘快捷键" title="键盘快捷键"><svg aria-hidden="true"><use href="#i-keyboard"/></svg></button></div>
+  </header>
+  <nav class="panel-nav" aria-label="工作区视图">
+    <button type="button" data-view="libraries"><svg aria-hidden="true"><use href="#i-folders"/></svg>片库</button>
+    <button type="button" data-view="results" aria-current="page"><svg aria-hidden="true"><use href="#i-search"/></svg>候选</button>
+    <button type="button" data-view="preview" disabled><svg aria-hidden="true"><use href="#i-monitor"/></svg>预览</button>
+  </nav>
+  <div class="notice" id="favorite-notice" hidden><span id="favorite-message" role="status"></span><button type="button" id="favorite-retry" class="text-btn">重试</button></div>
+  <main class="workspace">
+    <aside class="sidebar" aria-labelledby="libraries-heading">
+      <div class="section-heading"><h2 id="libraries-heading">片库</h2><button class="icon-btn" id="refresh-libraries" type="button" title="刷新片库" aria-label="刷新片库"><svg aria-hidden="true"><use href="#i-refresh"/></svg></button></div>
+      <div class="library-scroll">
+        <button id="all-libraries" type="button" class="scope-all" aria-pressed="true"><svg aria-hidden="true"><use href="#i-folders"/></svg><span>全部片库</span><span class="scope-count" id="library-count"></span></button>
+        <div id="library-list" aria-label="限定检索范围，可选择多个片库"></div>
+        <p class="inline-note" id="library-note" role="status"></p>
+      </div>
+      <div class="sidebar-foot"><button class="outline-btn" id="add-library" type="button" hidden><svg aria-hidden="true"><use href="#i-plus"/></svg>添加片库</button><p class="model-note" id="model-note"></p></div>
+    </aside>
+    <div class="desk">
+      <section class="query-band" aria-labelledby="query-heading">
+        <div class="query-heading"><h1 id="query-heading"><label for="query">片段检索</label></h1><span class="scope-hint" id="scope-hint"></span></div>
+        <form id="search-form" role="search" class="search-form"><div class="query-box"><svg aria-hidden="true"><use href="#i-search"/></svg><input type="search" id="query" name="query" required autocomplete="off" enterkeyhint="search" placeholder="输入台词、片名或场景描述"><kbd aria-hidden="true">/</kbd></div><button type="submit" id="search-button" class="primary-btn">查找片段<svg aria-hidden="true"><use href="#i-return"/></svg></button></form>
+      </section>
+      <div class="split">
+        <section class="candidates" aria-labelledby="results-heading">
+          <div class="section-heading"><div class="heading-stack"><h2 id="results-heading">候选影片</h2><p id="result-count" class="subtle" role="status"></p></div><button class="filter-btn" id="favorite-filter" type="button" aria-pressed="false" aria-label="仅看本次结果中已收藏的片段" title="仅看本次结果中已收藏的片段" disabled><svg aria-hidden="true"><use href="#i-bookmark"/></svg>仅看收藏</button></div>
+          <div class="list-scroll" id="results-scroll"><div id="result-list" aria-label="按原片分组的检索结果"></div><div id="results-empty" class="list-empty"><span class="empty-glyph"><svg aria-hidden="true"><use id="empty-icon" href="#i-search"/></svg></span><h3 id="empty-title">正在连接服务</h3><p id="empty-detail"></p><button id="empty-action" class="outline-btn" type="button" hidden></button></div></div>
+        </section>
+        <section class="inspector" aria-labelledby="preview-heading">
+          <div class="section-heading inspector-heading"><h2 id="preview-heading">片段预览</h2><button type="button" id="focus-open" class="plain-btn" disabled><svg aria-hidden="true"><use href="#i-expand"/></svg>专注播放</button></div>
+          <div class="inspect-scroll" id="inspect-scroll">
+            <div class="viewer" id="viewer" tabindex="-1" aria-label="片段播放器" role="region">
+              <div class="focus-head"><button type="button" id="focus-back" class="plain-btn"><svg aria-hidden="true"><use href="#i-back"/></svg>返回候选</button><span id="focus-title"></span></div>
+              <div class="screen" id="screen"><div id="media-slot"></div><img id="screen-poster" alt="所选片段的起播帧" hidden>
+                <div class="screen-empty" id="screen-empty"><span class="frame-glyph" aria-hidden="true"><svg><use href="#i-film"/></svg></span><span id="screen-empty-label">等待选择片段</span></div>
+                <button type="button" id="screen-toggle" class="screen-toggle" aria-label="播放片段" hidden><span><svg aria-hidden="true"><use id="screen-icon" href="#i-play"/></svg></span></button>
+              </div>
+              <div class="transport" id="transport" hidden>
+                <div class="seek-line"><input id="seek" type="range" min="0" max="1" step="0.001" value="0" aria-label="播放位置" disabled></div>
+                <div class="transport-row"><button type="button" class="icon-btn" id="play-toggle" aria-label="播放片段" title="播放片段"><svg aria-hidden="true"><use id="play-icon" href="#i-play"/></svg></button><span class="timecode" id="clock"></span><span class="clock-end timecode" id="clock-end"></span><button type="button" class="icon-btn sound" id="mute-toggle" aria-label="静音" title="静音" aria-pressed="false"><svg aria-hidden="true"><use id="sound-icon" href="#i-sound"/></svg></button></div>
+                <div class="play-feedback"><span id="play-state" role="status"></span><button type="button" class="text-btn" id="media-retry" hidden>重试</button></div>
+                <div class="end-actions" id="end-actions" hidden><button type="button" id="replay" class="outline-btn"><svg aria-hidden="true"><use href="#i-repeat"/></svg>重播片段</button><button type="button" id="continue" class="primary-btn"><svg aria-hidden="true"><use href="#i-play"/></svg>继续看原片</button></div>
+              </div>
+            </div>
+            <div id="clip-detail" class="clip-detail" hidden>
+              <div class="film-line"><div><h3 id="film-title"></h3><p class="source-line" id="film-source"></p></div><button class="bookmark-btn" id="save" type="button" aria-pressed="false"><svg aria-hidden="true"><use href="#i-bookmark"/></svg><span id="save-label">收藏片段</span></button></div>
+              <div class="hit-heading"><h3>本片命中</h3><span id="hit-count"></span><span class="hit-order">按原片时间</span></div>
+              <div id="hit-list" aria-label="所选影片的全部命中区间"></div>
+            </div>
+            <button class="mobile-return plain-btn" type="button" id="preview-back"><svg aria-hidden="true"><use href="#i-back"/></svg>返回候选</button>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+  <template id="candidate-template"><button type="button" class="candidate"><span class="thumb"><svg aria-hidden="true"><use href="#i-film"/></svg><img alt="" width="176" height="99" loading="lazy" decoding="async" hidden></span><span class="candidate-body"><strong class="candidate-title"></strong><span class="candidate-meta"></span><span class="evidence"></span><span class="candidate-state"></span></span></button></template>
+  <template id="hit-template"><button type="button" class="hit"><span class="thumb"><svg aria-hidden="true"><use href="#i-play"/></svg><img alt="" width="112" height="63" loading="lazy" decoding="async" hidden></span><span class="hit-body"><strong class="hit-time timecode"></strong><span class="hit-evidence"></span><span class="hit-meta"></span></span></button></template>
+  <dialog id="login-dialog" aria-labelledby="login-title"><form id="login-form"><div class="dialog-head"><h2 id="login-title">登录团队服务</h2><button class="icon-btn" type="button" data-close aria-label="关闭登录框"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div><p class="dialog-copy">团队成员请输入管理员分配的访问令牌。个人片库请从桌面助手的启动链接重新打开。</p><label for="token">访问令牌</label><input id="token" type="password" required autocomplete="current-password" autofocus><p class="form-error" id="login-error" role="status"></p><div class="dialog-actions"><button type="submit" class="primary-btn">登录</button></div></form></dialog>
+  <dialog id="library-dialog" aria-labelledby="add-title"><form id="library-form"><div class="dialog-head"><h2 id="add-title">添加片库</h2><button class="icon-btn" type="button" data-close aria-label="关闭添加片库"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div><p class="dialog-copy" id="path-help"></p><label for="library-path">文件夹路径</label><div class="path-field"><input id="library-path" type="text" required autocomplete="off" spellcheck="false" aria-describedby="path-help" autofocus><button type="button" class="outline-btn" id="choose-path" hidden>选择文件夹</button></div><p class="form-error" id="library-error" role="status"></p><div class="dialog-actions"><button type="button" class="plain-btn" data-close>取消</button><button type="submit" class="primary-btn">添加并扫描</button></div></form></dialog>
+  <dialog id="keys-dialog" aria-labelledby="keys-title"><div class="dialog-head"><h2 id="keys-title">键盘快捷键</h2><button class="icon-btn" type="button" data-close aria-label="关闭快捷键"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div><dl class="key-list"><div><dt>定位搜索框</dt><dd><kbd>/</kbd></dd></div><div><dt>切换候选影片或命中区间</dt><dd><kbd>↑</kbd> <kbd>↓</kbd></dd></div><div><dt>播放当前候选</dt><dd><kbd>Enter</kbd></dd></div><div><dt>播放或暂停</dt><dd><kbd>空格</kbd></dd></div><div><dt>切换专注播放</dt><dd><kbd>F</kbd></dd></div><div><dt>返回或关闭弹窗</dt><dd><kbd>Esc</kbd></dd></div></dl></dialog>
+  <noscript><p class="noscript">请在此 WebView 或浏览器中启用 JavaScript 以连接片库。</p></noscript>
+</body>
+</html>

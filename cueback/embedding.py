@@ -12,6 +12,7 @@ import re
 import stat
 import subprocess
 from threading import Lock
+from types import ModuleType
 from typing import TYPE_CHECKING, BinaryIO, Sequence
 import wave
 
@@ -152,7 +153,7 @@ def _audio(command: list[str], stream: int, duration_ms: int) -> bytes:
 
 
 class _Encoder:
-    def __init__(self, native: litert_lm.EmbeddingEngine, api: litert_lm, fingerprint: str,
+    def __init__(self, native: litert_lm.EmbeddingEngine, api: ModuleType, fingerprint: str,
                  ffmpeg: str, ffprobe: str):
         self._native: litert_lm.EmbeddingEngine | None = native
         self._api = api
@@ -182,8 +183,9 @@ class _Encoder:
         return self._native
 
     def _encode(self, contents: str | Sequence[str | litert_lm.Content]) -> tuple[float, ...]:
+        engine = self._engine()
         try:
-            vector = self._engine().compute_embedding(contents=contents, options=self._options).embedding
+            vector = engine.compute_embedding(contents=contents, options=self._options).embedding
         except RuntimeError as exc:
             raise EmbeddingError(f'EmbeddingGemma 2 推理失败。{exc}') from exc
         if len(vector) != _DIMENSION:
@@ -213,21 +215,24 @@ class _Encoder:
         duration_ms = end_ms - start_ms
         with self._lock:
             self._engine()
+            source_state = _file_state(path)
             video, audio = _streams(self._ffprobe, path)
-            command = [
-                self._ffmpeg, '-nostdin', '-hide_banner', '-nostats', '-xerror',
+            decode_args = [
+                '-nostdin', '-hide_banner', '-nostats', '-xerror',
                 '-max_alloc', _MAX_ALLOC, '-filter_threads', '1',
                 '-protocol_whitelist', 'file', '-max_streams', _MAX_STREAMS,
                 '-threads', '1', '-max_pixels', _MAX_DECODE_PIXELS, '-err_detect', 'explode',
                 '-ss', _seconds(start_ms), '-i', str(path),
             ]
-            frames = _frames(command[:1] + ['-v', 'info'] + command[1:], video, duration_ms)
+            frames = _frames([self._ffmpeg, '-v', 'info', *decode_args], video, duration_ms)
             parts: list[str | litert_lm.Content] = []
             for timestamp, image in frames:
                 parts.extend((timestamp, self._api.Content.ImageBytes(image)))
             if audio is not None:
-                wav = _audio(command[:1] + ['-v', 'error'] + command[1:], audio, duration_ms)
+                wav = _audio([self._ffmpeg, '-v', 'error', *decode_args], audio, duration_ms)
                 parts.append(self._api.Content.AudioBytes(wav))
+            if _file_state(path) != source_state:
+                raise EmbeddingError('素材在解码期间发生变化。')
             return self._encode(parts)
 
 
@@ -236,6 +241,11 @@ def _local_file(path: str | Path) -> Path:
     if not stat.S_ISREG(path.stat().st_mode):
         raise ValueError(f'需要本地普通文件。{path}')
     return path
+
+
+def _file_state(path: Path) -> tuple[int, int, int, int, int]:
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _model_digest(path: Path) -> str:
@@ -261,6 +271,7 @@ def make_encoder(model_path: str | Path) -> _Encoder:
         raise EmbeddingError('无法加载 LiteRT-LM Python API。请安装 requirements-model.txt。') from exc
 
     ffmpeg, ffprobe = executable('ffmpeg'), executable('ffprobe')
+    model_state = _file_state(path)
     identity = {
         'preprocess': 1,  # Advance when timestamp, track, or normalization semantics change.
         'model_sha256': _model_digest(path),
@@ -280,6 +291,8 @@ def make_encoder(model_path: str | Path) -> _Encoder:
         'dimension': _DIMENSION,
     }
     fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode('utf-8')).hexdigest()
+    if _file_state(path) != model_state:
+        raise EmbeddingError('权重在计算指纹期间发生变化。')
     try:
         with api.ModelInfo(path) as info:
             capabilities = info.input_modalities
@@ -293,4 +306,10 @@ def make_encoder(model_path: str | Path) -> _Encoder:
         )
     except (OSError, RuntimeError) as exc:
         raise EmbeddingError(f'无法从本地权重初始化 EmbeddingGemma 2。{exc}') from exc
-    return _Encoder(native, api, f'embeddinggemma2-litert-cpu:{fingerprint}', ffmpeg, ffprobe)
+    try:
+        if _file_state(path) != model_state:
+            raise EmbeddingError('权重在加载期间发生变化。')
+        return _Encoder(native, api, f'embeddinggemma2-litert-cpu:{fingerprint}', ffmpeg, ffprobe)
+    except BaseException:
+        native.close()
+        raise

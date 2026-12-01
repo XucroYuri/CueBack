@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "launcher",
+  "description": "Start CueBack or open a team connection from the bundled launcher.",
+  "webviews": ["launcher"],
+  "permissions": ["allow-start-personal", "allow-connect-team"]
+}

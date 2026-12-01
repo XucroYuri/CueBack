@@ -144,9 +144,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != 'HEAD':
             self.wfile.write(payload)
 
-    def file(self, path, media_type=None):
+    def file(self, path, media_type=None, clip=None):
         with Path(path).open('rb') as stream:
             stat = os.fstat(stream.fileno())
+            if clip and clip['file_sig'] != ':'.join(str(value) for value in (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)):
+                raise FileNotFoundError('素材版本已改变。')
             size = stat.st_size
             tag = f'"{size:x}-{stat.st_mtime_ns:x}"'
             request_range = self.headers.get('Range') if self.headers.get('If-Range', tag) == tag else None
@@ -215,11 +217,15 @@ class Handler(BaseHTTPRequestHandler):
         return user
 
     def allowed_libraries(self, user):
-        return [row for row in self.app.catalog.libraries() if user.allows(row['id'])]
+        libraries = self.app.catalog.libraries()
+        if self.app.access.config:
+            roots = [Path(root).resolve() for root in self.app.access.settings().get('roots', [])]
+            libraries = [row for row in libraries if any(Path(row['path']).resolve().is_relative_to(root) for root in roots)]
+        return [row for row in libraries if user.allows(row['id'])]
 
     def clip(self, clip_id, user):
         clip = self.app.catalog.resolve(clip_id)
-        if not user.allows(clip['library_id']):
+        if clip['library_id'] not in {row['id'] for row in self.allowed_libraries(user)}:
             raise KeyError(clip_id)
         return clip
 
@@ -288,11 +294,14 @@ class Handler(BaseHTTPRequestHandler):
             raw = self.body().get('path')
             if not isinstance(raw,str) or not Path(raw).expanduser().is_absolute():
                 raise ValueError('请选择绝对目录路径。')
-            path = Path(raw).expanduser().resolve(strict=True)
+            requested = Path(raw).expanduser()
+            if '..' in requested.parts or requested.resolve(strict=True) != requested:
+                raise ValueError('片库路径不得含父目录或符号链接。')
+            path = requested.resolve(strict=True)
             if self.app.data_dir.is_relative_to(path):
                 raise ValueError('应用数据目录不能位于媒体库之内。')
             self.app.access.grant_root(path)
-            library = self.app.catalog.add_library(raw)
+            library = self.app.catalog.add_library(str(path))
             self.app.scan(library['id'])
             if self.app.access.config:
                 library.pop('path', None)
@@ -318,7 +327,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if read:
                     records=db.execute('SELECT clip,library FROM favorite WHERE owner=? ORDER BY rowid DESC',(user.name,))
-                    return self.reply(200,{'ids':[clip for clip,lib in records if user.allows(lib)]})
+                    allowed = {row['id'] for row in self.allowed_libraries(user)}
+                    return self.reply(200,{'ids':[clip for clip,lib in records if lib in allowed]})
                 req=self.body(); clip_id=req.get('id'); saved=req.get('saved')
                 if not isinstance(clip_id,str) or type(saved) is not bool:
                     raise ValueError('收藏参数无效。')
@@ -335,6 +345,8 @@ class Handler(BaseHTTPRequestHandler):
         if not match:
             raise KeyError()
         clip=self.clip(match[1],user); op=match[2]
+        if os.name == 'nt' and op in ('prepare','poster','preview','continue'):
+            raise APIError(503, 'Windows 媒体播放正在验证文件身份绑定。')
         if op=='prepare' and self.command=='POST':
             return self.reply(200,self.app.previews.prepare(clip))
         if not read:
@@ -342,7 +354,7 @@ class Handler(BaseHTTPRequestHandler):
         if op is None:
             return self.reply(200,self.result(clip))
         if op=='source':
-            return self.file(clip['path'])
+            return self.file(clip['path'], clip=clip)
         if op=='continue':
             return self.continuation(clip)
         if op not in ('preview','poster'):

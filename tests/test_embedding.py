@@ -114,6 +114,22 @@ class EncoderTests(unittest.TestCase):
                     self.encoder.encode_clip(path, 0, 1000)
             self.native.compute_embedding.assert_not_called()
 
+    def test_source_change_during_decode_rejects_the_clip(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'changing.mkv'
+            path.touch()
+
+            def changed_audio(*args):
+                path.write_bytes(b'changed')
+                return b'wav'
+
+            with patch.object(embedding, '_streams', return_value=(0, 1)), \
+                 patch.object(embedding, '_frames', return_value=[('00:00 ', b'frame')]), \
+                 patch.object(embedding, '_audio', side_effect=changed_audio):
+                with self.assertRaisesRegex(embedding.EmbeddingError, '解码期间发生变化'):
+                    self.encoder.encode_clip(path, 0, 1000)
+            self.native.compute_embedding.assert_not_called()
+
     def test_fingerprint_uses_content_runtime_and_preprocessing(self):
         api = fake_api()
         api.ModelInfo = Mock()

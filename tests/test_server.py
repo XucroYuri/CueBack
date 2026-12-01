@@ -52,6 +52,13 @@ class ServerTests(unittest.TestCase):
             self.req('/api/capabilities',headers={'Host':'evil.test'})
         self.assertEqual(raised.exception.code,403); raised.exception.close()
 
+    def test_rejects_parent_path_and_symlink_library(self):
+        link=self.root/'link';link.symlink_to(self.media, target_is_directory=True)
+        for path in (str(link), str(self.media/'..'/'library')):
+            with self.assertRaises(HTTPError) as raised:
+                self.req('/api/libraries','POST',{'path':path})
+            self.assertEqual(raised.exception.code,400); raised.exception.close()
+
     def test_real_video_search_preview_range_and_continuation(self):
         library=json.load(self.req('/api/libraries','POST',{'path':str(self.media)}))['library']
         deadline=time.monotonic()+20
@@ -94,6 +101,11 @@ class ServerTests(unittest.TestCase):
         self.assertEqual([row['id'] for row in libraries],[one['id']]);self.assertNotIn('path',libraries[0])
         results=json.load(self.req('/api/search','POST',{'query':'','library_ids':[one['id']]},client=team))['results']
         self.assertTrue(results)
+        config.write_text(json.dumps({'roots':[str(second)],'users':[{'name':'writer','token_sha256':digest(token),'libraries':[one['id']]}]}))
+        self.assertEqual(json.load(self.req('/api/libraries',client=team))['libraries'],[])
+        with self.assertRaises(HTTPError) as root_revoked:
+            self.req(results[0]['source_url'],client=team)
+        self.assertEqual(root_revoked.exception.code,404);root_revoked.exception.close()
         config.write_text(json.dumps({'roots':[str(self.root)],'users':[]}))
         with self.assertRaises(HTTPError) as raised:
             self.req(results[0]['source_url'],client=team)

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>CueBack 闪回</title>
+  <link rel="stylesheet" href="launcher.css">
+  <script defer src="launcher.js"></script>
+</head>
+<body>
+  <main>
+    <header><span class="mark" aria-hidden="true"></span><h1><span lang="en">CueBack</span> <small>闪回</small></h1></header>
+    <section aria-labelledby="personal-heading">
+      <h2 id="personal-heading">个人媒体库</h2>
+      <p>选择这台电脑上的影视目录，查找并播放片段。</p>
+      <button id="personal" class="primary" type="button">打开个人媒体库</button>
+      <p id="personal-status" class="status" role="status"></p>
+    </section>
+    <section aria-labelledby="team-heading">
+      <h2 id="team-heading">团队媒体库</h2>
+      <form id="team">
+        <label for="address">团队服务地址</label>
+        <div class="address-row"><input id="address" type="url" placeholder="https://media.example.org" required autocomplete="url" spellcheck="false" aria-describedby="team-status"><button type="submit">连接团队库</button></div>
+        <p id="team-status" class="status" role="status"></p>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

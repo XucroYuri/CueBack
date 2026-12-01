@@ -1,0 +1,12 @@
+{
+  "name": "cueback-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "cargo run --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol",
+    "build": "tauri build --config src-tauri/tauri.bundle.json"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.0"
+  }
+}

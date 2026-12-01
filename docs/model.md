@@ -50,7 +50,7 @@ bwrap --unshare-net --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp -- \
 - `make_encoder(path)` 接受本机 `.litertlm` 普通文件。初始化时核对元数据包含文本、视觉、音频和 768 维嵌入能力。`fingerprint` 覆盖模型文件的完整 SHA-256、LiteRT-LM API 版本、CPU 设置、FFmpeg/FFprobe 构建标识和预处理。相同内容的权重更换存放目录后指纹保持一致。运行期间应将权重视为不可变文件。
 - `encode_query(text)` 接受 UTF-8 长度最多 1,536 字节的非空查询，去除首尾空白并添加官方检索前缀。`encode_clip(path, start_ms, end_ms)` 接受最多 16 秒的半开区间，从第一条非封面视频轨道读取区间内首次呈现的帧，此后每隔至少约 1 秒取下一帧，最多 16 帧。按显示比例缩放到 384×384 并补齐画面，依帧 PTS 生成段内 `MM:SS` 标签。两个入口都返回同一空间的 768 维 L2 单位向量。[模型卡的查询前缀](https://gemma.ai/models/embeddinggemma/model-card-v2/#best-practices) · [官方视频帧时间戳说明](https://huggingface.co/docs/transformers/main/en/model_doc/embedding_gemma2#video-frame-sampling-controls)
 - 第一条音轨经 FFmpeg 转为同区间的 16 kHz 单声道 WAV。存在音轨时，采样失败或区间内读不到样本会报错。没有音轨的视频按时序画面编码。LiteRT-LM 将带时间标签的帧和整段 WAV 作为一个内容序列编码，视觉使用 70 token 签名，输入超过 2,048 token 时返回错误。
-- 每个编码器串行处理调用并支持 `close()`。FFmpeg 子进程只允许文件输入协议，并受超时、输出字节、轨道数及解码像素限制。帧和音频经内存传输，LiteRT-LM 编译缓存关闭。无帧的区间、损坏或不支持的编解码格式和模型不兼容都会产生显式错误。
+- 每个编码器串行处理调用并支持 `close()`。FFmpeg 子进程只允许文件输入协议，并受超时、输出字节、轨道数及解码像素限制。帧和音频经内存传输，LiteRT-LM 编译缓存关闭。解码时源片变动、区间内无可解码帧、编解码错误和模型不兼容均会报错。
 
 ## 本机实测
 

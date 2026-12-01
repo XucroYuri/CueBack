@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
+import cueback.catalog as catalog
 from cueback.catalog import Catalog, CatalogError, ModelError
 from cueback.media import executable
 
@@ -62,6 +63,40 @@ class CatalogTests(unittest.TestCase):
     def hits(self, query="", encoder=None, limit=20):
         return self.catalog.search(query, [self.lid], limit, encoder)
 
+    def test_root_swap_between_staging_and_publication(self):
+        movie(self.root / 'original.mp4', '2')
+        self.catalog.scan(self.lid)
+        old = self.hits()[0]['id']
+        original_root_info = catalog._root_info
+        calls = 0
+        def replace_during_scan(root):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.root.rename(self.base / 'removed')
+                self.root.mkdir()
+                movie(self.root / 'new.mp4', '2')
+            return original_root_info(root)
+        with patch.object(catalog, '_root_info', side_effect=replace_during_scan):
+            state = self.catalog.scan(self.lid)
+        self.assertEqual(state['status'], 'offline')
+        self.assertEqual(state['asset_count'], 1)
+        with self.assertRaises(FileNotFoundError): self.catalog.resolve(old)
+
+    def test_replaced_nonempty_root_cannot_inherit_library(self):
+        movie(self.root / 'original.mp4', '2')
+        self.catalog.scan(self.lid)
+        old = self.hits()[0]['id']
+        self.root.rename(self.base / 'offline-root')
+        self.root.mkdir()
+        movie(self.root / 'different.mp4', '2')
+        updated = self.catalog.scan(self.lid)
+        self.assertEqual(updated['status'], 'offline')
+        self.assertEqual(updated['asset_count'], 1)
+        self.assertEqual(self.hits(), [])
+        with self.assertRaises(FileNotFoundError):
+            self.catalog.resolve(old)
+
     def test_real_duration_windows_srt_vtt_and_browse(self):
         long = movie(self.root / "站台微光.mkv", "25.5", offset=5)
         short = movie(self.root / "Rain Window.mp4", "5.25", offset=3)
@@ -90,7 +125,9 @@ class CatalogTests(unittest.TestCase):
                          (12345, 13750, 9345, 25500))
         for key in ("id", "asset_id", "library_id", "revision"):
             self.assertRegex(cue[key], re.compile(r"^[A-Za-z0-9_-]+$"))
-        self.assertEqual(self.catalog.resolve(cue["id"]), {**cue, "path": str(long)})
+        resolved = self.catalog.resolve(cue["id"])
+        self.assertTrue(resolved.pop('file_sig'))
+        self.assertEqual(resolved, {**cue, "path": str(long)})
         tail, = self.hits("落幕")
         self.assertEqual((tail["evidence"], tail["start_ms"], tail["end_ms"]), ("片尾 & 落幕", 24750, 25500))
         self.assertEqual(self.hits("秘密备注"), [])
@@ -103,6 +140,13 @@ class CatalogTests(unittest.TestCase):
         self.catalog.scan(self.lid)
         clip, = self.hits()
         self.assertEqual((clip["start_ms"], clip["end_ms"], clip["duration_ms"]), (0, 4250, 4250))
+
+    def test_fractional_stream_origin_uses_exact_pts(self):
+        movie(self.root / "三分之一.mp4", "4", offset="7.333333", rate=3,
+              filters=("-video_track_timescale", "3", "-movie_timescale", "3"))
+        self.catalog.scan(self.lid)
+        clip, = self.hits()
+        self.assertEqual(clip["duration_ms"], 4000)
 
     def test_persistence_subtitle_edits_and_source_replacement(self):
         source = movie(self.root / "长镜头.mp4", "4.5")
