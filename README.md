@@ -30,4 +30,4 @@ python -m cueback serve --open
 python -m unittest discover -s tests -v
 ```
 
-测试可生成临时视频，需本机 FFmpeg。模型推理和三大桌面的签名安装包另行验证。
+测试会生成临时视频，需本机 FFmpeg。验证浏览器工作台的片库导入、搜索、出点暂停与续播，可另运行 `node tests/ui_workbench.mjs`，需要 Google Chrome。模型推理和三大桌面的签名安装包另行验证。
