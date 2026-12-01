@@ -1,7 +1,7 @@
 from array import array
 from pathlib import Path
 import json
-from subprocess import run, check_output
+from subprocess import run, check_output, PIPE, DEVNULL
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 import os
@@ -9,12 +9,29 @@ import shutil
 import unittest
 from unittest.mock import patch
 
-from cueback.media import PreviewCache, conversion, open_continuation, pin_source
+from cueback.media import (PreviewCache, conversion, file_signature, inspect_handle, inspect_path,
+                           open_continuation, pin_source)
 
 
 @unittest.skipUnless(shutil.which('ffmpeg'), 'requires FFmpeg')
 class MediaBoundaryTests(unittest.TestCase):
-    def test_windows_pin_reads_the_opened_handle_not_the_swapped_path(self):
+    @unittest.skipUnless(os.name == 'nt', 'requires native Windows file IDs')
+    def test_windows_file_id_matches_python_stat(self):
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / 'source.mp4'
+            source.write_bytes(b'not a movie, only identity matters')
+            by_path = inspect_path(source)
+            path_reference = os.stat(source)
+            with source.open('rb') as stream:
+                by_handle = inspect_handle(stream)
+                handle_reference = os.fstat(stream.fileno())
+            for attribute in ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns'):
+                self.assertEqual(getattr(by_path, attribute), getattr(path_reference, attribute), attribute)
+                self.assertEqual(getattr(by_handle, attribute), getattr(handle_reference, attribute), attribute)
+                self.assertEqual(getattr(path_reference, attribute), getattr(handle_reference, attribute), attribute)
+            self.assertEqual(file_signature(by_path), file_signature(by_handle))
+
+    def test_pin_reads_the_opened_handle_not_the_swapped_path(self):
         with TemporaryDirectory() as folder:
             root = Path(folder); source = root / 'source.mp4'; replacement = root / 'new.mp4'
             for path,color in [(source,'red'),(replacement,'blue')]:
@@ -23,36 +40,49 @@ class MediaBoundaryTests(unittest.TestCase):
             info=source.stat()
             sig=':'.join(str(x) for x in (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns))
             clip={'path':str(source),'file_sig':sig,'id':'windows','revision':'1','play_start_ms':0,'end_ms':1000}
-            image=root/'frame.png'; swapped=False; changed=None
-            with patch('cueback.media._PLATFORM','nt'):
-                try:
-                    with pin_source(clip) as (pinned,kwargs):
+            swapped=False; changed=None
+            try:
+                with pin_source(clip) as (pinned,kwargs):
+                    if os.name == 'nt':
                         self.assertEqual(pinned['path'],'fd:')
                         self.assertIn('stdin',kwargs); self.assertNotIn('pass_fds',kwargs)
-                        command=conversion(pinned,500)
+                        stdin=kwargs['stdin']
+                    else:
+                        self.assertTrue(pinned['path'].startswith('/dev/fd/'))
+                        self.assertNotIn('stdin',kwargs); self.assertIn('pass_fds',kwargs)
+                        stdin=DEVNULL
+                    command=conversion(pinned,500)
+                    if os.name == 'nt':
                         self.assertEqual(command[command.index('-protocol_whitelist')+1],'fd')
                         self.assertEqual(command[command.index('-fd')+1],'0')
                         self.assertLess(command.index('-format_whitelist'),command.index('-i'))
+                    else:
+                        self.assertEqual(command[command.index('-protocol_whitelist')+1],'file')
+                    if os.name == 'nt':
                         try:
                             replacement.replace(source); swapped=True
-                        except PermissionError:
-                            self.assertEqual(os.name,'nt')
-                        run(command+['-frames:v','1','-y',str(image)],stdin=kwargs['stdin'],check=True)
-                except FileNotFoundError as exc:
-                    changed=exc
-            pixel=check_output(['ffmpeg','-v','error','-i',str(image),'-vf','crop=1:1:0:0,format=rgb24','-f','rawvideo','-'])
+                        except OSError:
+                            pass
+                    options={'stdin':stdin,'stdout':PIPE,'stderr':PIPE,'check':True}
+                    options.update(kwargs)
+                    rendered=run(command+['-frames:v','1','-pix_fmt','rgb24','-f','rawvideo','-'],**options)
+                    if os.name != 'nt':
+                        replacement.replace(source); swapped=True
+            except FileNotFoundError as exc:
+                changed=exc
+            pixel=rendered.stdout[:3]
+            self.assertEqual(len(pixel),3,rendered.stderr.decode(errors='replace'))
             self.assertGreater(pixel[0],200); self.assertLess(pixel[2],50)
             self.assertEqual(changed is not None,swapped)
 
-    def test_windows_continuation_uses_handle_without_a_snapshot(self):
+    def test_continuation_uses_handle_without_a_snapshot(self):
         with TemporaryDirectory() as folder:
             root=Path(folder); source=root/'source.mp4'
             run(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i','testsrc2=size=160x90:rate=24:duration=3',
                  '-c:v','libx264','-threads','1','-pix_fmt','yuv420p',str(source)],check=True)
             clip={'path':str(source),'id':'windows-tail','revision':'1','play_start_ms':0,'end_ms':1000,'duration_ms':3000}
             before={path.relative_to(root) for path in root.rglob('*')}
-            with patch('cueback.media._PLATFORM','nt'):
-                proc=open_continuation(clip); data=proc.communicate(timeout=15)[0]
+            proc=open_continuation(clip); data=proc.communicate(timeout=15)[0]
             self.assertEqual(proc.returncode,0)
             self.assertEqual(data[4:8],b'ftyp')
             self.assertEqual({path.relative_to(root) for path in root.rglob('*')},before)

@@ -1,11 +1,15 @@
 """Create bounded previews and stream the source after a clip's out point."""
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass
 import hashlib
 from contextlib import contextmanager
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -30,6 +34,196 @@ def executable(name: str) -> str:
 INPUT_FORMATS = 'mov,matroska,avi,mpeg,mpegts,mpegvideo,asf,flv,ogg,mxf'
 _PLATFORM = os.name
 WINDOWS_FD_INPUT = 'fd:'
+_WINDOWS_LINK_TAGS = frozenset((0xA0000003, 0xA000000C))  # mount point / junction, symlink
+
+
+@dataclass(frozen=True)
+class FileMetadata:
+    path: Path | None
+    st_mode: int
+    st_dev: int
+    st_ino: int
+    st_size: int
+    st_mtime_ns: int
+    st_ctime_ns: int
+
+
+class _FILETIME(ctypes.Structure):
+    _fields_ = [('dwLowDateTime', wintypes.DWORD), ('dwHighDateTime', wintypes.DWORD)]
+
+
+class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ('dwFileAttributes', wintypes.DWORD),
+        ('ftCreationTime', _FILETIME),
+        ('ftLastAccessTime', _FILETIME),
+        ('ftLastWriteTime', _FILETIME),
+        ('dwVolumeSerialNumber', wintypes.DWORD),
+        ('nFileSizeHigh', wintypes.DWORD),
+        ('nFileSizeLow', wintypes.DWORD),
+        ('nNumberOfLinks', wintypes.DWORD),
+        ('nFileIndexHigh', wintypes.DWORD),
+        ('nFileIndexLow', wintypes.DWORD),
+    ]
+
+
+class _FILE_ATTRIBUTE_TAG_INFO(ctypes.Structure):
+    _fields_ = [('FileAttributes', wintypes.DWORD), ('ReparseTag', wintypes.DWORD)]
+
+
+_KERNEL32 = None
+
+
+def _kernel32():
+    global _KERNEL32
+    if _KERNEL32 is None:
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        ]
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.GetFileInformationByHandle.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION),
+        ]
+        kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+        kernel32.GetFileInformationByHandleEx.argtypes = [
+            wintypes.HANDLE, wintypes.INT, ctypes.c_void_p, wintypes.DWORD,
+        ]
+        kernel32.GetFileInformationByHandleEx.restype = wintypes.BOOL
+        kernel32.GetFinalPathNameByHandleW.argtypes = [
+            wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD,
+        ]
+        kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        _KERNEL32 = kernel32
+    return _KERNEL32
+
+
+def _windows_path(path: Path) -> str:
+    text = os.path.abspath(os.fspath(path))
+    if text.startswith('\\\\?\\'):
+        return text
+    if text.startswith('\\\\'):
+        return '\\\\?\\UNC\\' + text[2:]
+    return '\\\\?\\' + text
+
+
+def _windows_open(path: Path, *, reparse_point=False):
+    kernel32 = _kernel32()
+    flags = 0x02000000  # FILE_FLAG_BACKUP_SEMANTICS
+    if reparse_point:
+        flags |= 0x00200000  # FILE_FLAG_OPEN_REPARSE_POINT
+    ctypes.set_last_error(0)
+    handle = kernel32.CreateFileW(_windows_path(path), 0x80, 0x7, None, 3, flags, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return handle
+
+
+def _windows_time_ns(value: _FILETIME) -> int:
+    ticks = (int(value.dwHighDateTime) << 32) | int(value.dwLowDateTime)
+    return (ticks - 116444736000000000) * 100
+
+
+def _windows_handle_metadata(handle) -> FileMetadata:
+    kernel32 = _kernel32()
+    info = _BY_HANDLE_FILE_INFORMATION()
+    if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if info.dwFileAttributes & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
+        tag = _FILE_ATTRIBUTE_TAG_INFO()
+        if not kernel32.GetFileInformationByHandleEx(handle, 9, ctypes.byref(tag), ctypes.sizeof(tag)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if tag.ReparseTag in _WINDOWS_LINK_TAGS:
+            raise FileNotFoundError('路径含符号链接或目录联接')
+    mode = stat.S_IFDIR if info.dwFileAttributes & 0x10 else stat.S_IFREG
+    return FileMetadata(
+        path=None,
+        st_mode=mode,
+        st_dev=int(info.dwVolumeSerialNumber),
+        st_ino=(int(info.nFileIndexHigh) << 32) | int(info.nFileIndexLow),
+        st_size=(int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow),
+        st_mtime_ns=_windows_time_ns(info.ftLastWriteTime),
+        st_ctime_ns=_windows_time_ns(info.ftCreationTime),
+    )
+
+
+def _windows_final_path(handle) -> Path:
+    kernel32 = _kernel32()
+    size = 32768
+    while True:
+        buffer = ctypes.create_unicode_buffer(size)
+        length = kernel32.GetFinalPathNameByHandleW(handle, buffer, size, 0)
+        if not length:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if length < size:
+            break
+        size = length + 1
+    text = buffer.value
+    if text.startswith('\\\\?\\UNC\\'):
+        return Path('\\\\' + text[8:])
+    if text.startswith('\\\\?\\'):
+        return Path(text[4:])
+    return Path(text)
+
+
+def _windows_path_metadata(path: Path) -> FileMetadata:
+    candidate = Path(os.fspath(path))
+    if not candidate.is_absolute():
+        raise FileNotFoundError('路径不是绝对路径')
+    candidate = Path(os.path.abspath(candidate))
+    parts = candidate.parts
+    current = Path(parts[0])
+    for index, part in enumerate(parts):
+        if index:
+            current /= part
+        handle = _windows_open(current, reparse_point=True)
+        try:
+            info = _windows_handle_metadata(handle)
+            if index + 1 < len(parts) and not stat.S_ISDIR(info.st_mode):
+                raise FileNotFoundError('路径组件不是目录')
+            if index + 1 == len(parts):
+                return FileMetadata(_windows_final_path(handle), info.st_mode, info.st_dev, info.st_ino,
+                                    info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        finally:
+            _kernel32().CloseHandle(handle)
+    raise FileNotFoundError('目录或普通文件不可用')
+
+
+def inspect_path(path: Path, *, directory=False) -> FileMetadata:
+    """Return canonical metadata only when no path component is a link or junction."""
+    candidate = Path(path)
+    if _PLATFORM == 'nt':
+        info = _windows_path_metadata(candidate)
+    else:
+        if (not candidate.is_absolute() or candidate.is_symlink()
+                or candidate.resolve(strict=True) != candidate):
+            raise FileNotFoundError('路径含符号链接')
+        raw = candidate.lstat()
+        info = FileMetadata(candidate, raw.st_mode, raw.st_dev, raw.st_ino, raw.st_size,
+                            raw.st_mtime_ns, raw.st_ctime_ns)
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    if not expected(info.st_mode):
+        raise FileNotFoundError('目录或普通文件不可用')
+    return info
+
+
+def inspect_handle(stream) -> FileMetadata:
+    if _PLATFORM == 'nt':
+        import msvcrt
+        value = msvcrt.get_osfhandle(stream.fileno())
+        if value == -1:
+            raise OSError('无效的文件句柄')
+        info = _windows_handle_metadata(wintypes.HANDLE(value))
+    else:
+        raw = os.fstat(stream.fileno())
+        info = FileMetadata(None, raw.st_mode, raw.st_dev, raw.st_ino, raw.st_size,
+                            raw.st_mtime_ns, raw.st_ctime_ns)
+    if not stat.S_ISREG(info.st_mode):
+        raise FileNotFoundError('普通文件不可用')
+    return info
 
 
 def file_signature(info):
@@ -38,9 +232,14 @@ def file_signature(info):
 
 @contextmanager
 def pin_source(clip):
-    with Path(clip['path']).open('rb') as stream:
-        expected = clip.get('file_sig')
-        if expected and file_signature(os.fstat(stream.fileno())) != expected:
+    original = Path(clip['path'])
+    expected = clip.get('file_sig')
+    source = inspect_path(original)
+    initial = file_signature(source)
+    if expected and initial != expected:
+        raise FileNotFoundError('素材版本已改变。')
+    with source.path.open('rb') as stream:
+        if file_signature(inspect_handle(stream)) != initial:
             raise FileNotFoundError('素材版本已改变。')
         if _PLATFORM == 'posix':
             pinned = dict(clip, path=f'/dev/fd/{stream.fileno()}')
@@ -52,8 +251,8 @@ def pin_source(clip):
             yield pinned, {'stdin': stream}
         else:
             raise RuntimeError('此平台不支持安全的媒体文件句柄绑定。')
-        if expected and (file_signature(os.fstat(stream.fileno())) != expected
-                         or file_signature(Path(clip['path']).stat()) != expected):
+        if (file_signature(inspect_handle(stream)) != initial
+                or file_signature(inspect_path(original)) != initial):
             raise FileNotFoundError('素材在处理期间已改变。')
 
 

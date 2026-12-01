@@ -9,7 +9,6 @@ import math
 import os
 import re
 import sqlite3
-import stat
 import struct
 import subprocess
 import threading
@@ -20,7 +19,7 @@ from contextlib import closing, contextmanager
 from fractions import Fraction
 from pathlib import Path
 
-from .media import executable
+from .media import executable, file_signature, inspect_path
 
 
 _VIDEO = frozenset(".mp4 .m4v .mov .mkv .webm .avi .mpg .mpeg .mpe .m2v .ts .mts .m2ts .wmv .asf .flv .3gp .3g2 .ogv .vob .mxf".split())
@@ -94,13 +93,7 @@ def _id(*parts: str | int) -> str:
 
 
 def _stat(path: Path, *, directory: bool = False):
-    # Checking the leaf first also excludes dangling and cyclic symlinks during discovery.
-    if path.is_symlink() or path.resolve(strict=True) != path:
-        raise FileNotFoundError("路径含符号链接")
-    info = path.lstat()
-    if not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)):
-        raise FileNotFoundError("目录或普通文件不可用")
-    return info
+    return inspect_path(path, directory=directory)
 
 
 def _root_info(root: Path):
@@ -115,7 +108,7 @@ def _root_key(info) -> str:
 
 
 def _signature(info) -> str:
-    return f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+    return file_signature(info)
 
 
 def _current_path(row) -> Path:
@@ -124,12 +117,12 @@ def _current_path(row) -> Path:
         raise FileNotFoundError("素材路径无效")
     source = Path(row["root"]) / rel
     try:
-        current = _signature(_stat(source))
+        info = _stat(source)
     except (OSError, RuntimeError) as exc:
         raise FileNotFoundError("源文件不可用") from exc
-    if current != row["file_sig"]:
+    if _signature(info) != row["file_sig"]:
         raise FileNotFoundError("源文件已更改，请重新扫描")
-    return source
+    return info.path
 
 
 def _media_hash(path: Path) -> str:
@@ -524,10 +517,10 @@ class Catalog:
     def add_library(self, path: str) -> dict:
         if not isinstance(path, str) or not path.strip() or "\x00" in path:
             raise ValueError("请输入有效的片库目录")
-        root = Path(os.path.abspath(os.path.expanduser(path)))
-        info = _root_info(root)
+        info = _root_info(Path(os.path.abspath(os.path.expanduser(path))))
         if info is None:
             raise ValueError("片库必须是可访问且不含符号链接的目录")
+        root = info.path
         try:
             with os.scandir(root):
                 pass

@@ -1,4 +1,5 @@
 """Run with python -m unittest discover -s tests -p test_catalog.py."""
+import ctypes
 import os
 import re
 import subprocess
@@ -16,6 +17,17 @@ from cueback.media import executable
 
 RESULT_KEYS = {"id", "library_id", "asset_id", "revision", "title", "start_ms", "end_ms",
                "play_start_ms", "duration_ms", "evidence", "kind"}
+
+
+def windows_short_path(path):
+    if os.name != "nt":
+        return None
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = ctypes.windll.kernel32.GetShortPathNameW(str(path), buffer, len(buffer))
+    if not length or length >= len(buffer):
+        return None
+    short = Path(buffer.value)
+    return short if os.path.normcase(str(short)) != os.path.normcase(str(path)) else None
 
 
 def movie(path, seconds, *, color="red", offset=0, rate=4, filters=()):
@@ -63,6 +75,45 @@ class CatalogTests(unittest.TestCase):
     def hits(self, query="", encoder=None, limit=20):
         return self.catalog.search(query, [self.lid], limit, encoder)
 
+    @unittest.skipUnless(os.name == "nt", "requires native Windows path handling")
+    def test_windows_short_and_case_aliases_share_the_canonical_library(self):
+        long = self.base / "Long Windows Library Name 123"
+        long.mkdir()
+        short = windows_short_path(long)
+        if short is None:
+            self.skipTest("8.3 aliases are disabled on this volume")
+        movie(long / "clip.mp4", "2")
+        for candidate in (short, Path(str(long).upper())):
+            with self.subTest(candidate=candidate):
+                library = self.catalog.add_library(str(candidate))
+                self.assertEqual(Path(library["path"]), long)
+                self.assertEqual(library["id"], catalog._id("library", os.path.normcase(str(long))))
+                state = self.catalog.scan(library["id"])
+                self.assertEqual((state["status"], state["asset_count"]), ("ready", 1))
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows path handling")
+    def test_windows_rejects_a_junction_in_any_path_component(self):
+        target = self.base / "junction-target"
+        nested = target / "nested"
+        nested.mkdir(parents=True)
+        link = self.base / "junction-link"
+        created = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                                 capture_output=True, text=True)
+        if created.returncode:
+            self.skipTest(f"junctions unavailable: {created.stderr or created.stdout}")
+
+        def remove_junction():
+            try:
+                os.rmdir(link)
+            except OSError:
+                pass
+
+        self.addCleanup(remove_junction)
+        with self.assertRaises(ValueError):
+            self.catalog.add_library(str(link))
+        with self.assertRaises(ValueError):
+            self.catalog.add_library(str(link / "nested"))
+
     def test_root_swap_between_staging_and_publication(self):
         movie(self.root / 'original.mp4', '2')
         self.catalog.scan(self.lid)
@@ -100,9 +151,9 @@ class CatalogTests(unittest.TestCase):
     def test_real_duration_windows_srt_vtt_and_browse(self):
         long = movie(self.root / "站台微光.mkv", "25.5", offset=5)
         short = movie(self.root / "Rain Window.mp4", "5.25", offset=3)
-        (self.root / "站台微光.zh-Hans.SRT").write_text(
+        (self.root / "站台微光.zh-Hans.SRT").write_bytes((
             "1\r\n00:00:12,345 --> 00:00:13,750\r\n<i>月光</i>\r\n照进窗前。\r\n\r\n"
-            "2\r\n00:00:26,000 --> 00:00:27,000\r\n越界对白\r\n", encoding="utf-16")
+            "2\r\n00:00:26,000 --> 00:00:27,000\r\n越界对白\r\n").encode("utf-16"))
         (self.root / "站台微光.vtt").write_text(
             "WEBVTT\n\nNOTE 导演备注\n00:04.000 --> 00:05.000\n秘密备注\n\n"
             "片尾编号\n00:24.750 --> 00:30.250 align:start\n<v 主演>片尾 &amp; 落幕</v>", encoding="utf-8-sig")

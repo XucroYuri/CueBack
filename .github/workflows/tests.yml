@@ -33,3 +33,30 @@ jobs:
           python -W error::ResourceWarning -m unittest discover -s tests -v
       - name: Check front-end syntax
         run: node --check cueback/web/app.js
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Fetch and verify Windows FFmpeg
+        shell: pwsh
+        run: |
+          $version = '8.0.1'
+          $name = "ffmpeg-$version-essentials_build"
+          $archive = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Invoke-WebRequest "https://github.com/GyanD/codexffmpeg/releases/download/$version/$name.zip" -OutFile $archive
+          $expected = 'e2aaeaa0fdbc397d4794828086424d4aaa2102cef1fb6874f6ffd29c0b88b673'
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ine $expected) { throw 'Unexpected FFmpeg archive digest' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP -Force
+          (Join-Path $env:RUNNER_TEMP "$name/bin") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Run native Windows path, catalog, media and API tests
+        run: |
+          python -W error::ResourceWarning -m unittest discover -s tests -p test_catalog.py -v
+          python -W error::ResourceWarning -m unittest discover -s tests -p test_media.py -v
+          python -W error::ResourceWarning -m unittest discover -s tests -p test_server.py -v

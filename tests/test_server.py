@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ctypes
 from http.cookiejar import CookieJar
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -14,6 +16,17 @@ import unittest
 
 from cueback.access import digest
 from cueback.server import Application, Server, byte_range
+
+
+def windows_short_path(path):
+    if os.name != 'nt':
+        return None
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = ctypes.windll.kernel32.GetShortPathNameW(str(path), buffer, len(buffer))
+    if not length or length >= len(buffer):
+        return None
+    short = Path(buffer.value)
+    return short if os.path.normcase(str(short)) != os.path.normcase(str(path)) else None
 
 
 class ServerTests(unittest.TestCase):
@@ -62,6 +75,17 @@ class ServerTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as raised:
             self.req('/api/libraries','POST',{'path':str(link)})
         self.assertEqual(raised.exception.code,400); raised.exception.close()
+
+    @unittest.skipUnless(os.name == 'nt', 'requires native Windows path handling')
+    def test_windows_short_alias_library_is_accepted(self):
+        long=self.root/'Long Windows Library Name 123';long.mkdir()
+        short=windows_short_path(long)
+        if short is None:
+            self.skipTest('8.3 aliases are disabled on this volume')
+        response=self.req('/api/libraries','POST',{'path':str(short)})
+        self.assertEqual(response.status,201)
+        library=json.load(response)['library']
+        self.assertEqual(Path(library['path']),long.resolve())
 
     def test_real_video_search_preview_range_and_continuation(self):
         library=json.load(self.req('/api/libraries','POST',{'path':str(self.media)}))['library']

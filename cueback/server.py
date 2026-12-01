@@ -7,7 +7,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socket
 import json
 import mimetypes
-import os
 from pathlib import Path
 import re
 import sqlite3
@@ -19,7 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 from . import __version__
 from .access import Access, digest
 from .catalog import Catalog
-from .media import PreviewCache, open_continuation
+from .media import PreviewCache, file_signature, inspect_handle, inspect_path, open_continuation
 
 
 class APIError(Exception):
@@ -145,12 +144,13 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
 
     def file(self, path, media_type=None, clip=None):
-        with Path(path).open('rb') as stream:
-            stat = os.fstat(stream.fileno())
-            if clip and clip['file_sig'] != ':'.join(str(value) for value in (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)):
+        source = inspect_path(Path(path)).path if clip else Path(path)
+        with source.open('rb') as stream:
+            info = inspect_handle(stream)
+            if clip and clip['file_sig'] != file_signature(info):
                 raise FileNotFoundError('素材版本已改变。')
-            size = stat.st_size
-            tag = f'"{size:x}-{stat.st_mtime_ns:x}"'
+            size = info.st_size
+            tag = f'"{size:x}-{info.st_mtime_ns:x}"'
             request_range = self.headers.get('Range') if self.headers.get('If-Range', tag) == tag else None
             try:
                 start, stop, partial = byte_range(request_range, size)
@@ -300,9 +300,12 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(raw,str) or not Path(raw).expanduser().is_absolute():
                 raise ValueError('请选择绝对目录路径。')
             requested = Path(raw).expanduser()
-            if '..' in requested.parts or requested.resolve(strict=True) != requested:
+            if '..' in requested.parts:
                 raise ValueError('片库路径不得含父目录或符号链接。')
-            path = requested.resolve(strict=True)
+            try:
+                path = inspect_path(requested, directory=True).path
+            except (OSError, RuntimeError) as exc:
+                raise ValueError('片库路径不得含父目录或符号链接。') from exc
             if self.app.data_dir.is_relative_to(path):
                 raise ValueError('应用数据目录不能位于媒体库之内。')
             self.app.access.grant_root(path)
