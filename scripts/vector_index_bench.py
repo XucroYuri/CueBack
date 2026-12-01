@@ -260,7 +260,7 @@ def main() -> int:
                 f"USearch {status['version']}; cold cache hit={cold_info.cache_hit}; "
                 f"hot cache hit={hot_info.cache_hit}"
             )
-            print("This is a bounded POC, not a production-scale or 100x claim.")
+            print("This is a bounded POC, not a production-scale or end-to-end 100x claim.")
         return 0
     finally:
         if temporary is not None:
