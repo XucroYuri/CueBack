@@ -33,6 +33,8 @@ jobs:
           python -W error::ResourceWarning -m unittest discover -s tests -v
       - name: Check front-end syntax
         run: node --check cueback/web/app.js
+      - name: Exercise actual workbench in Chrome
+        run: node tests/ui_workbench.mjs
 
   windows:
     runs-on: windows-2025
