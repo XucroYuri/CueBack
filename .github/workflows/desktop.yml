@@ -105,10 +105,18 @@ jobs:
         run: |
           cargo fmt --manifest-path desktop/src-tauri/Cargo.toml --check
           cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked --features custom-protocol --target ${{ matrix.target }}
+      - name: Install desktop CLI
+        working-directory: desktop
+        run: npm ci
       - name: Build native installer
+        if: runner.os != 'macOS'
+        working-directory: desktop
+        run: npm run build -- --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} -- --locked
+      - name: Build macOS installer
+        if: runner.os == 'macOS'
         working-directory: desktop
         run: |
-          npm ci
+          npm run build -- --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} -- --locked || \
           npm run build -- --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} -- --locked
       - name: Check installed Linux resources
         if: runner.os == 'Linux'
