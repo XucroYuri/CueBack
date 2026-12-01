@@ -156,7 +156,7 @@
       if (ticket !== session) return;
       state.stage = 'idle';
       renderWorkspace();
-      if (state.query && state.libraries.length) search(state.query);
+      if (state.libraries.length) search(state.query);
     } catch (error) {
       if (ticket !== session) return;
       state.caps = null;
@@ -220,6 +220,8 @@
       if (session !== ticket || sequence !== libraryRequest) return;
       if (!Array.isArray(data?.libraries)) throw new Error('服务没有返回有效的片库列表。');
       const previousScope = [...state.scope].sort().join('\n');
+      const wasLoaded = state.librariesLoaded;
+      const previousLibraries = new Map(state.libraries.map((lib) => [String(lib.id), lib]));
       state.libraries = data.libraries;
       state.librariesLoaded = true;
       state.libraryError = '';
@@ -227,8 +229,14 @@
       state.scope = new Set([...state.scope].filter((id) => existing.has(id)));
       libraryNote(state.libraries.length ? '' : '尚未添加片库。');
       renderLibraries();
-      if (state.groups.some((group) => !existing.has(String(group.first.library_id))) || previousScope !== [...state.scope].sort().join('\n')) {
-        if (state.query && state.libraries.length) search(state.query);
+      const changed = state.groups.some((group) => !existing.has(String(group.first.library_id))) ||
+        previousScope !== [...state.scope].sort().join('\n') ||
+        (wasLoaded && (previousLibraries.size !== state.libraries.length || state.libraries.some((lib) => {
+          const prior = previousLibraries.get(String(lib.id));
+          return !prior || (working(prior) && !working(lib)) || prior.asset_count !== lib.asset_count;
+        })));
+      if (changed) {
+        if (state.libraries.length) search(state.query);
         else { state.stage = 'idle'; clearResults(); }
       }
       if (state.libraries.some(working)) scanTimer = setTimeout(loadLibraries, 2200);
@@ -245,7 +253,7 @@
     else if (state.scope.has(id)) state.scope.delete(id);
     else state.scope.add(id);
     renderLibraries();
-    if (state.query) search(state.query);
+    if (state.libraries.length) search(state.query);
     else renderWorkspace();
   }
   async function scanLibrary(id) {
@@ -351,7 +359,7 @@
   }
   async function search(query) {
     query = query.trim();
-    if (!query || state.locked || !state.libraries.length) return;
+    if (state.locked || !state.libraries.length) return;
     rememberView();
     const previous = state.clip?.key;
     queryRequest?.abort();
@@ -511,8 +519,9 @@
     else {
       const visible = state.groups.filter((group) => allowedHits(group).length);
       const count = visible.reduce((total, group) => total + allowedHits(group).length, 0);
-      text('result-count', `${visible.length} 部影片，${count} 段命中`);
-      if (!state.groups.length) showEmpty('未找到匹配片段', '试试更短的台词、片名，或调整片库范围。', 'search', () => { $('query').focus(); $('query').select(); }, '修改查询');
+      text('result-count', state.query ? `${visible.length} 部影片，${count} 段命中` : `${visible.length} 部影片`);
+      if (!state.groups.length && !state.query) showEmpty('片库还没有可播放的影片', '正在扫描时可稍后查看，或检查片库路径。', 'film');
+      else if (!state.groups.length) showEmpty('未找到匹配片段', '试试更短的台词、片名，或调整片库范围。', 'search', () => { $('query').focus(); $('query').select(); }, '修改查询');
       else if (!visible.length) showEmpty('本次结果中没有收藏', '可在片段预览中收藏命中区间。', 'bookmark', toggleFilter, '查看全部结果');
       else $('results-empty').hidden = true;
     }
@@ -874,7 +883,6 @@
   }
   $('search-form').addEventListener('submit', (event) => {
     event.preventDefault();
-    if (!$('query').value.trim()) { $('query').focus(); return; }
     search($('query').value);
   });
   $('library-list').addEventListener('click', (event) => {
