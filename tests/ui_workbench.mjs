@@ -64,7 +64,7 @@ try {
   const flags=['--headless','--remote-debugging-pipe',`--user-data-dir=${join(root,'profile')}`,
     '--disable-background-networking','--disable-extensions','--no-first-run','--mute-audio','about:blank'];
   if (process.getuid?.()===0) flags.unshift('--no-sandbox');
-  chrome=spawn(chromePath,flags,{stdio:['ignore','ignore','pipe','pipe','pipe']});
+  chrome=spawn(chromePath,flags,{stdio:['ignore','ignore','pipe','pipe','pipe'], detached:process.platform!=='win32'});
   chrome.once('exit', () => {
     for (const p of pending.values()) { clearTimeout(p.timeout); p.reject(Error('Chrome exited')); }
     pending.clear();
@@ -104,10 +104,17 @@ try {
   assert.ok(await js('document.documentElement.scrollWidth <= 375'));
   console.log('Workbench passed: real library import, initial browsing, subtitle search, start preview, automatic out-point pause, same-file continuation, clear-search browsing and narrow viewport.');
 } finally {
-  if (chrome) { try { await call('Browser.close'); } catch {} await shutdown(chrome); }
+  if (chrome) {
+    try { await call('Browser.close'); } catch {}
+    await shutdown(chrome);
+    // Chrome can leave child processes briefly writing into its private profile.
+    if (process.platform !== 'win32' && Number.isInteger(chrome.pid) && chrome.pid > 1) {
+      try { process.kill(-chrome.pid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    }
+  }
   await shutdown(service);
   // Only remove the exact directory this process created under the system temp root.
   assert.equal(dirname(realpathSync(root)),tempRoot);
   assert.ok(basename(root).startsWith('cueback-ui-smoke-'));
-  rmSync(root,{recursive:true,force:true});
+  rmSync(root,{recursive:true,force:true,maxRetries:12,retryDelay:250});
 }
