@@ -4,6 +4,7 @@ __pycache__/
 .build/
 build/
 dist/
+artifacts/
 *.egg-info/
 *.spec
 .env
