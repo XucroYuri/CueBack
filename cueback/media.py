@@ -28,6 +28,8 @@ def executable(name: str) -> str:
 
 # Admit self-contained video containers. Playlists or subtitle demuxers can open additional paths.
 INPUT_FORMATS = 'mov,matroska,avi,mpeg,mpegts,mpegvideo,asf,flv,ogg,mxf'
+_PLATFORM = os.name
+WINDOWS_FD_INPUT = 'fd:'
 
 
 def file_signature(info):
@@ -40,22 +42,31 @@ def pin_source(clip):
         expected = clip.get('file_sig')
         if expected and file_signature(os.fstat(stream.fileno())) != expected:
             raise FileNotFoundError('素材版本已改变。')
-        if os.name == 'posix':
+        if _PLATFORM == 'posix':
             pinned = dict(clip, path=f'/dev/fd/{stream.fileno()}')
             yield pinned, {'pass_fds': (stream.fileno(),)}
+        elif _PLATFORM == 'nt':
+            # Windows has no /dev/fd. Pass a duplicate of this exact handle as
+            # fd 0; FFmpeg's fd protocol is seekable for regular files.
+            pinned = dict(clip, path=WINDOWS_FD_INPUT)
+            yield pinned, {'stdin': stream}
         else:
-            # Windows shared handles need a platform-specific reopen mechanism.
-            # Revalidate before and after encoding while the original handle stays open.
-            yield clip, {}
+            raise RuntimeError('此平台不支持安全的媒体文件句柄绑定。')
         if expected and (file_signature(os.fstat(stream.fileno())) != expected
                          or file_signature(Path(clip['path']).stat()) != expected):
             raise FileNotFoundError('素材在处理期间已改变。')
 
 
 def conversion(clip: dict, first_ms: int) -> list[str]:
+    path = str(clip['path'])
+    if path == WINDOWS_FD_INPUT:
+        source = ['-protocol_whitelist', 'fd', '-format_whitelist', INPUT_FORMATS,
+                  '-fd', '0', '-i', WINDOWS_FD_INPUT]
+    else:
+        source = ['-protocol_whitelist', 'file', '-format_whitelist', INPUT_FORMATS,
+                  '-i', path]
     return [executable('ffmpeg'), '-nostdin', '-hide_banner', '-loglevel', 'error',
-            '-protocol_whitelist', 'file', '-format_whitelist', INPUT_FORMATS,
-            '-i', str(clip['path']), '-ss', f'{first_ms / 1000:.3f}']
+            *source, '-ss', f'{first_ms / 1000:.3f}']
 
 
 def tracks() -> list[str]:
@@ -74,8 +85,10 @@ def open_continuation(clip: dict) -> subprocess.Popen:
         with pin_source(clip) as (pinned, kwargs):
             command = conversion(pinned, clip['end_ms']) + tracks() + [
                 '-movflags', '+frag_keyframe+empty_moov+default_base_moof', '-frag_duration', '1000000', '-f', 'mp4', 'pipe:1']
-            proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                    stdin=subprocess.DEVNULL, **kwargs)
+            options = {'stdout': subprocess.PIPE, 'stderr': subprocess.DEVNULL,
+                       'stdin': subprocess.DEVNULL}
+            options.update(kwargs)
+            proc = subprocess.Popen(command, **options)
         return proc
     except BaseException:
         if proc is not None:
@@ -146,8 +159,10 @@ class PreviewCache:
 
     @staticmethod
     def _run(command, **kwargs):
-        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE, timeout=180, check=False, **kwargs)
+        options = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL,
+                   'stderr': subprocess.PIPE, 'timeout': 180, 'check': False}
+        options.update(kwargs)
+        result = subprocess.run(command, **options)
         if result.returncode:
             print(result.stderr[-1000:].decode(errors='replace'), file=sys.stderr)
             raise RuntimeError('无法生成此媒体的预览，请检查源片和 FFmpeg 编码器。')

@@ -220,7 +220,12 @@ class Handler(BaseHTTPRequestHandler):
         libraries = self.app.catalog.libraries()
         if self.app.access.config:
             roots = [Path(root).resolve() for root in self.app.access.settings().get('roots', [])]
-            libraries = [row for row in libraries if any(Path(row['path']).resolve().is_relative_to(root) for root in roots)]
+            def permitted(row):
+                try:
+                    return any(Path(row['path']).resolve().is_relative_to(root) for root in roots)
+                except (OSError, RuntimeError):
+                    return False
+            libraries = [row for row in libraries if permitted(row)]
         return [row for row in libraries if user.allows(row['id'])]
 
     def clip(self, clip_id, user):
@@ -345,8 +350,6 @@ class Handler(BaseHTTPRequestHandler):
         if not match:
             raise KeyError()
         clip=self.clip(match[1],user); op=match[2]
-        if os.name == 'nt' and op in ('prepare','poster','preview','continue'):
-            raise APIError(503, 'Windows 媒体播放正在验证文件身份绑定。')
         if op=='prepare' and self.command=='POST':
             return self.reply(200,self.app.previews.prepare(clip))
         if not read:

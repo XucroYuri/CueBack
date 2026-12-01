@@ -53,11 +53,15 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(raised.exception.code,403); raised.exception.close()
 
     def test_rejects_parent_path_and_symlink_library(self):
+        with self.assertRaises(HTTPError) as raised:
+            self.req('/api/libraries','POST',{'path':str(self.media/'..'/'library')})
+        self.assertEqual(raised.exception.code,400); raised.exception.close()
         link=self.root/'link';link.symlink_to(self.media, target_is_directory=True)
-        for path in (str(link), str(self.media/'..'/'library')):
-            with self.assertRaises(HTTPError) as raised:
-                self.req('/api/libraries','POST',{'path':path})
-            self.assertEqual(raised.exception.code,400); raised.exception.close()
+        if not link.is_symlink():
+            self.skipTest('symlinks are unavailable')
+        with self.assertRaises(HTTPError) as raised:
+            self.req('/api/libraries','POST',{'path':str(link)})
+        self.assertEqual(raised.exception.code,400); raised.exception.close()
 
     def test_real_video_search_preview_range_and_continuation(self):
         library=json.load(self.req('/api/libraries','POST',{'path':str(self.media)}))['library']
@@ -76,6 +80,8 @@ class ServerTests(unittest.TestCase):
             time.sleep(.1)
         self.assertEqual(ready['state'],'ready',ready)
         self.assertEqual(json.load(self.req(endpoint,'POST'))['state'],'ready')
+        poster=self.req(clip['poster_url']).read()
+        self.assertTrue(poster.startswith(b'\xff\xd8'),poster[:16])
         response=self.req(clip['preview_url'],headers={'Range':'bytes=0-15'})
         self.assertEqual(response.status,206);self.assertEqual(len(response.read()),16)
         self.assertTrue(response.headers['Content-Range'].startswith('bytes 0-15/'))
@@ -83,8 +89,8 @@ class ServerTests(unittest.TestCase):
         preview=self.root/'preview.mp4';preview.write_bytes(movie)
         v=json.loads(subprocess.check_output(['ffprobe','-v','error','-show_entries','format=duration','-of','json',str(preview)]))
         self.assertAlmostEqual(float(v['format']['duration']),(clip['end_ms']-clip['play_start_ms'])/1000,delta=.15)
-        if clip['continue_url']:
-            response=self.req(clip['continue_url']);self.assertEqual(response.headers['Content-Type'],'video/mp4');self.assertGreater(len(response.read(256)),100);response.close()
+        self.assertIsNotNone(clip['continue_url'])
+        response=self.req(clip['continue_url']);self.assertEqual(response.headers['Content-Type'],'video/mp4');self.assertGreater(len(response.read(256)),100);response.close()
         self.req('/api/favorites','POST',{'id':clip['id'],'saved':True}).read()
         self.assertIn(clip['id'],json.load(self.req('/api/favorites'))['ids'])
 
