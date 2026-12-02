@@ -283,7 +283,7 @@ class MediaBoundaryTests(unittest.TestCase):
                  '-f','lavfi','-i',r"aevalsrc='if(eq(mod(t\,0.1)\,0),0.8,0)':s=48000:d=9",
                  '-map','0:v:0','-map','1:a:0','-c:v','libx264','-threads','1','-preset','veryfast',
                  '-bf','2','-g','120','-keyint_min','120','-sc_threshold','0','-pix_fmt','yuv420p',
-                 '-c:a','aac','-b:a','96k',str(source)],check=True)
+                 '-fps_mode','passthrough','-c:a','aac','-b:a','96k',str(source)],check=True)
             probe=json.loads(check_output(['ffprobe','-v','error','-show_entries',
                                             'stream=codec_type,start_time','-of','json',str(source)]))
             starts={stream['codec_type']:float(stream['start_time']) for stream in probe['streams']}
