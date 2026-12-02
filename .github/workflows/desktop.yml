@@ -2,9 +2,16 @@ name: Desktop build
 
 on:
   workflow_dispatch:
+    inputs:
+      team_only:
+        description: 'Build and verify only the lightweight team client'
+        required: false
+        default: false
+        type: boolean
   pull_request:
     paths:
       - 'desktop/**'
+      - '!desktop/team-client/**'
       - 'cueback/**'
       - 'scripts/package-sidecar*'
       - 'pyproject.toml'
@@ -14,6 +21,7 @@ on:
     branches: [main]
     paths:
       - 'desktop/**'
+      - '!desktop/team-client/**'
       - 'cueback/**'
       - 'scripts/package-sidecar*'
       - 'pyproject.toml'
@@ -26,6 +34,7 @@ permissions:
 jobs:
   bundle:
     name: ${{ matrix.target }}
+    if: github.event_name != 'workflow_dispatch' || inputs.team_only == false
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     strategy:
@@ -139,5 +148,116 @@ jobs:
         with:
           name: cueback-${{ matrix.target }}
           path: desktop/src-tauri/target/${{ matrix.target }}/release/bundle/${{ matrix.artifact }}
+          if-no-files-found: error
+          retention-days: 14
+
+  team-bundle:
+    name: team-only ${{ matrix.target }}
+    if: github.event_name == 'workflow_dispatch' && inputs.team_only
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundle: deb
+            artifact: deb/*.deb
+            max_bytes: 16777216
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            bundle: app,dmg
+            artifact: dmg/*.dmg
+            max_bytes: 33554432
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            bundle: app,dmg
+            artifact: dmg/*.dmg
+            max_bytes: 33554432
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            bundle: nsis
+            artifact: nsis/*.exe
+            max_bytes: 33554432
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Install Rust
+        run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal --component rustfmt --target ${{ matrix.target }}
+      - name: Install Linux WebKitGTK and headless test tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential file libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libssl-dev librsvg2-dev libxdo-dev xvfb xauth dbus-daemon
+      - name: Install desktop CLI dependencies
+        run: npm ci --prefix desktop
+      - name: Check team-only packaging contract
+        run: python scripts/team-bundle.py check
+      - name: Check team Rust formatting
+        run: cargo fmt --manifest-path desktop/team-client/src-tauri/Cargo.toml --check
+      - name: Test team URL and navigation guards
+        run: cargo test --manifest-path desktop/team-client/src-tauri/Cargo.toml --locked --features custom-protocol --target ${{ matrix.target }}
+      - name: Build and size-audit team installer
+        run: python scripts/team-bundle.py build --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} --max-artifact-bytes ${{ matrix.max_bytes }}
+      - name: Install and start Linux team client
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          deb=("$GITHUB_WORKSPACE"/desktop/team-client/src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb)
+          if [[ ${#deb[@]} -ne 1 || ! -f "${deb[0]}" ]]; then
+            echo 'Expected exactly one team DEB' >&2
+            exit 1
+          fi
+          sudo apt-get install -y --no-install-recommends "${deb[0]}"
+          dpkg-deb -x "${deb[0]}" "$RUNNER_TEMP/cueback-team-installed"
+          python scripts/team-bundle.py audit-installed \
+            --root "$RUNNER_TEMP/cueback-team-installed" \
+            --binary /usr/bin/cueback-team \
+            --start
+      - name: Install and start macOS team client from DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          dmg=(desktop/team-client/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg)
+          if [[ ${#dmg[@]} -ne 1 || ! -f "${dmg[0]}" ]]; then
+            echo 'Expected exactly one team DMG' >&2
+            exit 1
+          fi
+          mount_point=$(mktemp -d "$RUNNER_TEMP/cueback-team-dmg.XXXXXXXX")
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount_point" "${dmg[0]}"
+          trap 'hdiutil detach "$mount_point"' EXIT
+          ditto "$mount_point/CueBack Team.app" "$RUNNER_TEMP/CueBack Team.app"
+          python scripts/team-bundle.py audit-installed \
+            --root "$RUNNER_TEMP/CueBack Team.app" \
+            --start --report desktop/.build/team/bundle-report.json
+      - name: Install and start Windows team client
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = 'desktop/team-client/src-tauri/target/${{ matrix.target }}/release/bundle/nsis'
+          $installers = @(Get-ChildItem -LiteralPath $dir -Filter '*.exe' -File)
+          if ($installers.Count -ne 1) { throw 'Expected exactly one team NSIS installer' }
+          $dest = Join-Path $env:RUNNER_TEMP 'cueback-team-installed'
+          $setup = Start-Process -FilePath $installers[0].FullName -ArgumentList "/S /D=$dest" -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Installer returned $($setup.ExitCode)" }
+          python scripts/team-bundle.py audit-installed --root $dest --start --report desktop/.build/team/bundle-report.json
+      - uses: actions/upload-artifact@v6
+        with:
+          name: cueback-team-${{ matrix.target }}
+          path: |
+            desktop/team-client/src-tauri/target/${{ matrix.target }}/release/bundle/${{ matrix.artifact }}
+            desktop/.build/team/bundle-report.json
           if-no-files-found: error
           retention-days: 14

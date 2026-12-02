@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>CueBack 团队版</title>
+  <link rel="stylesheet" href="launcher.css">
+  <script defer src="launcher.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <span class="mark" aria-hidden="true"></span>
+      <div class="title-block">
+        <h1><span lang="en">CueBack</span> <small>闪回</small></h1>
+        <p class="edition">团队版</p>
+      </div>
+    </header>
+    <section aria-labelledby="team-heading">
+      <h2 id="team-heading">连接团队媒体库</h2>
+      <p>输入管理员提供的服务地址。媒体、检索与模型都由团队服务负责。</p>
+      <form id="team" novalidate>
+        <label for="address">团队服务地址</label>
+        <div class="address-row">
+          <input id="address" type="url" placeholder="https://media.example.org" required
+            autocomplete="url" spellcheck="false" aria-describedby="address-hint team-status">
+          <button class="primary" type="submit">连接团队库</button>
+        </div>
+        <p id="address-hint" class="hint">仅接受 HTTPS；局域网测试可使用内网 HTTP 地址。</p>
+        <p id="team-status" class="status" role="status" aria-live="polite"></p>
+      </form>
+      <p class="note">团队窗口使用独立的临时会话，关闭后需重新登录。此客户端不包含本地媒体库、模型或媒体工具。</p>
+    </section>
+  </main>
+</body>
+</html>

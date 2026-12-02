@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "team-launcher",
+  "description": "Only the bundled launcher can open a user-selected team service.",
+  "local": true,
+  "webviews": ["launcher"],
+  "permissions": ["allow-connect-team"]
+}
