@@ -1,7 +1,7 @@
 // Real browser smoke test, no npm dependencies. Requires Chrome, FFmpeg and Python.
 import assert from 'node:assert/strict';
 import {spawn, spawnSync} from 'node:child_process';
-import {mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, realpathSync} from 'node:fs';
+import {appendFileSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, realpathSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, dirname, basename} from 'node:path';
 import {createInterface} from 'node:readline';
@@ -204,7 +204,12 @@ try {
   assert.equal(await js("document.getElementById('clock').textContent"), manualStart);
   await call('Emulation.setDeviceMetricsOverride',{width:375,height:820,deviceScaleFactor:1,mobile:true});
   assert.ok(await js('document.documentElement.scrollWidth <= 375'));
-  console.log(`Workbench passed: library import, browsing, ${model ? 'real-model semantic search' : 'subtitle search'}, preview, out-point pause, same-file continuation and narrow viewport.`);
+  // Only mutate the generated fixture inside this test's private temporary root.
+  const sourceName = model ? 'asset-a.mp4' : '站台.mp4';
+  appendFileSync(join(media, sourceName), 'changed');
+  await js("document.getElementById('all-favorites').click()");
+  await waitFor("document.getElementById('empty-detail').textContent.includes('1 段收藏的原片或版本暂不可用')");
+  console.log(`Workbench passed: library import, browsing, ${model ? 'real-model semantic search' : 'subtitle search'}, preview, out-point pause, same-file continuation, persisted favorites and stale-source feedback.`);
 } finally {
   if (chrome) {
     try { await call('Browser.close'); } catch {}
