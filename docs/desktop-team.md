@@ -77,7 +77,18 @@ Tauri 官方依据：[Capabilities](https://v2.tauri.app/security/capabilities/)
 
 `bundle-report.json` 中，`artifact_bytes` 是团队安装包的文件大小，`artifact_mib` 按 1 MiB = 1,048,576 字节换算。`personal_baseline_artifact_bytes` 是同目标、同格式的个人安装包文件大小。`savings_bytes` 等于个人基准减团队安装包大小，`savings_percent` 为该差值除以个人基准后乘以 100。没有对应基准时，这三项为 `null`。`installed_binary_bytes` 是客户端可执行文件大小，`installed_tree_bytes` 是审计目录内常规文件的字节总和，不计符号链接。Linux 安装树度量只统计 DEB 内的文件。系统运行时和编解码依赖由系统包管理器单独安装。
 
-任务运行 [打包配置检查](../scripts/team-bundle.py)、Rust 格式检查和目标平台单元测试，再检查产物体积及安装树。Linux 通过 apt 安装 DEB、解包审计并启动已安装的同一二进制。macOS 挂载 DMG 后复制其中的 `.app` 并启动。Windows 静默安装 NSIS 后审计并启动已安装客户端。超限、安装或审计失败及启动时提前退出都会使任务失败。CI 首次运行后可在对应报告中读取 Windows 和 macOS 团队包大小。
+任务运行打包配置检查、Rust 格式检查和目标平台单元测试，再检查产物体积及安装树。Linux 通过 apt 安装，macOS 从 DMG 复制应用，Windows 静默安装。四个目标均启动已安装的团队客户端。超限、安装或审计失败及启动时提前退出都会使任务失败。[打包配置检查](../scripts/team-bundle.py)
+
+`e11ee56` 的四个原生任务均已通过。验证制品和打包报告可从私有仓库下载。[团队版构建与制品](https://github.com/XucroYuri/CueBack/actions/runs/46833493773)
+
+| 平台 | 安装包字节数 | 安装包 MiB | 较历史个人包缩小 | SHA-256 |
+| --- | ---: | ---: | ---: | --- |
+| Linux x64 | 1,974,978 | 1.88 | 96.59% | `4cecd41d3267a0835f351c3b7ef299069e46d88f93414047bb9b1aa184990ea3` |
+| Apple Silicon | 1,972,675 | 1.88 | 94.04% | `8bb9760c5bfba2748122a0906a8eed75ebc0d923b8ca0401505acc48db7bab8a` |
+| Intel Mac | 2,051,868 | 1.96 | 89.10% | `79a73a4a4831fdba4dd7950960b16e39c22af405354aab55f884f0f342aa2719` |
+| Windows x64 | 3,284,126 | 3.13 | 99.00% | `7993bdbfbfa05044df0115b6ba0098bf528abe63f158fecaa2f76b69452ac4d4` |
+
+Windows x64 的个人包与团队包字节数相除为 100.09。这个比较包含两版功能与运行时分配方式的差异。团队版复用系统 WebView2，首次补齐 WebView2 的下载量和运行检索、转码服务的成本另行计量。Windows 与 macOS 的实际影片播放仍需设备验收。
 
 ## 本地实测
 
