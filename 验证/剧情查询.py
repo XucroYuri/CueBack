@@ -9,6 +9,7 @@ import base64
 import json
 from pathlib import Path
 import subprocess
+from statistics import mean
 from tempfile import TemporaryDirectory
 from time import perf_counter
 import re
@@ -48,17 +49,46 @@ def temporal_contrast(folder: Path, source: Path, encoder):
     return {'identical_frames_in_reverse_order': len(frames), 'scores': results}
 
 
+def phase_comparison(folder, media, encoder):
+    descriptions = {
+        'separated': ['两人的脸相隔一段距离，保持距离', '一对男女相距很远、面对面站着', '两个人保持距离，面对面相望'],
+        'close': ['两张脸靠得很近，鼻尖快碰到一起', '男人女人面对面，脸离得很近，即将亲吻', '两个人几乎贴着脸'],
+    }
+    queries = {name: [encoder.encode_query(text) for text in group] for name, group in descriptions.items()}
+    report = {}
+    for key, title, ranges in (
+        ('a', '站台微光', ((3000, 6000), (7000, 9500))),
+        ('b', '雨夜窗边', ((2000, 4500), (6000, 8750))),
+    ):
+        payload = media[key]['clip']
+        prefix, data = payload.split(',', 1)
+        if prefix != 'data:video/mp4;base64':
+            raise ValueError('播放样例媒体格式不受支持')
+        clip = folder / f'phase-{key}.mp4'
+        clip.write_bytes(base64.b64decode(data, validate=True))
+        phases = {}
+        for phase, (start, end) in zip(('early', 'late'), ranges):
+            vector = encoder.encode_clip(clip, start, end)
+            phases[phase] = {label: mean(sum(a * b for a, b in zip(query, vector)) for query in group)
+                             for label, group in queries.items()}
+        early, late = phases.values()
+        direction = (late['close'] - late['separated']) - (early['close'] - early['separated'])
+        report[title] = {'ranges_ms_in_preview': ranges, **phases, 'close_margin_change': direction}
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', type=Path, required=True)
     parser.add_argument('--sample', type=Path, default=Path(__file__).resolve().parents[1] / 'CueBack-片段播放示例.html')
-    parser.add_argument('--temporal', action='store_true', help='Compare two clips with identical frames in opposite order')
+    parser.add_argument('--temporal', action='store_true', help='Compare reverse order and early/late state descriptions')
     args = parser.parse_args()
     html = args.sample.read_text(encoding='utf-8')
     found = re.search(r'<script type="application/json" id="media-library">(.*?)</script>', html, re.S)
     if not found:
         raise ValueError('播放样例缺少媒体数据')
-    payload = json.loads(found.group(1))['a']['clip']
+    media = json.loads(found.group(1))
+    payload = media['a']['clip']
     prefix, data = payload.split(',', 1)
     if prefix != 'data:video/mp4;base64':
         raise ValueError('播放样例媒体格式不受支持')
@@ -92,6 +122,7 @@ def main():
                       'similarity': scores, 'query_ranked_clips': matching}
             if args.temporal:
                 report['temporal_contrast'] = temporal_contrast(Path(folder), clip, encoder)
+                report['phase_comparison'] = phase_comparison(Path(folder), media, encoder)
             print(json.dumps(report, ensure_ascii=False, indent=2))
         finally:
             encoder.close()
