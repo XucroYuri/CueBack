@@ -79,3 +79,5 @@ jobs:
         run: python -W error::ResourceWarning -m unittest discover -s tests -p test_media.py -v
       - name: Test native Windows API and authorization
         run: python -W error::ResourceWarning -m unittest discover -s tests -p test_server.py -v
+      - name: Test native Windows manual clip ranges
+        run: python -W error::ResourceWarning -m unittest discover -s tests -p test_custom_clips.py -v

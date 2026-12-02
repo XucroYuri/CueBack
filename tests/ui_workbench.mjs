@@ -148,6 +148,36 @@ try {
   await click('#continue');
   await waitFor("document.getElementById('play-state').textContent.includes('续看原片')",10000);
   assert.equal(await js("new URL(document.querySelector('video').currentSrc).pathname"), previewPath.replace(/\/preview$/, '/continue'));
+
+  await click('#trim-open');
+  assert.ok(await js("document.getElementById('trim-dialog').open"));
+  assert.equal(await js('document.activeElement.id'), 'trim-start');
+  const manualStart = model ? '00:05.000' : '00:01.250';
+  const manualEnd = model ? '00:11.500' : '00:02.500';
+  await js("document.getElementById('trim-end').value='00:00.000'");
+  await click('#trim-submit');
+  await waitFor("document.getElementById('trim-dialog').open && document.getElementById('trim-end').getAttribute('aria-invalid') === 'true'");
+  await js(`document.getElementById('trim-start').value=${JSON.stringify(manualStart)};`
+    + `document.getElementById('trim-end').value=${JSON.stringify(manualEnd)}`);
+  await click('#trim-submit');
+  await waitFor(`!document.getElementById('trim-dialog').open && document.getElementById('clock').textContent === ${JSON.stringify(manualStart)}`);
+  await waitFor("!document.getElementById('play-toggle').disabled");
+  assert.ok(await js("!document.querySelector('video') || document.querySelector('video').paused"));
+  const manualId = await js("document.querySelector('#hit-list [aria-current=true]').dataset.clip");
+  assert.notEqual(manualId, previewPath.split('/').at(-2));
+  await click('#save');
+  await waitFor("document.getElementById('save').getAttribute('aria-pressed') === 'true'");
+  await click('#play-toggle');
+  await waitFor("document.querySelector('video')?.currentTime > 0.1");
+  await waitFor("document.querySelector('video')?.ended && !document.getElementById('end-actions').hidden",15000);
+  assert.ok((await js("document.getElementById('play-state').textContent")).includes(manualEnd));
+  const manualPath = await js("new URL(document.querySelector('video').currentSrc).pathname");
+  assert.equal(manualPath.split('/').at(-2), manualId);
+  await click('#continue');
+  await waitFor("document.getElementById('play-state').textContent.includes('续看原片')");
+  assert.equal(await js("new URL(document.querySelector('video').currentSrc).pathname"), manualPath.replace(/\/preview$/, '/continue'));
+  console.log(`Manual preview confirmed from ${manualStart} to ${manualEnd}, with favorite and matching continuation.`);
+
   if (model) {
     await click('.candidate:nth-of-type(2)');
     await waitFor("document.querySelector('video')?.currentTime > 0.1");
@@ -158,6 +188,20 @@ try {
   }
   await js("document.getElementById('query').value='';document.getElementById('search-form').requestSubmit()");
   await waitFor(`document.querySelectorAll('.candidate').length === ${count} && !document.getElementById('result-count').textContent.includes('命中')`);
+  await click('#all-favorites');
+  await waitFor("document.querySelectorAll('.candidate').length === 1 && document.querySelector('#film-title')?.textContent");
+  assert.equal(await js("document.querySelector('#hit-list [aria-current=true]').dataset.clip"), manualId);
+  assert.equal(await js("document.getElementById('clock').textContent"), manualStart);
+  await click('#play-toggle');
+  await waitFor("document.querySelector('video')?.currentTime > 0.1");
+  await waitFor("document.querySelector('video')?.ended",15000);
+  assert.ok((await js("document.getElementById('play-state').textContent")).includes(manualEnd));
+  await call('Page.reload');
+  await waitFor("document.querySelector('#service')?.textContent.includes('个人') && !document.getElementById('all-favorites').disabled");
+  await click('#all-favorites');
+  await waitFor("document.querySelectorAll('.candidate').length === 1 && document.querySelector('#hit-list [aria-current=true]')");
+  assert.equal(await js("document.querySelector('#hit-list [aria-current=true]').dataset.clip"), manualId);
+  assert.equal(await js("document.getElementById('clock').textContent"), manualStart);
   await call('Emulation.setDeviceMetricsOverride',{width:375,height:820,deviceScaleFactor:1,mobile:true});
   assert.ok(await js('document.documentElement.scrollWidth <= 375'));
   console.log(`Workbench passed: library import, browsing, ${model ? 'real-model semantic search' : 'subtitle search'}, preview, out-point pause, same-file continuation and narrow viewport.`);

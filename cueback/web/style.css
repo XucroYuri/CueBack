@@ -27,6 +27,7 @@
 * { box-sizing: border-box; }
 body { margin: 0; display: flex; flex-direction: column; height: 100vh; height: 100dvh; overflow: hidden; }
 [hidden], .symbols { display: none !important; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 h1, h2, h3, p, dl, dd { margin: 0; }
 button, input { font: inherit; }
 button { display: inline-flex; align-items: center; justify-content: center; gap: .48rem; min-width: 0; min-height: 2.5rem; padding: .42rem .75rem; border: 1px solid transparent; border-radius: .4rem; color: inherit; background: none; cursor: pointer; touch-action: manipulation; transition: background-color .15s, border-color .15s, color .15s; }
@@ -176,10 +177,11 @@ button.screen-toggle, button.screen-toggle:hover:enabled, button.screen-toggle:a
 .clip-detail { padding-top: 1.1rem; }
 .film-line { display: flex; justify-content: space-between; align-items: flex-start; gap: .75rem; }
 .film-line > div { min-width: 0; }
+.clip-actions { display: flex; align-items: center; justify-content: flex-end; gap: .4rem; flex: none; flex-wrap: wrap; }
 .film-line h3 { font-size: clamp(1.1rem, 1.45vw, 1.48rem); letter-spacing: -.025em; line-height: 1.35; overflow-wrap: anywhere; }
 .source-line { margin-top: .32rem; color: var(--muted); font-size: .78rem; overflow-wrap: anywhere; }
-.bookmark-btn { flex: none; min-height: 2.2rem; font-size: .77rem; }
-.bookmark-btn svg { width: .98rem; }
+.bookmark-btn, .trim-btn { flex: none; min-height: 2.2rem; font-size: .77rem; }
+.bookmark-btn svg, .trim-btn svg { width: .98rem; }
 .hit-heading { display: flex; align-items: baseline; gap: .5rem; margin: 1.4rem 0 .52rem; padding-top: 1rem; border-top: 1px solid var(--line); }
 .hit-heading h3 { font-size: .88rem; font-weight: 650; }
 .hit-heading span { color: var(--muted); font-size: .74rem; }
@@ -199,6 +201,21 @@ dialog::backdrop { background: rgb(4 5 8 / 78%); }
 .dialog-copy { margin: .6rem 0 1.2rem; color: var(--muted); font-size: .9rem; }
 dialog label { display: block; margin: .65rem 0 .4rem; font-size: .85rem; font-weight: 580; }
 dialog input { width: 100%; min-width: 0; min-height: 2.8rem; border: 1px solid var(--control-line); border-radius: .4rem; padding: .55rem .65rem; background: var(--rail); color: var(--text); }
+.trim-target { display: flex; align-items: baseline; gap: .6rem; margin: -.25rem 0 1rem; padding: .62rem .7rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--rail); }
+.trim-target span { flex: none; color: var(--muted); font-size: .76rem; }
+.trim-target strong { min-width: 0; font-size: .86rem; font-weight: 600; overflow-wrap: anywhere; }
+.trim-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
+.trim-field { min-width: 0; }
+.trim-field label { margin-top: 0; }
+.trim-field input { font-family: var(--digits); font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
+.trim-field input[aria-invalid="true"] { border-color: var(--error); box-shadow: 0 0 0 1px var(--error); }
+.field-error { min-height: 1.25em; margin-top: .35rem; color: var(--error); font-size: .78rem; line-height: 1.4; overflow-wrap: anywhere; }
+.field-error:empty { min-height: 0; margin-top: 0; }
+.trim-help, .trim-source { color: var(--muted); font-size: .78rem; line-height: 1.55; }
+.trim-help { margin-top: .8rem; }
+.trim-source { margin-top: .28rem; color: var(--dim); font-variant-numeric: tabular-nums; }
+#trim-dialog { width: min(31rem, calc(100% - 2rem)); }
+#trim-error:empty { display: none; }
 .path-field, .dialog-actions { display: flex; gap: .55rem; }
 .path-field button { flex: none; }
 .dialog-actions { justify-content: flex-end; margin-top: 1.25rem; }
@@ -230,6 +247,11 @@ dialog input { width: 100%; min-width: 0; min-height: 2.8rem; border: 1px solid 
   .mobile-return { display: inline-flex; margin-top: 1rem; }
   .library-row .scan { width: 2.75rem; }
   .sidebar-foot { padding-bottom: max(1rem, env(safe-area-inset-bottom)); }
+}
+@media (max-width: 34rem) {
+  .film-line { flex-direction: column; }
+  .clip-actions { justify-content: flex-start; width: 100%; }
+  .trim-fields { grid-template-columns: 1fr; gap: .15rem; }
 }
 @media (pointer: coarse) {
   button, .icon-btn, .transport-row .icon-btn, .bookmark-btn, .text-btn { min-height: 2.75rem; }

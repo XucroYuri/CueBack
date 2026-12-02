@@ -339,6 +339,26 @@ class Handler(BaseHTTPRequestHandler):
                 options['candidate_index'] = self.app.candidate_index
             hits = self.app.catalog.search(query, allowed, min(limit, 200), **options) if allowed else []
             return self.reply(200, {'results':[self.result(c) for c in hits]})
+        if route == '/api/favorites/clips' and read:
+            allowed = {row['id'] for row in self.allowed_libraries(user)}
+            db = self.app.favorite_db()
+            try:
+                records = db.execute('SELECT clip,library FROM favorite WHERE owner=? ORDER BY rowid DESC',
+                                     (user.name,)).fetchall()
+            finally:
+                db.close()
+            clips, unavailable = [], 0
+            for clip_id, library_id in records:
+                if library_id not in allowed:
+                    continue
+                try:
+                    clip = self.app.catalog.resolve(clip_id)
+                except (FileNotFoundError, KeyError):
+                    unavailable += 1
+                    continue
+                if clip['library_id'] == library_id:
+                    clips.append(self.result(clip))
+            return self.reply(200, {'results': clips, 'unavailable': unavailable})
         if route == '/api/favorites':
             db=self.app.favorite_db()
             try:
@@ -358,10 +378,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200,{'saved':saved})
             finally:
                 db.close()
-        match=re.fullmatch(r'/api/clips/([\w-]+)(?:/(prepare|poster|preview|continue|source))?',route)
+        match=re.fullmatch(r'/api/clips/([\w-]+)(?:/(prepare|poster|preview|continue|source|trim))?',route)
         if not match:
             raise KeyError()
         clip=self.clip(match[1],user); op=match[2]
+        if op=='trim':
+            if self.command!='POST':
+                raise APIError(405,'请求方法无效。')
+            req=self.body()
+            created=self.app.catalog.create_manual_clip(
+                clip['id'], req.get('start_ms'), req.get('end_ms'),
+            )
+            return self.reply(201,{'clip':self.result(created)})
         if op=='prepare' and self.command=='POST':
             return self.reply(200,self.app.previews.prepare(clip))
         if not read:

@@ -34,6 +34,7 @@
       <symbol id="i-library" viewBox="0 0 24 24"><path d="M3 6h4v14H3zm7-3h4v17h-4zm6 3 3-1 4 14-3 1z"/></symbol>
       <symbol id="i-cues" viewBox="0 0 24 24"><path d="M4 5v14m5-13h11M9 12h8m-8 6h11"/></symbol>
       <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.1"/></symbol>
+      <symbol id="i-trim" viewBox="0 0 24 24"><path d="M4 8V4h4m8 0h4v4m0 8v4h-4m-8 0H4v-4"/><path d="M9 12h6"/></symbol>
     </defs>
   </svg>
   <a class="skip" href="#query">跳到搜索</a>
@@ -47,11 +48,13 @@
     <button type="button" data-view="preview" disabled><svg aria-hidden="true"><use href="#i-monitor"/></svg>预览</button>
   </nav>
   <div class="notice" id="favorite-notice" hidden><span id="favorite-message" role="status"></span><button type="button" id="favorite-retry" class="text-btn">重试</button></div>
+  <p class="sr-only" id="trim-status" role="status" aria-live="polite"></p>
   <main class="workspace">
     <aside class="sidebar" aria-labelledby="libraries-heading">
       <div class="section-heading"><h2 id="libraries-heading">片库</h2><button class="icon-btn" id="refresh-libraries" type="button" title="刷新片库" aria-label="刷新片库"><svg aria-hidden="true"><use href="#i-refresh"/></svg></button></div>
       <div class="library-scroll">
         <button id="all-libraries" type="button" class="scope-all" aria-pressed="true"><svg aria-hidden="true"><use href="#i-folders"/></svg><span>全部片库</span><span class="scope-count" id="library-count"></span></button>
+        <button id="all-favorites" type="button" class="scope-all" aria-pressed="false"><svg aria-hidden="true"><use href="#i-bookmark"/></svg><span>我的收藏</span></button>
         <div id="library-list" aria-label="限定检索范围，可选择多个片库"></div>
         <p class="inline-note" id="library-note" role="status"></p>
       </div>
@@ -84,7 +87,7 @@
               </div>
             </div>
             <div id="clip-detail" class="clip-detail" hidden>
-              <div class="film-line"><div><h3 id="film-title"></h3><p class="source-line" id="film-source"></p></div><button class="bookmark-btn" id="save" type="button" aria-pressed="false"><svg aria-hidden="true"><use href="#i-bookmark"/></svg><span id="save-label">收藏片段</span></button></div>
+              <div class="film-line"><div><h3 id="film-title"></h3><p class="source-line" id="film-source"></p></div><div class="clip-actions"><button class="outline-btn trim-btn" id="trim-open" type="button" aria-label="调整当前结果的原片入出点" disabled><svg aria-hidden="true"><use href="#i-trim"/></svg>调整入出点</button><button class="bookmark-btn" id="save" type="button" aria-pressed="false"><svg aria-hidden="true"><use href="#i-bookmark"/></svg><span id="save-label">收藏片段</span></button></div></div>
               <div class="hit-heading"><h3>本片命中</h3><span id="hit-count"></span><span class="hit-order">按原片时间</span></div>
               <div id="hit-list" aria-label="所选影片的全部命中区间"></div>
             </div>
@@ -98,6 +101,21 @@
   <template id="hit-template"><button type="button" class="hit"><span class="thumb"><svg aria-hidden="true"><use href="#i-play"/></svg><img alt="" width="112" height="63" loading="lazy" decoding="async" hidden></span><span class="hit-body"><strong class="hit-time timecode"></strong><span class="hit-evidence"></span><span class="hit-meta"></span></span></button></template>
   <dialog id="login-dialog" aria-labelledby="login-title"><form id="login-form"><div class="dialog-head"><h2 id="login-title">登录团队服务</h2><button class="icon-btn" type="button" data-close aria-label="关闭登录框"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div><p class="dialog-copy">团队成员请输入管理员分配的访问令牌。个人片库请从桌面助手的启动链接重新打开。</p><label for="token">访问令牌</label><input id="token" type="password" required autocomplete="current-password" autofocus><p class="form-error" id="login-error" role="status"></p><div class="dialog-actions"><button type="submit" class="primary-btn">登录</button></div></form></dialog>
   <dialog id="library-dialog" aria-labelledby="add-title"><form id="library-form"><div class="dialog-head"><h2 id="add-title">添加片库</h2><button class="icon-btn" type="button" data-close aria-label="关闭添加片库"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div><p class="dialog-copy" id="path-help"></p><label for="library-path">文件夹路径</label><div class="path-field"><input id="library-path" type="text" required autocomplete="off" spellcheck="false" aria-describedby="path-help" autofocus><button type="button" class="outline-btn" id="choose-path" hidden>选择文件夹</button></div><p class="form-error" id="library-error" role="status"></p><div class="dialog-actions"><button type="button" class="plain-btn" data-close>取消</button><button type="submit" class="primary-btn">添加并扫描</button></div></form></dialog>
+  <dialog id="trim-dialog" aria-labelledby="trim-title" aria-describedby="trim-copy trim-help">
+    <form id="trim-form" novalidate>
+      <div class="dialog-head"><h2 id="trim-title">调整片段入出点</h2><button class="icon-btn" type="button" data-close aria-label="关闭入出点调整"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div>
+      <p class="dialog-copy" id="trim-copy">按原片绝对时间调整这段候选片段的入点与出点。输入值默认沿用当前结果，可向前或向后微调。</p>
+      <div class="trim-target"><span>正在调整</span><strong id="trim-film"></strong></div>
+      <p class="form-error" id="trim-error" role="alert" tabindex="-1"></p>
+      <div class="trim-fields">
+        <div class="trim-field"><label for="trim-start">原片入点</label><input id="trim-start" name="start_ms" type="text" autocomplete="off" spellcheck="false" placeholder="00:01.000" aria-describedby="trim-start-error trim-help" aria-errormessage="trim-start-error" autofocus><p class="field-error" id="trim-start-error"></p></div>
+        <div class="trim-field"><label for="trim-end">原片出点</label><input id="trim-end" name="end_ms" type="text" autocomplete="off" spellcheck="false" placeholder="00:04.500" aria-describedby="trim-end-error trim-help" aria-errormessage="trim-end-error"><p class="field-error" id="trim-end-error"></p></div>
+      </div>
+      <p class="trim-help" id="trim-help">输入 mm:ss.fff 或 hh:mm:ss.fff。入出点不得越过原片；片段最短 1 毫秒，最长 120 秒。</p>
+      <p class="trim-source" id="trim-source"></p>
+      <div class="dialog-actions"><button type="button" class="plain-btn" data-close>取消</button><button type="submit" class="primary-btn" id="trim-submit">保存调整</button></div>
+    </form>
+  </dialog>
   <dialog id="keys-dialog" aria-labelledby="keys-title"><div class="dialog-head"><h2 id="keys-title">键盘快捷键</h2><button class="icon-btn" type="button" data-close aria-label="关闭快捷键"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div><dl class="key-list"><div><dt>定位搜索框</dt><dd><kbd>/</kbd></dd></div><div><dt>切换候选影片或命中区间</dt><dd><kbd>↑</kbd> <kbd>↓</kbd></dd></div><div><dt>播放当前候选</dt><dd><kbd>Enter</kbd></dd></div><div><dt>播放或暂停</dt><dd><kbd>空格</kbd></dd></div><div><dt>切换专注播放</dt><dd><kbd>F</kbd></dd></div><div><dt>返回或关闭弹窗</dt><dd><kbd>Esc</kbd></dd></div></dl></dialog>
   <noscript><p class="noscript">请在此 WebView 或浏览器中启用 JavaScript 以连接片库。</p></noscript>
 </body>

@@ -115,15 +115,26 @@ class ServerTests(unittest.TestCase):
         self.assertAlmostEqual(float(v['format']['duration']),(clip['end_ms']-clip['play_start_ms'])/1000,delta=.15)
         self.assertIsNotNone(clip['continue_url'])
         response=self.req(clip['continue_url']);self.assertEqual(response.headers['Content-Type'],'video/mp4');self.assertGreater(len(response.read(256)),100);response.close()
-        self.req('/api/favorites','POST',{'id':clip['id'],'saved':True}).read()
-        self.assertIn(clip['id'],json.load(self.req('/api/favorites'))['ids'])
+        manual = json.load(self.req('/api/clips/'+clip['id']+'/trim','POST',{'start_ms':1250,'end_ms':2500}))['clip']
+        self.req('/api/favorites','POST',{'id':manual['id'],'saved':True}).read()
+        self.assertIn(manual['id'],json.load(self.req('/api/favorites'))['ids'])
+        saved = json.load(self.req('/api/favorites/clips'))
+        self.assertEqual([item['id'] for item in saved['results']], [manual['id']])
+        self.assertEqual(saved['unavailable'], 0)
+        self.assertEqual(saved['results'][0]['play_start_ms'], 1250)
+        with (self.media / 'scene.mp4').open('ab') as stream:
+            stream.write(b'changed')
+        saved = json.load(self.req('/api/favorites/clips'))
+        self.assertEqual(saved['results'], [])
+        self.assertEqual(saved['unavailable'], 1)
 
     def test_team_user_only_sees_granted_library_and_revocation(self):
         second=self.root/'second';second.mkdir()
         one=self.app.catalog.add_library(str(self.media));two=self.app.catalog.add_library(str(second))
         self.app.catalog.scan(one['id']);self.app.catalog.scan(two['id'])
         config=self.root/'team.json';token='a-secure-test-token'
-        config.write_text(json.dumps({'roots':[str(self.root)],'users':[{'name':'writer','token_sha256':digest(token),'libraries':[one['id']]}]}))
+        other_token = 'another-team-user'
+        config.write_text(json.dumps({'roots':[str(self.root)],'users':[{'name':'writer','token_sha256':digest(token),'libraries':[one['id']]}, {'name':'reader','token_sha256':digest(other_token),'libraries':[one['id']]}]}))
         self.app.access.config=config
         team=build_opener(HTTPCookieProcessor(CookieJar()))
         self.req('/api/session','POST',{'token':token},client=team).read()
@@ -131,8 +142,14 @@ class ServerTests(unittest.TestCase):
         self.assertEqual([row['id'] for row in libraries],[one['id']]);self.assertNotIn('path',libraries[0])
         results=json.load(self.req('/api/search','POST',{'query':'','library_ids':[one['id']]},client=team))['results']
         self.assertTrue(results)
+        self.req('/api/favorites','POST',{'id':results[0]['id'],'saved':True},client=team).read()
+        self.assertEqual(len(json.load(self.req('/api/favorites/clips',client=team))['results']),1)
+        reader = build_opener(HTTPCookieProcessor(CookieJar()))
+        self.req('/api/session','POST',{'token':other_token},client=reader).read()
+        self.assertEqual(json.load(self.req('/api/favorites/clips',client=reader)),{'results':[],'unavailable':0})
         config.write_text(json.dumps({'roots':[str(second)],'users':[{'name':'writer','token_sha256':digest(token),'libraries':[one['id']]}]}))
         self.assertEqual(json.load(self.req('/api/libraries',client=team))['libraries'],[])
+        self.assertEqual(json.load(self.req('/api/favorites/clips',client=team)),{'results':[],'unavailable':0})
         with self.assertRaises(HTTPError) as root_revoked:
             self.req(results[0]['source_url'],client=team)
         self.assertEqual(root_revoked.exception.code,404);root_revoked.exception.close()

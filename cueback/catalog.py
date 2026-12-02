@@ -19,7 +19,7 @@ from contextlib import closing, contextmanager
 from fractions import Fraction
 from pathlib import Path
 
-from .media import executable, file_signature, inspect_path
+from .media import executable, file_signature, inspect_handle, inspect_path
 
 
 _VIDEO = frozenset(".mp4 .m4v .mov .mkv .webm .avi .mpg .mpeg .mpe .m2v .ts .mts .m2ts .wmv .asf .flv .3gp .3g2 .ogv .vob .mxf".split())
@@ -27,6 +27,9 @@ _SUBTITLE = {".srt", ".vtt"}
 # Self-contained video demuxers. A file submitted as a movie cannot open a playlist's other paths.
 _DEMUXERS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpeg,mpegts,mpegvideo,asf,flv,ogg,mxf"
 _GENERATION_SCHEMA_VERSION = 3
+_MANUAL_KIND = "manual"
+_MANUAL_EVIDENCE = "手动选择"
+_MANUAL_MAX_MS = 120_000
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS libraries (
     id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
@@ -436,6 +439,19 @@ def _current_path(row) -> Path:
     if _signature(info) != row["file_sig"]:
         raise FileNotFoundError("源文件已更改，请重新扫描")
     return info.path
+
+
+def _manual_range(start_ms, end_ms, duration_ms):
+    if type(start_ms) is not int or type(end_ms) is not int:
+        raise ValueError("入点和出点须为非负整数毫秒")
+    if start_ms < 0 or end_ms < 0:
+        raise ValueError("入点和出点不得为负数")
+    if end_ms - start_ms < 1:
+        raise ValueError("出点须晚于入点至少 1 毫秒")
+    if end_ms > duration_ms:
+        raise ValueError("出点超出原片时长")
+    if end_ms - start_ms > _MANUAL_MAX_MS:
+        raise ValueError("手动片段不得超过 120 秒")
 
 
 def _media_hash(path: Path) -> str:
@@ -900,7 +916,8 @@ def _ranked_rows(db, query, model_query, candidates=None):
                     SELECT c.id,a.id,c.kind,c.start_ms,c.end_ms,
                            lexical(CASE WHEN c.kind='subtitle' THEN c.evidence ELSE a.title END) AS score
                     FROM assets a JOIN clips c ON c.asset_id=a.id
-                    WHERE a.library_id IN (SELECT id FROM scope) AND (c.kind='subtitle' OR c.start_ms=0)
+                    WHERE a.library_id IN (SELECT id FROM scope)
+                      AND (c.kind='subtitle' OR (c.kind='window' AND c.start_ms=0))
                   ) WHERE score>0""")
     if model_query:
         _add_semantic_hits(db, *model_query, candidates=candidates)
@@ -915,7 +932,10 @@ def _ranked_rows(db, query, model_query, candidates=None):
 def _result(row):
     result = {key: row[key] for key in ("id", "library_id", "asset_id", "revision", "title", "start_ms",
                                         "end_ms", "duration_ms", "evidence", "kind")}
-    result["play_start_ms"] = max(0, row["start_ms"] - 3000)
+    if row["kind"] == _MANUAL_KIND:
+        result["play_start_ms"] = row["start_ms"]
+    else:
+        result["play_start_ms"] = max(0, row["start_ms"] - 3000)
     return result
 
 
@@ -1184,3 +1204,70 @@ class Catalog:
             result["path"] = str(_current_path(row))
             result["file_sig"] = row["file_sig"]
             return result
+
+    def create_manual_clip(self, source_clip_id: str, start_ms: int, end_ms: int) -> dict:
+        """Persist an absolute source range without accepting client paths or revisions."""
+        if not isinstance(source_clip_id, str) or not source_clip_id:
+            raise ValueError("源片段 ID 无效")
+        with closing(self._connect()) as db:
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                source = db.execute(_RESULT + " WHERE c.id=?", (source_clip_id,)).fetchone()
+                if source is None:
+                    raise KeyError(source_clip_id)
+                library = db.execute("SELECT status,root_key FROM libraries WHERE id=?",
+                                     (source["library_id"],)).fetchone()
+                if library is None:
+                    raise KeyError(source["library_id"])
+                _manual_range(start_ms, end_ms, source["duration_ms"])
+                source_path = _verified_manual_source(source, library)
+                clip_id = _id(source["asset_id"], source["revision"], _MANUAL_KIND, start_ms, end_ms)
+
+                try:
+                    stream = source_path.open("rb")
+                except OSError as exc:
+                    raise FileNotFoundError("源文件不可用") from exc
+                with stream:
+                    if file_signature(inspect_handle(stream)) != source["file_sig"]:
+                        raise FileNotFoundError("素材版本已改变。")
+                    existing = db.execute(_RESULT + " WHERE c.id=?", (clip_id,)).fetchone()
+                    if existing is not None:
+                        if not (
+                            existing["asset_id"] == source["asset_id"]
+                            and existing["library_id"] == source["library_id"]
+                            and existing["revision"] == source["revision"]
+                            and existing["kind"] == _MANUAL_KIND
+                            and existing["start_ms"] == start_ms
+                            and existing["end_ms"] == end_ms
+                            and existing["evidence"] == _MANUAL_EVIDENCE
+                        ):
+                            raise ValueError("片段 ID 冲突")
+                        _verified_manual_source(source, library)
+                        if file_signature(inspect_handle(stream)) != source["file_sig"]:
+                            raise FileNotFoundError("素材版本已改变。")
+                        db.commit()
+                        return _result(existing)
+
+                    db.execute("""INSERT INTO clips(id,asset_id,kind,start_ms,end_ms,evidence)
+                                  VALUES(?,?,?,?,?,?)""",
+                               (clip_id, source["asset_id"], _MANUAL_KIND, start_ms, end_ms,
+                                _MANUAL_EVIDENCE))
+                    _verified_manual_source(source, library)
+                    if file_signature(inspect_handle(stream)) != source["file_sig"]:
+                        raise FileNotFoundError("素材版本已改变。")
+                    row = db.execute(_RESULT + " WHERE c.id=?", (clip_id,)).fetchone()
+                    result = _result(row)
+                    db.commit()
+                    return result
+            except BaseException:
+                db.rollback()
+                raise
+
+
+def _verified_manual_source(source, library):
+    if library["status"] == "offline":
+        raise FileNotFoundError("片库根目录已更换或离线。")
+    root_info = _root_info(Path(source["root"]))
+    if root_info is None or _root_key(root_info) != library["root_key"]:
+        raise FileNotFoundError("片库根目录已更换或离线。")
+    return _current_path(source)
