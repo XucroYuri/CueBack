@@ -149,6 +149,8 @@ try {
   await waitFor("document.getElementById('play-state').textContent.includes('续看原片')",10000);
   assert.equal(await js("new URL(document.querySelector('video').currentSrc).pathname"), previewPath.replace(/\/preview$/, '/continue'));
 
+  const selectedTitle = await js("document.getElementById('film-title').textContent");
+  assert.ok((model ? ['asset-a', 'asset-b'] : ['站台']).includes(selectedTitle));
   await click('#trim-open');
   assert.ok(await js("document.getElementById('trim-dialog').open"));
   assert.equal(await js('document.activeElement.id'), 'trim-start');
@@ -205,8 +207,7 @@ try {
   await call('Emulation.setDeviceMetricsOverride',{width:375,height:820,deviceScaleFactor:1,mobile:true});
   assert.ok(await js('document.documentElement.scrollWidth <= 375'));
   // Only mutate the generated fixture inside this test's private temporary root.
-  const sourceName = model ? 'asset-a.mp4' : '站台.mp4';
-  appendFileSync(join(media, sourceName), 'changed');
+  appendFileSync(join(media, `${selectedTitle}.mp4`), 'changed');
   await js("document.getElementById('all-favorites').click()");
   await waitFor("document.getElementById('empty-detail').textContent.includes('1 段收藏的原片或版本暂不可用')");
   console.log(`Workbench passed: library import, browsing, ${model ? 'real-model semantic search' : 'subtitle search'}, preview, out-point pause, same-file continuation, persisted favorites and stale-source feedback.`);
