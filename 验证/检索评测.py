@@ -158,6 +158,11 @@ def main():
             from cueback.embedding import make_encoder
             encoder = make_encoder(args.model)
             stack.callback(encoder.close)
+            libraries = {library for _, _, scope, _ in cases for library in scope}
+            for library in sorted(libraries):
+                generation = catalog.generation(library, encoder.fingerprint)
+                if generation['missing_vectors'] != 0:
+                    parser.error(f'片库 {library} 尚未用该模型完成入库。')
         if args.vector_index == 'usearch':
             from cueback.vector_index import LiveCandidates
             index = LiveCandidates(catalog._database)
