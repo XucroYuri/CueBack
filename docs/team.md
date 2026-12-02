@@ -24,7 +24,9 @@ Windows 上预览、缩略图和续播将已打开的源文件句柄复制给 FF
 python -m cueback serve --data-dir /srv/cueback --team-config /etc/cueback/team.json --host 127.0.0.1 --port 8312 --public-url https://cueback.example.com
 ```
 
-将 HTTPS 反向代理的唯一入口转发到 `127.0.0.1:8312`，代理应原样传递外部 Host；应用验证 Host 和请求 Origin。使用内网私有域名和可信 TLS 证书，浏览器通过 HTTPS 登录令牌。也可直接传 `--cert` 和 `--key` 启用内置 TLS，并将 `--public-url` 指向该证书对应的 HTTPS 地址。测试时只有显式指定 `--allow-insecure-lan` 才可在非回环地址启用 HTTP；测试凭证可能被同网段设备截获。
+在服务端加 `--model` 启用多模态检索，也可在安装可选依赖后试用 `--vector-index usearch`。团队客户端沿用服务提供的检索接口。[向量检索与限制](vector-index.md)
+
+将 HTTPS 反向代理的唯一入口转发到 `127.0.0.1:8312`，代理应原样传递外部 Host，应用验证 Host 和请求 Origin。使用内网私有域名和可信 TLS 证书，浏览器通过 HTTPS 登录令牌。也可直接传 `--cert` 和 `--key` 启用内置 TLS，并将 `--public-url` 指向该证书对应的 HTTPS 地址。测试时只有显式指定 `--allow-insecure-lan` 才可在非回环地址启用 HTTP；测试凭证可能被同网段设备截获。
 
 在新服务上先用 `libraries: ["*"]` 的管理员登录并添加服务器绝对目录，查看库 ID 后填入各成员的 `libraries`。新用户或 ACL 修改写入配置文件后，服务在每个请求重新读取权限；旧会话在令牌删除后无效。正在传输中的 HTTP 响应或已被客户端接收的媒体不会被撤回。服务异常中断时在客户端重连即可；本版暂无生产级单点登录、访问审计和备份恢复，公网生产使用前须补齐。
 

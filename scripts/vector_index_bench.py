@@ -39,7 +39,7 @@ class MatrixEncoder:
         return self.queries[int(text.rsplit("-", 1)[1])]
 
 
-def build_catalog(base: Path, count: int, dimensions: int, seed: int):
+def build_catalog(base: Path, count: int, dimensions: int, seed: int, *, live: bool = False):
     rng = np.random.default_rng(seed)
     matrix = rng.normal(size=(count, dimensions)).astype(np.float32)
     matrix /= np.linalg.norm(matrix, axis=1, keepdims=True)
@@ -48,26 +48,26 @@ def build_catalog(base: Path, count: int, dimensions: int, seed: int):
     root.mkdir()
     catalog = Catalog(base / "data")
     library_id = catalog.add_library(str(root))["id"]
-    asset_path = root / "synthetic.mp4"
-    asset_path.write_bytes(b"synthetic benchmark")
+    windows_per_asset = 128 if live else count
+    stride = 16_000 if live else 0
+    pack = struct.Struct(f'<{dimensions}f').pack
     with closing(sqlite3.connect(catalog._database)) as db, db:
-        db.execute("PRAGMA foreign_keys=ON")
-        db.execute(
-            "INSERT INTO assets VALUES (?,?,?,?,?,?,?,?)",
-            ("asset-synthetic", library_id, "synthetic.mp4", "synthetic", "revision-synthetic",
-             _signature(_stat(asset_path)), "subtitle-synthetic", 16_000),
-        )
-        db.execute("INSERT INTO models VALUES (?,?)", (FINGERPRINT, dimensions))
-        db.executemany(
-            "INSERT INTO clips VALUES (?,?,?,?,?,?)",
-            ((f"clip-{index:05d}", "asset-synthetic", "window", 0, 1_000, "视频时间窗口")
-             for index in range(count)),
-        )
-        db.executemany(
-            "INSERT INTO vectors VALUES (?,?,?)",
-            ((f"clip-{index:05d}", FINGERPRINT, struct.pack(f"<{dimensions}f", *row))
-             for index, row in enumerate(matrix)),
-        )
+        db.execute('PRAGMA foreign_keys=ON')
+        db.execute('INSERT INTO models VALUES (?,?)', (FINGERPRINT, dimensions))
+        for first in range(0, count, windows_per_asset):
+            length = min(windows_per_asset, count - first)
+            asset_id = f'asset-{first}'
+            asset_path = root / f'{asset_id}.mp4'
+            asset_path.write_bytes(b'synthetic benchmark file identity')
+            db.execute('INSERT INTO assets VALUES (?,?,?,?,?,?,?,?)',
+                       (asset_id, library_id, asset_path.name, 'synthetic', 'revision-synthetic',
+                        _signature(_stat(asset_path)), 'subtitle-synthetic', max(16_000, length * stride)))
+            db.executemany('INSERT INTO clips VALUES (?,?,?,?,?,?)',
+                           ((f'clip-{first + index:05d}', asset_id, 'window', index * stride,
+                             (index + 1) * stride if live else 1_000, '视频时间窗口') for index in range(length)))
+            db.executemany('INSERT INTO vectors VALUES (?,?,?)',
+                           ((f'clip-{first + index:05d}', FINGERPRINT, pack(*matrix[first + index]))
+                            for index in range(length)))
     return catalog, library_id, matrix
 
 
@@ -104,8 +104,57 @@ def percentile(values, fraction):
     ordered = sorted(values)
     if not ordered:
         return 0.0
-    position = min(len(ordered) - 1, max(0, int((len(ordered) - 1) * fraction)))
+    position = max(0, math.ceil(len(ordered) * fraction) - 1)
     return ordered[position]
+
+
+def compare_catalog_paths(catalog, library_id, encoder, args, backend):
+    from cueback.vector_index import LiveCandidates
+
+    index = LiveCandidates(catalog._database)
+
+    class MeasuredCandidates:
+        count = 0
+
+        def window_ids(self, db, fingerprint, unit, limit):
+            candidates = index.window_ids(db, fingerprint, unit, limit)
+            if candidates is None:
+                raise RuntimeError('Live index declined the benchmark dataset')
+            self.count = len(candidates)
+            return candidates
+
+    measured = MeasuredCandidates()
+    full_times, live_times, recalls = [], [], []
+    try:
+        for number in range(args.queries):
+            query = f'query-{number}'
+            started = time.perf_counter()
+            exact = catalog.search(query, [library_id], args.top, encoder)
+            full_times.append(time.perf_counter() - started)
+            measured.count = 0
+            started = time.perf_counter()
+            live = catalog.search(query, [library_id], args.top, encoder, candidate_index=measured)
+            live_times.append(time.perf_counter() - started)
+            if len(exact) != args.top or len(live) != args.top or measured.count < args.top:
+                raise RuntimeError('Insufficient results or ANN candidates for a valid top-k comparison')
+            recalls.append(len({row['id'] for row in exact} & {row['id'] for row in live}) / args.top)
+    finally:
+        if close := getattr(index, 'close', None):
+            close()
+    return {
+        'vectors': args.count,
+        'dimensions': args.dimensions,
+        'queries': args.queries,
+        'top_k': args.top,
+        'usearch': backend['version'],
+        'recall_mean': sum(recalls) / len(recalls),
+        'recall_min': min(recalls),
+        'exact_p50_ms': percentile(full_times, .50) * 1000,
+        'exact_p95_ms': percentile(full_times, .95) * 1000,
+        'first_live_ms': live_times[0] * 1000,
+        'warm_live_p50_ms': percentile(live_times[1:], .50) * 1000,
+        'warm_live_p95_ms': percentile(live_times[1:], .95) * 1000,
+    }
 
 
 def main() -> int:
@@ -116,10 +165,13 @@ def main() -> int:
     parser.add_argument("--top", type=int, default=100)
     parser.add_argument("--seed", type=int, default=20261202)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument('--live', action='store_true', help='Compare the two full Catalog.search paths with precomputed query vectors')
     parser.add_argument("--cache", type=Path, help="optional persistent cache directory")
     args = parser.parse_args()
     if min(args.count, args.dimensions, args.queries, args.top) < 1:
         parser.error("count, dimensions, queries and top must be positive")
+    if args.top > args.count or (args.live and args.queries < 2):
+        parser.error('top must not exceed count, and --live requires at least two queries')
 
     temporary = None
     if args.cache is None:
@@ -130,7 +182,7 @@ def main() -> int:
         base.mkdir(parents=True, exist_ok=True)
 
     try:
-        catalog, library_id, matrix = build_catalog(base, args.count, args.dimensions, args.seed)
+        catalog, library_id, matrix = build_catalog(base, args.count, args.dimensions, args.seed, live=args.live)
         query_matrix = np.random.default_rng(args.seed + 1).normal(
             size=(args.queries, args.dimensions),
         ).astype(np.float32)
@@ -142,6 +194,12 @@ def main() -> int:
             print(f"USearch unavailable: {status['reason']}", file=sys.stderr)
             print("The application fallback remains the catalog's exact retrieval path.")
             return 2
+        if args.live:
+            # Keep the fixture's matrix out of the timed product path.
+            del matrix
+            report = compare_catalog_paths(catalog, library_id, encoder, args, status)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0
 
         started = time.perf_counter()
         cold_info = index.refresh(

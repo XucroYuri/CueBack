@@ -1,12 +1,18 @@
 """Run with python -m unittest discover -s tests -p test_catalog.py."""
 import ctypes
+import json
 import os
 import re
+import shutil
+import sqlite3
+import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,6 +23,28 @@ from cueback.media import executable
 
 RESULT_KEYS = {"id", "library_id", "asset_id", "revision", "title", "start_ms", "end_ms",
                "play_start_ms", "duration_ms", "evidence", "kind"}
+LEGACY_SCHEMA = """
+CREATE TABLE libraries (
+    id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'new', scan_token TEXT, root_key TEXT
+);
+CREATE TABLE assets (
+    id TEXT PRIMARY KEY, library_id TEXT NOT NULL REFERENCES libraries ON DELETE CASCADE,
+    relpath TEXT NOT NULL, title TEXT NOT NULL, revision TEXT NOT NULL,
+    file_sig TEXT NOT NULL, subtitle_sig TEXT NOT NULL, duration_ms INTEGER NOT NULL,
+    UNIQUE(library_id, relpath)
+);
+CREATE TABLE clips (
+    id TEXT PRIMARY KEY, asset_id TEXT NOT NULL REFERENCES assets ON DELETE CASCADE,
+    kind TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, evidence TEXT NOT NULL
+);
+CREATE TABLE models (fingerprint TEXT PRIMARY KEY, dimensions INTEGER NOT NULL);
+CREATE TABLE vectors (
+    clip_id TEXT NOT NULL REFERENCES clips ON DELETE CASCADE,
+    fingerprint TEXT NOT NULL REFERENCES models, embedding BLOB NOT NULL,
+    PRIMARY KEY(clip_id, fingerprint)
+) WITHOUT ROWID;
+"""
 
 
 def windows_short_path(path):
@@ -341,6 +369,21 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual([r["kind"] for r in self.hits("失约", fresh)], ["subtitle", "subtitle"])
         self.assertEqual(Catalog(self.data).search("两人缓慢靠拢", [self.lid], 20, encoder), semantic)
 
+        class CandidateIndex:
+            def window_ids(index, db, fingerprint, unit, limit):
+                self.assertEqual(fingerprint, encoder.fingerprint)
+                self.assertEqual([row[0] for row in db.execute('SELECT id FROM temp.scope')], [self.lid])
+                # Inject an out-of-scope ID to verify the final join rechecks scope.
+                foreign_id = db.execute("""SELECT c.rowid FROM clips c JOIN assets a ON c.asset_id=a.id
+                                           WHERE a.library_id=? LIMIT 1""", (oid,)).fetchone()[0]
+                local_id = db.execute('SELECT rowid FROM clips WHERE id=?', (semantic[1]['id'],)).fetchone()[0]
+                return [foreign_id, local_id]
+
+        index = CandidateIndex()
+        self.assertEqual(self.catalog.search('两人缓慢靠拢', [self.lid], 1, encoder, candidate_index=index), semantic[1:2])
+        self.assertEqual(self.catalog.search('两人缓慢靠拢', [self.lid], 20, encoder, candidate_index=index), semantic)
+        self.assertEqual(self.catalog.search('失约', [self.lid], 1, encoder, candidate_index=index), fused[:1])
+
     def test_model_failure_rolls_back_only_that_films_vectors(self):
         for name in ("a", "b"):
             (self.root / (name + ".mp4")).write_bytes(name.encode())
@@ -421,6 +464,651 @@ class CatalogTests(unittest.TestCase):
             with self.subTest(query=query, ids=ids, limit=limit), self.assertRaises(ValueError):
                 self.catalog.search(query, ids, limit)
         self.assertEqual(self.hits("anything", limit=0), [])
+
+
+class GenerationTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.root = self.base / "generation-root"
+        self.root.mkdir()
+        self.data = self.base / "generation-data"
+        self.catalog = Catalog(self.data)
+        self.library = self.catalog.add_library(str(self.root))
+        self.lid = self.library["id"]
+
+    def movie(self, name="movie.mp4", content=b"video"):
+        path = self.root / name
+        path.write_bytes(content)
+        return path
+
+    def scan(self, encoder=None, duration=24000):
+        with patch("cueback.catalog._duration_ms", return_value=duration):
+            return self.catalog.scan(self.lid, encoder)
+
+    def generation(self, fingerprint="test-v1"):
+        return self.catalog.generation(self.lid, fingerprint)
+
+    def connect(self):
+        db = sqlite3.connect(self.catalog._database, timeout=30)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        return db
+
+    def default_connect(self):
+        return sqlite3.connect(self.catalog._database, timeout=30)
+
+    def test_generation_api_is_read_only_and_validates_inputs(self):
+        initial = self.generation()
+        self.assertEqual(initial["library_id"], self.lid)
+        self.assertEqual(initial["model_fingerprint"], "test-v1")
+        self.assertGreaterEqual(initial["library_generation"], 1)
+        self.assertEqual(initial["generation"], 0)
+        self.assertIsNone(initial["missing_vectors"])
+        self.assertFalse(initial["initialized"])
+        self.assertEqual(initial["trust_scope"], "process")
+        self.assertRegex(initial["incarnation"], r"^[0-9a-f]{64}$")
+        self.assertRegex(initial["index_token"], r"^[0-9a-f]{64}$")
+        self.assertEqual(self.catalog.get_generation(self.lid, "test-v1"), initial)
+        with closing(self.connect()) as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM vector_generations").fetchone()[0], 0,
+            )
+        for library_id, fingerprint in (("", "test-v1"), (None, "test-v1"),
+                                        (self.lid, ""), (self.lid, None)):
+            with self.subTest(library_id=library_id, fingerprint=fingerprint):
+                with self.assertRaises(ValueError):
+                    self.catalog.generation(library_id, fingerprint)
+        with self.assertRaises(KeyError):
+            self.catalog.generation("missing-library", "test-v1")
+
+    def test_incarnation_prevents_cross_process_and_restore_aba_reuse(self):
+        self.movie()
+        self.scan(TestEncoder())
+        before = self.generation()
+        script = r"""
+import json
+import sys
+from cueback.catalog import Catalog
+
+catalog = Catalog(sys.argv[1])
+print(json.dumps(catalog.generation(sys.argv[2], sys.argv[3]), ensure_ascii=True))
+"""
+        observed = []
+        for _ in range(2):
+            completed = subprocess.run(
+                [sys.executable, "-B", "-c", script, str(self.data), self.lid, "test-v1"],
+                cwd=Path(catalog.__file__).resolve().parents[1],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+            observed.append(json.loads(completed.stdout))
+        persisted = ("library_generation", "generation", "missing_vectors", "initialized")
+        for current in observed:
+            for key in persisted:
+                self.assertEqual(current[key], before[key])
+            self.assertNotEqual(current["incarnation"], before["incarnation"])
+            self.assertNotEqual(current["index_token"], before["index_token"])
+        self.assertNotEqual(observed[0]["incarnation"], observed[1]["incarnation"])
+        self.assertNotEqual(observed[0]["index_token"], observed[1]["index_token"])
+
+        database = self.catalog._database
+        with closing(self.connect()) as db:
+            db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        # Keep the old file allocated so its filesystem ID cannot be reused.
+        self.assertEqual(database.resolve(), self.data / 'catalog.sqlite3')
+        parked = self.base / 'previous-catalog.sqlite3'
+        self.assertFalse(parked.exists())
+        database.rename(parked)
+        shutil.copy2(parked, database)
+        restored = self.generation()
+        for key in persisted:
+            self.assertEqual(restored[key], before[key])
+        self.assertNotEqual(restored["incarnation"], before["incarnation"])
+        self.assertNotEqual(restored["index_token"], before["index_token"])
+
+    def test_restart_and_noop_scan_preserve_generations(self):
+        source = self.movie()
+        source.with_suffix(".srt").write_text(
+            "1\n00:00:01,000 --> 00:00:02,000\n第一句\n", encoding="utf-8",
+        )
+        encoder = TestEncoder()
+        self.scan(encoder)
+        before = self.generation()
+        self.assertTrue(before["initialized"])
+        self.assertEqual(before["missing_vectors"], 0)
+
+        reopened = Catalog(self.data)
+        self.assertEqual(reopened.generation(self.lid, encoder.fingerprint), before)
+        calls = len(encoder.clips)
+        with patch("cueback.catalog._duration_ms", side_effect=AssertionError("no ffprobe expected")):
+            state = reopened.scan(self.lid, encoder)
+        self.assertEqual(state["status"], "ready")
+        self.assertEqual(len(encoder.clips), calls)
+        self.assertEqual(reopened.generation(self.lid, encoder.fingerprint), before)
+        self.assertEqual(reopened.add_library(str(self.root))["id"], self.lid)
+        self.assertEqual(reopened.generation(self.lid, encoder.fingerprint), before)
+
+        with closing(self.connect()) as db, db:
+            db.execute("UPDATE libraries SET scan_token='token-only', status='scanning' WHERE id=?",
+                       (self.lid,))
+        self.assertEqual(self.catalog.generation(self.lid, encoder.fingerprint), before)
+
+    def test_subtitle_and_source_changes_are_monotonic_and_atomic(self):
+        source = self.movie()
+        subtitle = source.with_suffix(".srt")
+        subtitle.write_text("1\n00:00:01,000 --> 00:00:02,000\n旧台词\n", encoding="utf-8")
+        encoder = TestEncoder()
+        self.scan(encoder)
+        before = self.generation()
+        window_calls = len(encoder.clips)
+
+        subtitle.write_text("1\n00:00:03,000 --> 00:00:04,000\n新台词\n", encoding="utf-8")
+        self.scan(encoder)
+        after_subtitle = self.generation()
+        self.assertGreater(after_subtitle["library_generation"], before["library_generation"])
+        self.assertGreater(after_subtitle["generation"], before["generation"])
+        self.assertEqual(after_subtitle["missing_vectors"], 0)
+        self.assertEqual(len(encoder.clips), window_calls)
+
+        source.write_bytes(b"replacement-video")
+        self.scan(encoder)
+        after_source = self.generation()
+        self.assertGreater(after_source["library_generation"], after_subtitle["library_generation"])
+        self.assertGreater(after_source["generation"], after_subtitle["generation"])
+        self.assertEqual(after_source["missing_vectors"], 0)
+        self.assertGreater(len(encoder.clips), window_calls)
+        source.unlink()
+        self.assertEqual(self.scan(encoder)["status"], "ready")
+        after_delete = self.generation()
+        self.assertGreater(after_delete["library_generation"], after_source["library_generation"])
+        self.assertGreater(after_delete["generation"], after_source["generation"])
+        self.assertEqual(after_delete["missing_vectors"], 0)
+        with closing(self.connect()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM clip_delete_guard").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM assets").fetchone()[0], 0)
+
+    def test_root_offline_transition_bumps_both_epochs_once_per_change(self):
+        self.movie()
+        self.scan(TestEncoder())
+        before = self.generation()
+        parked = self.base / "parked-root"
+        self.root.rename(parked)
+        self.root.mkdir()
+
+        state = self.scan()
+        self.assertEqual(state["status"], "offline")
+        offline = self.generation()
+        self.assertGreater(offline["library_generation"], before["library_generation"])
+        self.assertGreater(offline["generation"], before["generation"])
+
+        self.assertEqual(self.root.resolve(), self.base / 'generation-root')
+        self.root.rmdir()
+        parked.rename(self.root)
+        self.assertEqual(self.scan()["status"], "ready")
+        online = self.generation()
+        self.assertGreater(online["library_generation"], offline["library_generation"])
+        self.assertGreater(online["generation"], offline["generation"])
+
+    def test_missing_vectors_retries_model_switch_and_direct_vector_delete(self):
+        for name in ("a.mp4", "b.mp4"):
+            self.movie(name, name.encode())
+
+        def fail_b(path, start):
+            if path.stem == "b" and start:
+                raise RuntimeError("decoder failed")
+            return [2, 0]
+
+        failing = TestEncoder(fail_b)
+        with self.assertRaisesRegex(ModelError, "decoder failed"):
+            self.scan(failing)
+        failed = self.generation()
+        self.assertTrue(failed["initialized"])
+        self.assertEqual(failed["missing_vectors"], 2)
+        self.assertGreater(failed["generation"], 0)
+
+        retry = TestEncoder()
+        self.assertEqual(self.scan(retry)["status"], "ready")
+        complete = self.generation()
+        self.assertEqual(complete["missing_vectors"], 0)
+        self.assertGreater(complete["generation"], failed["generation"])
+
+        def fail_everything(path, start):
+            raise RuntimeError("model unavailable")
+
+        unavailable = TestEncoder(fail_everything)
+        unavailable.fingerprint = "test-unavailable"
+        with self.assertRaisesRegex(ModelError, "model unavailable"):
+            self.scan(unavailable)
+        no_vectors = self.generation(unavailable.fingerprint)
+        self.assertTrue(no_vectors["initialized"])
+        self.assertEqual(no_vectors["missing_vectors"], 4)
+
+        old_model = self.generation(retry.fingerprint)
+        next_model = TestEncoder()
+        next_model.fingerprint = "test-v2"
+        self.scan(next_model)
+        unchanged = self.generation(retry.fingerprint)
+        self.assertEqual(unchanged["generation"], old_model["generation"])
+        self.assertEqual(unchanged["missing_vectors"], old_model["missing_vectors"])
+        switched = self.generation(next_model.fingerprint)
+        self.assertTrue(switched["initialized"])
+        self.assertEqual(switched["missing_vectors"], 0)
+
+        with closing(self.connect()) as db:
+            clip_id = db.execute("""SELECT clip_id FROM vectors WHERE fingerprint=?
+                                    LIMIT 1""", (retry.fingerprint,)).fetchone()[0]
+            with db:
+                db.execute("DELETE FROM vectors WHERE fingerprint=? AND clip_id=?",
+                           (retry.fingerprint, clip_id))
+        deleted = self.generation(retry.fingerprint)
+        self.assertEqual(deleted["missing_vectors"], 1)
+        self.assertGreater(deleted["generation"], old_model["generation"])
+        with closing(self.connect()) as db, db:
+            db.execute("INSERT INTO vectors VALUES(?,?,?)",
+                       (clip_id, retry.fingerprint, struct.pack("<2f", 0.0, 1.0)))
+        restored = self.generation(retry.fingerprint)
+        self.assertEqual(restored["missing_vectors"], 0)
+        self.assertGreater(restored["generation"], deleted["generation"])
+        with closing(self.connect()) as db, db:
+            db.execute("UPDATE vectors SET embedding=? WHERE clip_id=? AND fingerprint=?",
+                       (struct.pack("<2f", 1.0, 0.0), clip_id, retry.fingerprint))
+        updated = self.generation(retry.fingerprint)
+        self.assertGreater(updated["library_generation"], restored["library_generation"])
+        self.assertGreater(updated["generation"], restored["generation"])
+        self.assertEqual(updated["missing_vectors"], 0)
+
+    def test_asset_delete_removes_missing_windows_and_changes_index_revision(self):
+        self.movie('indexed.mp4')
+        self.scan(TestEncoder())
+        missing = self.movie('pending.mp4', b'pending')
+        self.scan()
+        self.assertEqual(self.generation()['missing_vectors'], 2)
+        with closing(self.connect()) as db:
+            revision_sql = 'SELECT revision FROM library_index_revisions WHERE library_id=?'
+            before = db.execute(revision_sql, (self.lid,)).fetchone()[0]
+            try:
+                with db:
+                    db.execute("DELETE FROM assets WHERE relpath='pending.mp4'")
+                    self.assertNotEqual(db.execute(revision_sql, (self.lid,)).fetchone()[0], before)
+                    raise RuntimeError('rollback')
+            except RuntimeError as exc:
+                self.assertEqual(str(exc), 'rollback')
+            self.assertEqual(db.execute(revision_sql, (self.lid,)).fetchone()[0], before)
+        missing.unlink()
+        self.scan()
+        self.assertEqual(self.generation()['missing_vectors'], 0)
+        with closing(self.connect()) as db:
+            self.assertNotEqual(db.execute(revision_sql, (self.lid,)).fetchone()[0], before)
+
+    def test_insert_or_replace_vector_is_rejected_without_losing_missing_count(self):
+        for name in ("a.mp4", "b.mp4"):
+            self.movie(name, name.encode())
+        self.scan(TestEncoder())
+        with closing(self.default_connect()) as db:
+            self.assertEqual(db.execute("PRAGMA recursive_triggers").fetchone()[0], 0)
+            self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 0)
+            rows = db.execute(
+                "SELECT clip_id, fingerprint, embedding FROM vectors ORDER BY clip_id",
+            ).fetchall()
+            victim, existing = rows[0], rows[1]
+            with db:
+                db.execute(
+                    "DELETE FROM vectors WHERE clip_id=? AND fingerprint=?",
+                    victim[:2],
+                )
+        deleted = self.generation()
+        self.assertEqual(deleted["missing_vectors"], 1)
+
+        replacement = struct.pack("<2f", 0.0, 1.0)
+        with closing(self.default_connect()) as db:
+            db.execute("BEGIN")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "INSERT OR REPLACE"):
+                db.execute(
+                    "INSERT OR REPLACE INTO vectors VALUES(?,?,?)",
+                    (existing[0], existing[1], replacement),
+                )
+            db.rollback()
+            self.assertEqual(
+                db.execute(
+                    "SELECT embedding FROM vectors WHERE clip_id=? AND fingerprint=?",
+                    existing[:2],
+                ).fetchone()[0],
+                existing[2],
+            )
+            self.assertEqual(db.execute("SELECT count(*) FROM vectors").fetchone()[0], 3)
+
+        after = self.generation()
+        self.assertEqual(after, deleted)
+        self.assertEqual(after["missing_vectors"], 1)
+
+    def test_unsupported_direct_identity_and_clip_updates_are_rejected(self):
+        self.movie()
+        self.scan(TestEncoder())
+        other_root = self.base / "other-generation-root"
+        other_root.mkdir()
+        other_id = self.catalog.add_library(str(other_root))["id"]
+        before = self.generation()
+
+        with closing(self.default_connect()) as db:
+            self.assertEqual(db.execute("PRAGMA recursive_triggers").fetchone()[0], 0)
+            asset_id = db.execute("SELECT id FROM assets LIMIT 1").fetchone()[0]
+            asset_row = db.execute("SELECT * FROM assets LIMIT 1").fetchone()
+            clip_row = db.execute("SELECT * FROM clips WHERE kind='window' LIMIT 1").fetchone()
+            vector_key = db.execute(
+                "SELECT clip_id, fingerprint FROM vectors LIMIT 1",
+            ).fetchone()
+            attempts = (
+                ("UPDATE assets SET library_id=?", (other_id,), "素材 ID"),
+                ("INSERT OR REPLACE INTO assets VALUES(?,?,?,?,?,?,?,?)",
+                 (asset_row[0], other_id, *asset_row[2:]), "INSERT OR REPLACE"),
+                ("UPDATE clips SET start_ms=start_ms + 1", (), "更新片段"),
+                ("UPDATE vectors SET clip_id='replacement-clip'", (), "向量 ID"),
+                ("UPDATE vectors SET fingerprint='test-v2'", (), "向量 ID"),
+            )
+            for statement, parameters, message in attempts:
+                with self.subTest(statement=statement):
+                    db.execute("BEGIN")
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, message):
+                        db.execute(statement, parameters)
+                    db.rollback()
+            db.execute("BEGIN")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "INSERT OR REPLACE"):
+                db.execute("INSERT OR REPLACE INTO clips VALUES(?,?,?,?,?,?)", clip_row)
+            db.rollback()
+            self.assertEqual(
+                db.execute("SELECT library_id FROM assets WHERE id=?", (asset_id,)).fetchone()[0],
+                self.lid,
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT clip_id, fingerprint FROM vectors LIMIT 1",
+                ).fetchone(),
+                vector_key,
+            )
+        self.assertEqual(self.generation(), before)
+
+        with closing(self.default_connect()) as db, db:
+            db.execute("UPDATE assets SET revision='direct-revision' WHERE id=?", (asset_id,))
+        updated = self.generation()
+        self.assertGreater(updated["library_generation"], before["library_generation"])
+        self.assertGreater(updated["generation"], before["generation"])
+        self.assertEqual(updated["missing_vectors"], 0)
+
+    def test_rollback_reverts_generation_and_rows_together(self):
+        self.movie()
+        self.scan(TestEncoder())
+        before = self.generation()
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            db.execute("""INSERT INTO assets VALUES(
+                          'rollback-asset', ?, 'rollback.mp4', 'rollback', 'rev',
+                          'file-sig', 'subtitle-sig', 24000)""", (self.lid,))
+            db.execute("""INSERT INTO clips VALUES(
+                          'rollback-window', 'rollback-asset', 'window', 0, 16000, '窗口')""")
+            db.execute("INSERT INTO models VALUES('rollback-model', 2)")
+            db.execute("INSERT INTO vectors VALUES('rollback-window', 'rollback-model', ?)",
+                       (struct.pack("<2f", 1.0, 0.0),))
+            inside = db.execute("""SELECT generation, missing_vectors FROM vector_generations
+                                   WHERE library_id=? AND fingerprint=?""",
+                                (self.lid, "test-v1")).fetchone()
+            self.assertGreater(inside["generation"], before["generation"])
+            self.assertEqual(inside["missing_vectors"], 1)
+            db.rollback()
+        self.assertEqual(self.generation(), before)
+        with closing(self.connect()) as db:
+            self.assertIsNone(db.execute(
+                "SELECT 1 FROM assets WHERE id='rollback-asset'",
+            ).fetchone())
+            self.assertIsNone(db.execute(
+                """SELECT 1 FROM vector_generations
+                   WHERE library_id=? AND fingerprint='rollback-model'""", (self.lid,),
+            ).fetchone())
+            self.assertEqual(db.execute("SELECT count(*) FROM clip_delete_guard").fetchone()[0], 0)
+
+    def test_delete_library_keeps_epochs_for_safe_recreation(self):
+        self.movie()
+        self.scan(TestEncoder())
+        before = self.generation()
+        with closing(self.connect()) as db, db:
+            db.execute("DELETE FROM libraries WHERE id=?", (self.lid,))
+        with self.assertRaises(KeyError):
+            self.generation()
+        with closing(self.connect()) as db:
+            library_epoch = db.execute(
+                "SELECT generation FROM library_generations WHERE library_id=?", (self.lid,),
+            ).fetchone()[0]
+            vector_epoch, missing = db.execute(
+                """SELECT generation, missing_vectors FROM vector_generations
+                   WHERE library_id=? AND fingerprint=?""", (self.lid, "test-v1"),
+            ).fetchone()
+            self.assertGreaterEqual(library_epoch, before["library_generation"])
+            self.assertGreaterEqual(vector_epoch, before["generation"])
+            self.assertEqual(missing, 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM assets").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM clips").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM vectors").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM clip_delete_guard").fetchone()[0], 0)
+
+        recreated = self.catalog.add_library(str(self.root))
+        self.assertEqual(recreated["id"], self.lid)
+        self.assertEqual(recreated["asset_count"], 0)
+        after = self.generation()
+        self.assertGreater(after["library_generation"], before["library_generation"])
+        self.assertGreater(after["generation"], before["generation"])
+        self.assertEqual(after["missing_vectors"], 0)
+
+    def test_legacy_database_is_migrated_without_losing_data(self):
+        legacy_root = self.base / "legacy-root"
+        legacy_root.mkdir()
+        source = legacy_root / "legacy.mp4"
+        source.write_bytes(b"legacy video")
+        legacy_data = self.base / "legacy-data"
+        legacy_data.mkdir()
+        database = legacy_data / "catalog.sqlite3"
+        library_id = "legacy-library"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.executescript(LEGACY_SCHEMA)
+            root_info = catalog._root_info(legacy_root)
+            db.execute("INSERT INTO libraries VALUES(?,?,?,?,?,?)",
+                       (library_id, str(legacy_root), "legacy", "ready", None,
+                        catalog._root_key(root_info)))
+            db.execute("INSERT INTO assets VALUES(?,?,?,?,?,?,?,?)",
+                       ("legacy-asset", library_id, source.name, "legacy", "revision",
+                        catalog._signature(catalog._stat(source)), "subtitle-sig", 24000))
+            db.executemany("INSERT INTO clips VALUES(?,?,?,?,?,?)", [
+                ("legacy-window-0", "legacy-asset", "window", 0, 16000, "视频时间窗口"),
+                ("legacy-window-1", "legacy-asset", "window", 8000, 24000, "视频时间窗口"),
+                ("legacy-subtitle", "legacy-asset", "subtitle", 1000, 2000, "旧台词"),
+            ])
+            db.execute("INSERT INTO models VALUES('legacy-model', 2)")
+            db.execute("INSERT INTO vectors VALUES('legacy-window-0', 'legacy-model', ?)",
+                       (struct.pack("<2f", 1.0, 0.0),))
+
+        migrated = Catalog(legacy_data)
+        state, = migrated.libraries()
+        self.assertEqual((state["status"], state["asset_count"], state["clip_count"]),
+                         ("ready", 1, 3))
+        generation = migrated.generation(library_id, "legacy-model")
+        self.assertEqual(generation["library_generation"], 1)
+        self.assertEqual(generation["generation"], 1)
+        self.assertEqual(generation["missing_vectors"], 1)
+        self.assertEqual(migrated.search("旧台词", [library_id], 10)[0]["evidence"], "旧台词")
+        with closing(sqlite3.connect(database)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(db.execute("SELECT count(*) FROM assets").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM clips").fetchone()[0], 3)
+            self.assertEqual(db.execute("SELECT count(*) FROM vectors").fetchone()[0], 1)
+
+        reopened = Catalog(legacy_data)
+        self.assertEqual(reopened.generation(library_id, "legacy-model"), generation)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("INSERT INTO clips VALUES(?,?,?,?,?,?)",
+                       ("legacy-subtitle-2", "legacy-asset", "subtitle", 3000, 4000, "新台词"))
+        changed = reopened.generation(library_id, "legacy-model")
+        self.assertGreater(changed["library_generation"], generation["library_generation"])
+        self.assertGreater(changed["generation"], generation["generation"])
+        self.assertEqual(changed["missing_vectors"], 1)
+
+    def test_migration_rebuilds_counters_and_is_atomic(self):
+        migration_root = self.base / "migration-root"
+        migration_root.mkdir()
+        source = migration_root / "migration.mp4"
+        source.write_bytes(b"migration video")
+        migration_data = self.base / "migration-data"
+        migration_data.mkdir()
+        database = migration_data / "catalog.sqlite3"
+        library_id = "migration-library"
+        asset_id = "migration-asset"
+        clip_ids = ("migration-window-0", "migration-window-1")
+
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executescript(catalog._SCHEMA)
+            root_info = catalog._root_info(migration_root)
+            db.execute("INSERT INTO libraries VALUES(?,?,?,?,?,?)",
+                       (library_id, str(migration_root), "migration", "ready", None,
+                        catalog._root_key(root_info)))
+            db.execute("INSERT INTO assets VALUES(?,?,?,?,?,?,?,?)",
+                       (asset_id, library_id, source.name, "migration", "revision",
+                        catalog._signature(catalog._stat(source)), "subtitle-sig", 24000))
+            db.executemany("INSERT INTO clips VALUES(?,?,?,?,?,?)", [
+                (clip_ids[0], asset_id, "window", 0, 16000, "视频时间窗口"),
+                (clip_ids[1], asset_id, "window", 8000, 24000, "视频时间窗口"),
+            ])
+            db.execute("INSERT INTO models VALUES('migration-model', 2)")
+            db.execute("INSERT INTO vectors VALUES(?, 'migration-model', ?)",
+                       (clip_ids[0], struct.pack("<2f", 1.0, 0.0)))
+            db.execute("UPDATE vector_generations SET missing_vectors=0")
+            db.execute("CREATE TABLE migration_marker (value TEXT)")
+            db.execute("DROP TRIGGER clip_generation_insert")
+            db.execute("""CREATE TRIGGER clip_generation_insert
+                          AFTER INSERT ON libraries
+                          BEGIN
+                              INSERT INTO migration_marker VALUES('old');
+                          END""")
+            db.execute("PRAGMA user_version=1")
+
+        with patch.object(catalog, "_SCHEMA", catalog._SCHEMA + "\nNOT VALID SQL;\n"):
+            with self.assertRaises(sqlite3.OperationalError):
+                Catalog(migration_data)
+        with closing(sqlite3.connect(database)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
+            self.assertEqual(
+                db.execute("SELECT missing_vectors FROM vector_generations").fetchone()[0],
+                0,
+            )
+            old_trigger = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='clip_generation_insert'",
+            ).fetchone()[0]
+            self.assertIn("migration_marker", old_trigger)
+
+        migrated = Catalog(migration_data)
+        generation = migrated.generation(library_id, "migration-model")
+        self.assertEqual(generation["missing_vectors"], 1)
+        with closing(sqlite3.connect(database)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
+            trigger = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='clip_generation_insert'",
+            ).fetchone()[0]
+            self.assertNotIn("migration_marker", trigger)
+            self.assertEqual(db.execute("SELECT count(*) FROM assets").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM clips").fetchone()[0], 2)
+
+    def test_concurrent_processes_do_not_lose_generation_or_missing_updates(self):
+        self.movie()
+        self.scan(TestEncoder())
+        before = self.generation()
+        start = self.base / "start-writers"
+        script = r"""
+import os
+import sqlite3
+import sys
+import time
+
+database, library_id, prefix, count, start = sys.argv[1:]
+while not os.path.exists(start):
+    time.sleep(0.005)
+db = sqlite3.connect(database, timeout=30)
+db.execute("PRAGMA foreign_keys=ON")
+for index in range(int(count)):
+    asset_id = f"{prefix}-asset-{index}"
+    clip_id = f"{prefix}-clip-{index}"
+    with db:
+        db.execute("INSERT INTO assets VALUES(?,?,?,?,?,?,?,?)",
+                   (asset_id, library_id, f"{prefix}-{index}.mp4", prefix,
+                    "revision", "file-sig", "subtitle-sig", 16000))
+        db.execute("INSERT INTO clips VALUES(?,?,?,?,?,?)",
+                   (clip_id, asset_id, "window", 0, 16000, "视频时间窗口"))
+db.close()
+"""
+        count = 10
+        processes = [
+            subprocess.Popen(
+                [sys.executable, "-B", "-c", script, str(self.catalog._database),
+                 self.lid, prefix, str(count), str(start)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for prefix in ("writer-a", "writer-b")
+        ]
+        start.write_text("go", encoding="ascii")
+        outputs = [process.communicate(timeout=60) for process in processes]
+        for process, (stdout, stderr) in zip(processes, outputs):
+            self.assertEqual(process.returncode, 0, stderr or stdout)
+
+        after = self.generation()
+        self.assertEqual(after["missing_vectors"], before["missing_vectors"] + 2 * count)
+        self.assertGreaterEqual(
+            after["library_generation"], before["library_generation"] + 4 * count,
+        )
+        self.assertGreaterEqual(after["generation"], before["generation"] + 4 * count)
+        with closing(self.connect()) as db:
+            self.assertEqual(db.execute(
+                "SELECT count(*) FROM assets WHERE relpath LIKE 'writer-%'",
+            ).fetchone()[0], 2 * count)
+            self.assertEqual(db.execute(
+                "SELECT count(*) FROM clips WHERE id LIKE 'writer-%'",
+            ).fetchone()[0], 2 * count)
+
+    def test_crash_without_commit_does_not_publish_generation(self):
+        self.movie()
+        self.scan(TestEncoder())
+        before = self.generation()
+        marker = self.base / "crash-ready"
+        script = r"""
+import os
+import sqlite3
+import sys
+
+database, library_id, marker = sys.argv[1:]
+db = sqlite3.connect(database, timeout=30)
+db.execute("PRAGMA foreign_keys=ON")
+db.execute("BEGIN IMMEDIATE")
+db.execute("INSERT INTO assets VALUES(?,?,?,?,?,?,?,?)",
+           ("crash-asset", library_id, "crash.mp4", "crash", "revision",
+            "file-sig", "subtitle-sig", 16000))
+db.execute("INSERT INTO clips VALUES(?,?,?,?,?,?)",
+           ("crash-clip", "crash-asset", "window", 0, 16000, "视频时间窗口"))
+open(marker, "w").close()
+os._exit(17)
+"""
+        completed = subprocess.run(
+            [sys.executable, "-B", "-c", script, str(self.catalog._database),
+             self.lid, str(marker)],
+            timeout=30, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.assertEqual(completed.returncode, 17, completed.stderr)
+        self.assertTrue(marker.exists())
+        self.assertEqual(self.generation(), before)
+        with closing(self.connect()) as db:
+            self.assertIsNone(db.execute(
+                "SELECT 1 FROM assets WHERE id='crash-asset'",
+            ).fetchone())
+            self.assertIsNone(db.execute(
+                "SELECT 1 FROM clips WHERE id='crash-clip'",
+            ).fetchone())
 
 
 if __name__ == "__main__":

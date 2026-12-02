@@ -28,13 +28,17 @@ class APIError(Exception):
 
 
 class Application:
-    def __init__(self, data_dir: Path, team_config=None, encoder=None):
+    def __init__(self, data_dir: Path, team_config=None, encoder=None, *, vector_index=False):
         data_dir.mkdir(parents=True, exist_ok=True)
         self.data_dir = data_dir.resolve()
         self.access = Access(team_config)
         self.catalog = Catalog(data_dir)
         self.previews = PreviewCache(data_dir)
         self.encoder = encoder
+        self.candidate_index = None
+        if vector_index and encoder is not None:
+            from .vector_index import LiveCandidates
+            self.candidate_index = LiveCandidates(self.data_dir / 'catalog.sqlite3')
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='cueback-index')
         self.lock = Lock()
         self.queued = set()
@@ -68,6 +72,8 @@ class Application:
     def close(self):
         self.executor.shutdown(wait=True, cancel_futures=True)
         self.previews.close()
+        if self.candidate_index is not None:
+            self.candidate_index.close()
         if self.encoder and callable(getattr(self.encoder, 'close', None)):
             self.encoder.close()
 
@@ -216,8 +222,8 @@ class Handler(BaseHTTPRequestHandler):
             raise APIError(401, '请连接团队服务或使用个人助手的新启动链接。')
         return user
 
-    def allowed_libraries(self, user):
-        libraries = self.app.catalog.libraries()
+    def allowed_libraries(self, user, *, details=False):
+        libraries = [row for row in self.app.catalog.libraries(details=details) if user.allows(row['id'])]
         if self.app.access.config:
             roots = [Path(root).resolve() for root in self.app.access.settings().get('roots', [])]
             def permitted(row):
@@ -226,7 +232,7 @@ class Handler(BaseHTTPRequestHandler):
                 except (OSError, RuntimeError):
                     return False
             libraries = [row for row in libraries if permitted(row)]
-        return [row for row in libraries if user.allows(row['id'])]
+        return libraries
 
     def clip(self, clip_id, user):
         clip = self.app.catalog.resolve(clip_id)
@@ -286,7 +292,7 @@ class Handler(BaseHTTPRequestHandler):
                                    'model_fingerprint':getattr(self.app.encoder, 'fingerprint', None)})
         if route == '/api/libraries':
             if read:
-                libraries = self.allowed_libraries(user)
+                libraries = self.allowed_libraries(user, details=True)
                 with self.app.lock:
                     for row in libraries:
                         if row['id'] in self.app.queued:
@@ -328,7 +334,10 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(query,str) or len(query)>2048 or not isinstance(ids,list) or not all(isinstance(k,str) for k in ids) or type(limit) is not int or limit<1:
                 raise ValueError('查询参数无效。')
             allowed = [r['id'] for r in self.allowed_libraries(user) if not ids or r['id'] in ids]
-            hits = self.app.catalog.search(query, allowed, min(limit,200), encoder=self.app.encoder) if allowed else []
+            options = {'encoder': self.app.encoder}
+            if self.app.candidate_index is not None:
+                options['candidate_index'] = self.app.candidate_index
+            hits = self.app.catalog.search(query, allowed, min(limit, 200), **options) if allowed else []
             return self.reply(200, {'results':[self.result(c) for c in hits]})
         if route == '/api/favorites':
             db=self.app.favorite_db()

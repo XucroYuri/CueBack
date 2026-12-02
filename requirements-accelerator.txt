@@ -1,2 +1,2 @@
-# Experimental vector-candidate prototype, not yet connected to production search.
+# Optional candidate retrieval for a model-enabled CueBack service.
 usearch==2.26.6

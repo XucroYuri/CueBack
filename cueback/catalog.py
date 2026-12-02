@@ -26,6 +26,7 @@ _VIDEO = frozenset(".mp4 .m4v .mov .mkv .webm .avi .mpg .mpeg .mpe .m2v .ts .mts
 _SUBTITLE = {".srt", ".vtt"}
 # Self-contained video demuxers. A file submitted as a movie cannot open a playlist's other paths.
 _DEMUXERS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpeg,mpegts,mpegvideo,asf,flv,ogg,mxf"
+_GENERATION_SCHEMA_VERSION = 3
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS libraries (
     id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
@@ -48,7 +49,303 @@ CREATE TABLE IF NOT EXISTS vectors (
     fingerprint TEXT NOT NULL REFERENCES models, embedding BLOB NOT NULL,
     PRIMARY KEY(clip_id, fingerprint)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS library_generations (
+    library_id TEXT PRIMARY KEY,
+    generation INTEGER NOT NULL DEFAULT 0 CHECK(generation >= 0)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS library_index_revisions (
+    library_id TEXT PRIMARY KEY,
+    revision TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS vector_generations (
+    library_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 0 CHECK(generation >= 0),
+    missing_vectors INTEGER NOT NULL DEFAULT 0 CHECK(missing_vectors >= 0),
+    PRIMARY KEY(library_id, fingerprint)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS vector_generation_model
+    ON vector_generations(fingerprint, library_id);
+CREATE TABLE IF NOT EXISTS clip_delete_guard (
+    clip_id TEXT PRIMARY KEY,
+    library_id TEXT NOT NULL,
+    kind TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TRIGGER IF NOT EXISTS index_revision_insert AFTER INSERT ON library_generations
+BEGIN
+    INSERT INTO library_index_revisions(library_id, revision)
+    VALUES(NEW.library_id, hex(randomblob(16)))
+    ON CONFLICT(library_id) DO UPDATE SET revision=excluded.revision;
+END;
+
+CREATE TRIGGER IF NOT EXISTS index_revision_update AFTER UPDATE OF generation ON library_generations
+BEGIN
+    INSERT INTO library_index_revisions(library_id, revision)
+    VALUES(NEW.library_id, hex(randomblob(16)))
+    ON CONFLICT(library_id) DO UPDATE SET revision=excluded.revision;
+END;
+
+CREATE TRIGGER IF NOT EXISTS library_generation_insert AFTER INSERT ON libraries
+BEGIN
+    INSERT INTO library_generations(library_id, generation) VALUES(NEW.id, 1)
+    ON CONFLICT(library_id) DO UPDATE SET generation=library_generations.generation + 1;
+    UPDATE vector_generations SET generation=generation + 1, missing_vectors=0
+    WHERE library_id=NEW.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS library_generation_update
+AFTER UPDATE OF path, status, root_key ON libraries
+WHEN OLD.path IS NOT NEW.path OR OLD.root_key IS NOT NEW.root_key
+  OR ((OLD.status = 'offline') IS NOT (NEW.status = 'offline'))
+BEGIN
+    UPDATE library_generations SET generation=generation + 1 WHERE library_id=NEW.id;
+    UPDATE vector_generations SET generation=generation + 1 WHERE library_id=NEW.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS library_generation_delete AFTER DELETE ON libraries
+BEGIN
+    UPDATE library_generations SET generation=generation + 1 WHERE library_id=OLD.id;
+    UPDATE vector_generations SET generation=generation + 1, missing_vectors=0
+    WHERE library_id=OLD.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS library_identity_guard
+BEFORE UPDATE OF id ON libraries
+WHEN OLD.id IS NOT NEW.id
+BEGIN
+    SELECT RAISE(ABORT, '不支持直接更新片库 ID');
+END;
+
+CREATE TRIGGER IF NOT EXISTS asset_generation_insert AFTER INSERT ON assets
+BEGIN
+    UPDATE library_generations SET generation=generation + 1 WHERE library_id=NEW.library_id;
+    UPDATE vector_generations SET generation=generation + 1 WHERE library_id=NEW.library_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS asset_insert_guard
+BEFORE INSERT ON assets
+WHEN EXISTS (
+    SELECT 1 FROM assets
+    WHERE id=NEW.id
+       OR (library_id=NEW.library_id AND relpath=NEW.relpath)
+)
+BEGIN
+    SELECT RAISE(ABORT, '不支持用 INSERT OR REPLACE 覆盖素材');
+END;
+
+CREATE TRIGGER IF NOT EXISTS asset_identity_guard
+BEFORE UPDATE OF id, library_id ON assets
+WHEN OLD.id IS NOT NEW.id OR OLD.library_id IS NOT NEW.library_id
+BEGIN
+    SELECT RAISE(ABORT, '不支持直接更新素材 ID 或所属片库');
+END;
+
+CREATE TRIGGER IF NOT EXISTS asset_generation_update AFTER UPDATE ON assets
+WHEN OLD.id IS NOT NEW.id OR OLD.library_id IS NOT NEW.library_id
+  OR OLD.relpath IS NOT NEW.relpath OR OLD.title IS NOT NEW.title
+  OR OLD.revision IS NOT NEW.revision OR OLD.file_sig IS NOT NEW.file_sig
+  OR OLD.subtitle_sig IS NOT NEW.subtitle_sig OR OLD.duration_ms IS NOT NEW.duration_ms
+BEGIN
+    UPDATE library_generations SET generation=generation + 1 WHERE library_id=NEW.library_id;
+    UPDATE library_generations SET generation=generation + 1
+    WHERE library_id=OLD.library_id AND OLD.library_id IS NOT NEW.library_id;
+    UPDATE vector_generations SET generation=generation + 1 WHERE library_id=NEW.library_id;
+    UPDATE vector_generations SET generation=generation + 1
+    WHERE library_id=OLD.library_id AND OLD.library_id IS NOT NEW.library_id;
+END;
+
+-- Delete clips while their library is still visible to the clip and vector triggers.
+CREATE TRIGGER IF NOT EXISTS asset_delete_clips BEFORE DELETE ON assets
+BEGIN
+    DELETE FROM clips WHERE asset_id=OLD.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS asset_generation_delete AFTER DELETE ON assets
+BEGIN
+    UPDATE library_generations SET generation=generation + 1 WHERE library_id=OLD.library_id;
+    UPDATE vector_generations SET generation=generation + 1 WHERE library_id=OLD.library_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS clip_generation_insert AFTER INSERT ON clips
+BEGIN
+    UPDATE library_generations SET generation=generation + 1
+    WHERE library_id=(SELECT library_id FROM assets WHERE id=NEW.asset_id);
+    UPDATE vector_generations SET generation=generation + 1,
+        missing_vectors=missing_vectors + (CASE WHEN NEW.kind='window' THEN 1 ELSE 0 END)
+    WHERE library_id=(SELECT library_id FROM assets WHERE id=NEW.asset_id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS clip_insert_guard
+BEFORE INSERT ON clips
+WHEN EXISTS (SELECT 1 FROM clips WHERE id=NEW.id)
+BEGIN
+    SELECT RAISE(ABORT, '不支持用 INSERT OR REPLACE 覆盖片段');
+END;
+
+CREATE TRIGGER IF NOT EXISTS clip_update_guard
+BEFORE UPDATE ON clips
+BEGIN
+    SELECT RAISE(ABORT, '不支持直接更新片段；请删除后重新插入');
+END;
+
+CREATE TRIGGER IF NOT EXISTS clip_generation_delete_begin BEFORE DELETE ON clips
+BEGIN
+    INSERT OR REPLACE INTO clip_delete_guard(clip_id, library_id, kind)
+    SELECT OLD.id, library_id, OLD.kind FROM assets WHERE id=OLD.asset_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS clip_generation_delete AFTER DELETE ON clips
+BEGIN
+    UPDATE library_generations SET generation=generation + 1
+    WHERE library_id=(SELECT library_id FROM assets WHERE id=OLD.asset_id);
+    UPDATE vector_generations SET generation=generation + 1,
+        missing_vectors=missing_vectors - (
+            CASE WHEN OLD.kind='window'
+                 AND NOT EXISTS (
+                     SELECT 1 FROM vectors v
+                     WHERE v.clip_id=OLD.id
+                       AND v.fingerprint=vector_generations.fingerprint
+                 )
+                 THEN 1 ELSE 0 END)
+    WHERE library_id=(SELECT library_id FROM assets WHERE id=OLD.asset_id);
+    DELETE FROM clip_delete_guard WHERE clip_id=OLD.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS vector_insert_guard
+BEFORE INSERT ON vectors
+WHEN EXISTS (SELECT 1 FROM vectors
+             WHERE clip_id=NEW.clip_id AND fingerprint=NEW.fingerprint)
+BEGIN
+    SELECT RAISE(ABORT, '不支持用 INSERT OR REPLACE 覆盖向量');
+END;
+
+CREATE TRIGGER IF NOT EXISTS vector_generation_insert AFTER INSERT ON vectors
+BEGIN
+    UPDATE library_generations SET generation=generation + 1
+    WHERE library_id=(SELECT a.library_id FROM clips c JOIN assets a ON a.id=c.asset_id
+                      WHERE c.id=NEW.clip_id);
+    INSERT INTO vector_generations(library_id, fingerprint, generation, missing_vectors)
+    SELECT a.library_id, NEW.fingerprint, 0,
+           1 + (SELECT count(*) FROM clips c2 JOIN assets a2 ON a2.id=c2.asset_id
+            WHERE a2.library_id=a.library_id AND c2.kind='window'
+              AND NOT EXISTS (SELECT 1 FROM vectors v2
+                              WHERE v2.clip_id=c2.id AND v2.fingerprint=NEW.fingerprint))
+    FROM clips c JOIN assets a ON a.id=c.asset_id
+    WHERE c.id=NEW.clip_id AND c.kind='window'
+      AND NOT EXISTS (SELECT 1 FROM vector_generations g
+                      WHERE g.library_id=a.library_id
+                        AND g.fingerprint=NEW.fingerprint);
+    UPDATE vector_generations SET generation=generation + 1,
+        missing_vectors=missing_vectors - (
+            CASE WHEN EXISTS (SELECT 1 FROM clips c
+                              WHERE c.id=NEW.clip_id AND c.kind='window')
+                 THEN 1 ELSE 0 END)
+    WHERE library_id=(SELECT a.library_id FROM clips c JOIN assets a ON a.id=c.asset_id
+                      WHERE c.id=NEW.clip_id)
+      AND fingerprint=NEW.fingerprint;
+END;
+
+CREATE TRIGGER IF NOT EXISTS vector_generation_delete AFTER DELETE ON vectors
+BEGIN
+    UPDATE library_generations SET generation=generation + 1
+    WHERE library_id=(
+        SELECT library_id FROM clip_delete_guard WHERE clip_id=OLD.clip_id
+        UNION ALL
+        SELECT a.library_id FROM clips c JOIN assets a ON a.id=c.asset_id
+        WHERE c.id=OLD.clip_id
+    );
+    INSERT INTO vector_generations(library_id, fingerprint, generation, missing_vectors)
+    SELECT loc.library_id, OLD.fingerprint, 0,
+           (SELECT count(*) FROM clips c2 JOIN assets a2 ON a2.id=c2.asset_id
+            WHERE a2.library_id=loc.library_id AND c2.kind='window'
+              AND NOT EXISTS (SELECT 1 FROM vectors v2
+                              WHERE v2.clip_id=c2.id AND v2.fingerprint=OLD.fingerprint))
+           - (CASE WHEN EXISTS (SELECT 1 FROM clip_delete_guard
+                                WHERE clip_id=OLD.clip_id) THEN 0 ELSE 1 END)
+    FROM (
+        SELECT library_id FROM clip_delete_guard WHERE clip_id=OLD.clip_id
+        UNION ALL
+        SELECT a.library_id FROM clips c JOIN assets a ON a.id=c.asset_id
+        WHERE c.id=OLD.clip_id
+    ) loc
+    WHERE coalesce(
+        (SELECT kind FROM clips WHERE id=OLD.clip_id),
+        (SELECT kind FROM clip_delete_guard WHERE clip_id=OLD.clip_id)
+    ) = 'window'
+      AND NOT EXISTS (SELECT 1 FROM vector_generations g
+                      WHERE g.library_id=loc.library_id
+                        AND g.fingerprint=OLD.fingerprint);
+    UPDATE vector_generations SET generation=generation + 1,
+        missing_vectors=missing_vectors + (
+            CASE WHEN coalesce(
+                (SELECT kind FROM clips WHERE id=OLD.clip_id),
+                (SELECT kind FROM clip_delete_guard WHERE clip_id=OLD.clip_id)
+            ) = 'window' THEN 1 ELSE 0 END)
+    WHERE library_id=(
+        SELECT library_id FROM clip_delete_guard WHERE clip_id=OLD.clip_id
+        UNION ALL
+        SELECT a.library_id FROM clips c JOIN assets a ON a.id=c.asset_id
+        WHERE c.id=OLD.clip_id
+    )
+      AND fingerprint=OLD.fingerprint;
+END;
+
+CREATE TRIGGER IF NOT EXISTS vector_identity_guard
+BEFORE UPDATE OF clip_id, fingerprint ON vectors
+WHEN OLD.clip_id IS NOT NEW.clip_id OR OLD.fingerprint IS NOT NEW.fingerprint
+BEGIN
+    SELECT RAISE(ABORT, '不支持直接更新向量 ID 或模型指纹');
+END;
+
+CREATE TRIGGER IF NOT EXISTS vector_generation_update AFTER UPDATE OF embedding ON vectors
+WHEN OLD.embedding IS NOT NEW.embedding
+BEGIN
+    UPDATE library_generations SET generation=generation + 1
+    WHERE library_id=(SELECT a.library_id FROM clips c JOIN assets a ON a.id=c.asset_id
+                      WHERE c.id=NEW.clip_id);
+    INSERT INTO vector_generations(library_id, fingerprint, generation, missing_vectors)
+    SELECT a.library_id, NEW.fingerprint, 0,
+           (SELECT count(*) FROM clips c2 JOIN assets a2 ON a2.id=c2.asset_id
+            WHERE a2.library_id=a.library_id AND c2.kind='window'
+              AND NOT EXISTS (SELECT 1 FROM vectors v2
+                              WHERE v2.clip_id=c2.id AND v2.fingerprint=NEW.fingerprint))
+    FROM clips c JOIN assets a ON a.id=c.asset_id
+    WHERE c.id=NEW.clip_id AND c.kind='window'
+      AND NOT EXISTS (SELECT 1 FROM vector_generations g
+                      WHERE g.library_id=a.library_id
+                        AND g.fingerprint=NEW.fingerprint);
+    UPDATE vector_generations SET generation=generation + 1
+    WHERE library_id=(SELECT a.library_id FROM clips c JOIN assets a ON a.id=c.asset_id
+                      WHERE c.id=NEW.clip_id)
+      AND fingerprint=NEW.fingerprint;
+END;
 """
+_GENERATION_TRIGGER_NAMES = (
+    "index_revision_insert",
+    "index_revision_update",
+    "library_generation_insert",
+    "library_generation_update",
+    "library_generation_delete",
+    "library_identity_guard",
+    "asset_generation_insert",
+    "asset_insert_guard",
+    "asset_identity_guard",
+    "asset_generation_update",
+    "asset_delete_clips",
+    "asset_generation_delete",
+    "clip_generation_insert",
+    "clip_insert_guard",
+    "clip_update_guard",
+    "clip_generation_delete_begin",
+    "clip_generation_delete",
+    "vector_insert_guard",
+    "vector_generation_insert",
+    "vector_generation_delete",
+    "vector_identity_guard",
+    "vector_generation_update",
+)
+_PROCESS_INCARNATION = uuid.uuid4().hex
 _LIBRARY = """
 SELECT l.id, l.name, l.path, l.status,
        (SELECT count(*) FROM assets a WHERE a.library_id = l.id) AS asset_count,
@@ -90,6 +387,22 @@ def _lock_for(*key):
 def _id(*parts: str | int) -> str:
     payload = json.dumps(parts, ensure_ascii=True, separators=(",", ":")).encode("ascii")
     return hashlib.sha256(payload).hexdigest()
+
+
+def _database_file_identity(path: Path) -> tuple[int, int]:
+    info = os.stat(path)
+    return info.st_dev, info.st_ino
+
+
+def _database_incarnation(path: Path, identity: tuple[int, int]) -> str:
+    return _id(
+        "catalog-incarnation",
+        _PROCESS_INCARNATION,
+        os.getpid(),
+        str(path),
+        identity[0],
+        identity[1],
+    )
 
 
 def _stat(path: Path, *, directory: bool = False):
@@ -305,6 +618,90 @@ def _publication(db, library_id, token, *, require_root=True):
         yield
 
 
+def _execute_script(db, script):
+    """Execute a SQL script without ``executescript``'s implicit commit."""
+    statement = []
+    for line in script.splitlines(keepends=True):
+        statement.append(line)
+        candidate = "".join(statement)
+        if sqlite3.complete_statement(candidate):
+            db.execute(candidate)
+            statement.clear()
+    if "".join(statement).strip():
+        raise CatalogError("目录数据库 schema 不是完整的 SQL")
+
+
+def _migrate_generations(db):
+    """Install the schema and generation triggers in one transaction."""
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version >= _GENERATION_SCHEMA_VERSION:
+        return
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version >= _GENERATION_SCHEMA_VERSION:
+            return
+        for name in _GENERATION_TRIGGER_NAMES:
+            db.execute(f"DROP TRIGGER IF EXISTS {name}")
+        _execute_script(db, _SCHEMA)
+        db.execute("""INSERT OR IGNORE INTO library_generations(library_id, generation)
+                      SELECT id, 1 FROM libraries""")
+        db.execute("""INSERT OR IGNORE INTO vector_generations(
+                          library_id, fingerprint, generation, missing_vectors)
+                      SELECT a.library_id, v.fingerprint, 1,
+                             (SELECT count(*)
+                              FROM clips c2 JOIN assets a2 ON a2.id=c2.asset_id
+                              WHERE a2.library_id=a.library_id AND c2.kind='window'
+                                AND NOT EXISTS (SELECT 1 FROM vectors v2
+                                                WHERE v2.clip_id=c2.id
+                                                  AND v2.fingerprint=v.fingerprint))
+                      FROM vectors v
+                      JOIN clips c ON c.id=v.clip_id
+                      JOIN assets a ON a.id=c.asset_id
+                      WHERE c.kind='window'
+                      GROUP BY a.library_id, v.fingerprint""")
+        # Version 1 kept incremental counters that an INSERT OR REPLACE could
+        # under-count. Reconstruct every known lane from the actual rows.
+        db.execute("""
+            UPDATE vector_generations
+            SET missing_vectors=(
+                SELECT count(*)
+                FROM clips c JOIN assets a ON a.id=c.asset_id
+                WHERE a.library_id=vector_generations.library_id
+                  AND c.kind='window'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM vectors v
+                      WHERE v.clip_id=c.id
+                        AND v.fingerprint=vector_generations.fingerprint
+                  )
+            )""")
+        # A restored snapshot retains its revision. Any new write generates a
+        # fresh revision, even when it produces the same numerical generation.
+        db.execute("""INSERT OR IGNORE INTO library_index_revisions(library_id, revision)
+                      SELECT library_id, hex(randomblob(16)) FROM library_generations""")
+        db.execute(f"PRAGMA user_version={_GENERATION_SCHEMA_VERSION}")
+
+
+def _ensure_vector_generation(db, library_id, fingerprint):
+    """Initialize a model's missing-vector baseline before any vector is written."""
+    row = db.execute("""SELECT 1 FROM vector_generations
+                        WHERE library_id=? AND fingerprint=?""",
+                     (library_id, fingerprint)).fetchone()
+    if row is not None:
+        return
+    with db:
+        db.execute("""INSERT OR IGNORE INTO vector_generations(
+                          library_id, fingerprint, generation, missing_vectors)
+                      SELECT ?, ?, 0,
+                             (SELECT count(*)
+                              FROM clips c JOIN assets a ON a.id=c.asset_id
+                              WHERE a.library_id=? AND c.kind='window'
+                                AND NOT EXISTS (SELECT 1 FROM vectors v
+                                                WHERE v.clip_id=c.id
+                                                  AND v.fingerprint=?))""",
+                   (library_id, fingerprint, library_id, fingerprint))
+
+
 def _index_file(db, library_id, token, root, source, sidecars, encoder):
     relpath = source.relative_to(root).as_posix()
     asset_id = _id(library_id, relpath)
@@ -328,10 +725,14 @@ def _index_file(db, library_id, token, root, source, sidecars, encoder):
         if _subtitle_signature(sidecars) != sub_sig or _signature(_stat(source)) != file_sig:
             raise CatalogError("素材在扫描期间发生变化")
         with _publication(db, library_id, token):
-            db.execute("""INSERT INTO assets VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
-                       revision=excluded.revision, file_sig=excluded.file_sig,
-                       subtitle_sig=excluded.subtitle_sig, duration_ms=excluded.duration_ms""",
-                       (asset_id, library_id, relpath, source.stem, revision, file_sig, sub_sig, duration_ms))
+            updated = db.execute("""UPDATE assets
+                                    SET revision=?, file_sig=?, subtitle_sig=?, duration_ms=?
+                                    WHERE id=?""",
+                                 (revision, file_sig, sub_sig, duration_ms, asset_id)).rowcount
+            if not updated:
+                db.execute("INSERT INTO assets VALUES (?,?,?,?,?,?,?,?)",
+                           (asset_id, library_id, relpath, source.stem, revision,
+                            file_sig, sub_sig, duration_ms))
             if new_revision:
                 db.execute("DELETE FROM clips WHERE asset_id=?", (asset_id,))
             else:
@@ -379,6 +780,7 @@ def _encode(encoder, method, *args):
 
 def _index_vectors(db, library_id, token, asset_id, revision, duration_ms, source, file_sig, encoder):
     fingerprint = _fingerprint(encoder)
+    _ensure_vector_generation(db, library_id, fingerprint)
     missing = db.execute("""SELECT 1 FROM clips c WHERE asset_id=? AND kind='window'
                           AND NOT EXISTS (SELECT 1 FROM vectors v WHERE v.clip_id=c.id AND v.fingerprint=?)
                           LIMIT 1""", (asset_id, fingerprint)).fetchone()
@@ -408,7 +810,15 @@ def _index_vectors(db, library_id, token, asset_id, revision, duration_ms, sourc
         actual = db.execute("SELECT dimensions FROM models WHERE fingerprint=?", (fingerprint,)).fetchone()
         if dimensions != actual[0]:
             raise ModelError("不同素材的模型向量维数不一致")
-        db.execute("INSERT OR REPLACE INTO vectors SELECT clip_id, ?, embedding FROM staged_vectors", (fingerprint,))
+        db.execute("""
+            INSERT INTO vectors(clip_id, fingerprint, embedding)
+            SELECT staged.clip_id, ?, staged.embedding
+            FROM staged_vectors AS staged
+            WHERE NOT EXISTS (
+                SELECT 1 FROM vectors current
+                WHERE current.clip_id=staged.clip_id
+                  AND current.fingerprint=?
+            )""", (fingerprint, fingerprint))
 
 
 def _normalized(text):
@@ -437,7 +847,7 @@ def _lexical_scorer(query):
     return score
 
 
-def _add_semantic_hits(db, fingerprint, unit):
+def _add_semantic_hits(db, fingerprint, unit, candidates=None):
     model = db.execute("SELECT dimensions FROM models WHERE fingerprint=?", (fingerprint,)).fetchone()
     if model is None:
         return  # No indexed asset for this generation; lexical hits still have their own evidence.
@@ -450,11 +860,27 @@ def _add_semantic_hits(db, fingerprint, unit):
         return min(1.0, max(-1.0, dot))
 
     db.create_function("cosine", 1, cosine, deterministic=True)
-    db.execute("""INSERT INTO hits(clip_id,asset_id,kind,start_ms,end_ms,similarity)
-                  SELECT c.id,a.id,c.kind,c.start_ms,c.end_ms,cosine(v.embedding)
-                  FROM assets a JOIN clips c ON c.asset_id=a.id JOIN vectors v ON v.clip_id=c.id
-                  WHERE a.library_id IN (SELECT id FROM scope) AND v.fingerprint=?
-                  ON CONFLICT(clip_id) DO UPDATE SET similarity=excluded.similarity""", (fingerprint,))
+    if candidates is None:
+        sources = "assets a JOIN clips c ON c.asset_id=a.id JOIN vectors v ON v.clip_id=c.id"
+    else:
+        db.execute("CREATE TEMP TABLE candidate_windows (id INTEGER PRIMARY KEY)")
+        db.executemany("INSERT OR IGNORE INTO candidate_windows VALUES (?)", ((key,) for key in candidates))
+        # Rank lexical hits with the same semantic support, even if ANN omitted their windows.
+        db.execute("""INSERT OR IGNORE INTO candidate_windows
+                      SELECT c.rowid FROM hits h JOIN clips c ON c.id=h.clip_id WHERE h.kind='window'""")
+        db.execute("""INSERT OR IGNORE INTO candidate_windows
+                      SELECT w.rowid FROM hits cue JOIN clips w ON w.asset_id=cue.asset_id
+                      WHERE cue.kind='subtitle' AND w.kind='window'
+                        AND w.start_ms>cue.start_ms-16000 AND w.start_ms<cue.end_ms AND w.end_ms>cue.start_ms""")
+        sources = """candidate_windows picked
+                     CROSS JOIN clips c ON c.rowid=picked.id AND c.kind='window'
+                     CROSS JOIN assets a ON a.id=c.asset_id
+                     CROSS JOIN vectors v ON v.clip_id=c.id"""
+    db.execute(f"""INSERT INTO hits(clip_id,asset_id,kind,start_ms,end_ms,similarity)
+                   SELECT c.id,a.id,c.kind,c.start_ms,c.end_ms,cosine(v.embedding)
+                   FROM {sources}
+                   WHERE a.library_id IN (SELECT id FROM scope) AND v.fingerprint=?
+                   ON CONFLICT(clip_id) DO UPDATE SET similarity=excluded.similarity""", (fingerprint,))
     db.execute("DELETE FROM hits WHERE lex=0 AND similarity<=0")
     # Add semantic support to the exact cue interval. The 16 s bound keeps each range probe local.
     db.execute("CREATE INDEX temp.hit_time ON hits(asset_id,kind,start_ms)")
@@ -464,7 +890,7 @@ def _add_semantic_hits(db, fingerprint, unit):
                   ) WHERE cue.kind='subtitle'""")
 
 
-def _ranked_rows(db, query, model_query):
+def _ranked_rows(db, query, model_query, candidates=None):
     db.create_function("lexical", 1, _lexical_scorer(query), deterministic=True)
     db.execute("""CREATE TEMP TABLE hits (
                clip_id TEXT PRIMARY KEY, asset_id TEXT, kind TEXT, start_ms INTEGER, end_ms INTEGER,
@@ -477,7 +903,7 @@ def _ranked_rows(db, query, model_query):
                     WHERE a.library_id IN (SELECT id FROM scope) AND (c.kind='subtitle' OR c.start_ms=0)
                   ) WHERE score>0""")
     if model_query:
-        _add_semantic_hits(db, *model_query)
+        _add_semantic_hits(db, *model_query, candidates=candidates)
     # Exact lexical hits outrank a lone visual match. Supporting windows add to the cue's rank.
     return db.execute("SELECT h.lex, h.similarity, clip.* FROM hits h JOIN (" + _RESULT + """
                       ) clip ON clip.id=h.clip_id
@@ -498,6 +924,31 @@ def _overlaps(start, end, selected):
                for left, right in selected)
 
 
+def _select_results(rows, query, limit):
+    results, selected, valid = [], {}, {}
+    for row in rows:
+        asset_id = row['asset_id']
+        if asset_id not in valid:
+            try:
+                _current_path(row)
+                valid[asset_id] = True
+            except FileNotFoundError:
+                valid[asset_id] = False
+        if not valid[asset_id] or _overlaps(row['start_ms'], row['end_ms'], selected.get(asset_id, ())):
+            continue
+        result = _result(row)
+        if query and result['kind'] == 'window':
+            if row['lex']:
+                result.update(kind='title', evidence='片名命中「' + row['title'] + '」')
+            else:
+                result.update(kind='semantic', evidence=f"视频窗口与查询的余弦相似度 {row['similarity']:.3f}")
+        results.append(result)
+        selected.setdefault(asset_id, []).append((row['start_ms'], row['end_ms']))
+        if len(results) == limit:
+            break
+    return results
+
+
 class Catalog:
     def __init__(self, data_dir: Path):
         directory = Path(data_dir).expanduser().resolve()
@@ -505,7 +956,7 @@ class Catalog:
         self._database = directory / "catalog.sqlite3"
         with _lock_for(self._database), closing(self._connect()) as db:
             db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(_SCHEMA)
+            _migrate_generations(db)
 
     def _connect(self):
         db = sqlite3.connect(self._database, timeout=30)
@@ -532,8 +983,12 @@ class Catalog:
                        (library_id, str(root), root.name or str(root), _root_key(info)))
             return dict(db.execute(_LIBRARY + " WHERE l.id=?", (library_id,)).fetchone())
 
-    def libraries(self) -> list[dict]:
+    def libraries(self, *, details=True) -> list[dict]:
         with closing(self._connect()) as db:
+            if not details:
+                # Authorization only needs the registered scope. Search and resolve
+                # each verify the selected library and files in their own snapshot.
+                return [dict(row) for row in db.execute('SELECT id,path FROM libraries')]
             rows = [dict(row) for row in db.execute(_LIBRARY + " ORDER BY l.name,l.path")]
         for row in rows:
             if _root_info(Path(row["path"])) is None:
@@ -541,6 +996,77 @@ class Catalog:
             elif _lock_for(self._database, row["id"]).locked():
                 row["status"] = "scanning"
         return rows
+
+    def generation(self, library_id: str, fingerprint: str) -> dict:
+        """Return persisted epochs and a process-scoped external-index identity.
+
+        The integer epochs survive a clean process restart and remain monotonic
+        within one incarnation, but they are not a portable identity: the
+        database file can be deleted and restored to an earlier snapshot with
+        the same path-derived library ID and counters. ``incarnation`` combines
+        a non-rollbackable per-process nonce, the current SQLite file identity
+        and the database path. ``index_token`` hashes that incarnation together
+        with the complete returned epoch state.
+
+        External ANN caches MUST key reuse on ``index_token`` (or include both
+        ``incarnation`` and all epoch fields) and MUST rebuild when it changes.
+        The token is deliberately scoped to one process and file incarnation;
+        do not persist it or treat it as an O(1) durable cross-process identity.
+        If SQLite bytes are restored in place under the same file identity,
+        restart the process before trusting an external index.
+
+        ``model_fingerprint`` is the encoder's source-level fingerprint passed
+        through unchanged. ``missing_vectors is None`` means no baseline exists;
+        ``None`` or any nonzero count is not a complete exact index baseline.
+        """
+        if not isinstance(library_id, str) or not library_id:
+            raise ValueError("片库 ID 无效")
+        if not isinstance(fingerprint, str) or not fingerprint:
+            raise ValueError("模型指纹必须是非空字符串")
+        identity = _database_file_identity(self._database)
+        with closing(self._connect()) as db:
+            row = db.execute("""
+                SELECT coalesce(lg.generation, 0) AS library_generation,
+                       vg.generation AS generation, vg.missing_vectors
+                FROM libraries l
+                LEFT JOIN library_generations lg ON lg.library_id=l.id
+                LEFT JOIN vector_generations vg
+                       ON vg.library_id=l.id AND vg.fingerprint=?
+                WHERE l.id=?""", (fingerprint, library_id)).fetchone()
+        if _database_file_identity(self._database) != identity:
+            raise CatalogError("目录数据库在读取代次时发生变化，请重试")
+        if row is None:
+            raise KeyError(library_id)
+        missing = row["missing_vectors"]
+        initialized = missing is not None
+        library_generation = int(row["library_generation"])
+        generation = int(row["generation"] or 0)
+        missing_vectors = None if missing is None else int(missing)
+        incarnation = _database_incarnation(self._database, identity)
+        index_token = _id(
+            "external-index-generation",
+            _GENERATION_SCHEMA_VERSION,
+            incarnation,
+            library_id,
+            fingerprint,
+            library_generation,
+            generation,
+            missing_vectors,
+            initialized,
+        )
+        return {
+            "library_id": library_id,
+            "model_fingerprint": fingerprint,
+            "library_generation": library_generation,
+            "generation": generation,
+            "missing_vectors": missing_vectors,
+            "initialized": initialized,
+            "incarnation": incarnation,
+            "index_token": index_token,
+            "trust_scope": "process",
+        }
+
+    get_generation = generation
 
     def scan(self, library_id: str, encoder=None) -> dict:
         if not isinstance(library_id, str):
@@ -597,7 +1123,8 @@ class Catalog:
                 raise failure_type(f"扫描有 {error_count} 项失败。{error}") from error
             return dict(db.execute(_LIBRARY + " WHERE l.id=?", (library_id,)).fetchone())
 
-    def search(self, query: str, library_ids: list[str], limit: int, encoder=None) -> list[dict]:
+    def search(self, query: str, library_ids: list[str], limit: int, encoder=None,
+               *, candidate_index=None) -> list[dict]:
         if not isinstance(query, str) or not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
             raise ValueError("查询须为文本，条数须为非负整数")
         if not isinstance(library_ids, (list, tuple)) or not all(isinstance(i, str) for i in library_ids):
@@ -621,33 +1148,25 @@ class Catalog:
                     stored = db.execute('SELECT root_key FROM libraries WHERE id=?', (library_id,)).fetchone()
                     if stored and stored['root_key'] == _root_key(root_info):
                         db.execute('INSERT INTO scope VALUES (?)', (library_id,))
-            if query:
-                rows = _ranked_rows(db, query, model_query)
-            else:
+            if not query:
                 rows = db.execute(_RESULT + """ WHERE a.library_id IN (SELECT id FROM scope)
                                   AND c.kind='window' AND c.start_ms=0 ORDER BY a.title,a.id""")
-            results, selected, valid = [], {}, {}
-            for row in rows:
-                aid = row["asset_id"]
-                if aid not in valid:
-                    try:
-                        _current_path(row)
-                        valid[aid] = True
-                    except FileNotFoundError:
-                        valid[aid] = False
-                if not valid[aid] or _overlaps(row["start_ms"], row["end_ms"], selected.get(aid, ())):
-                    continue
-                result = _result(row)
-                if query and result["kind"] == "window":
-                    if row["lex"]:
-                        result.update(kind="title", evidence="片名命中「" + row["title"] + "」")
-                    else:
-                        result.update(kind="semantic", evidence=f"视频窗口与查询的余弦相似度 {row['similarity']:.3f}")
-                results.append(result)
-                selected.setdefault(aid, []).append((row["start_ms"], row["end_ms"]))
-                if len(results) == limit:
-                    break
-            return results
+                return _select_results(rows, query, limit)
+            if model_query and candidate_index is not None:
+                # The provider oversamples within each library and validates rowids against
+                # this read snapshot before handing them to the exact ranker.
+                try:
+                    candidates = candidate_index.window_ids(db, *model_query, limit)
+                except Exception:
+                    candidates = None
+                if candidates is not None:
+                    with closing(_ranked_rows(db, query, model_query, candidates)) as rows:
+                        results = _select_results(rows, query, limit)
+                    if len(results) == limit:
+                        return results
+                    # Overlap removal or changed files can exhaust the candidate pool.
+                    db.execute("DROP TABLE temp.hits")
+            return _select_results(_ranked_rows(db, query, model_query), query, limit)
 
     def resolve(self, clip_id: str) -> dict:
         if not isinstance(clip_id, str):

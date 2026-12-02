@@ -56,7 +56,8 @@ def serve(args):
         from .embedding import make_encoder
         encoder = make_encoder(Path(model_path).expanduser().resolve(strict=True))
     with ExitStack() as stack:
-        app = Application(args.data_dir.expanduser().resolve(), args.team_config, encoder)
+        app = Application(args.data_dir.expanduser().resolve(), args.team_config, encoder,
+                          vector_index=args.vector_index == 'usearch')
         stack.callback(app.close)
         server = Server((host, args.port), app, args.public_url)
         stack.callback(server.server_close)
@@ -82,6 +83,8 @@ def main():
     cmd.add_argument('--host', default='127.0.0.1')
     cmd.add_argument('--port', default=0, type=int)
     cmd.add_argument('--model', help='本机 EmbeddingGemma 2 模型路径')
+    cmd.add_argument('--vector-index', choices=('exact', 'usearch'), default='exact',
+                     help='语义候选检索方式，默认精确搜索。USearch 可选，失败时回退。')
     cmd.add_argument('--team-config', type=Path)
     cmd.add_argument('--public-url', help='对外访问的 HTTPS 或局域网 HTTP 地址')
     cmd.add_argument('--cert', type=Path)

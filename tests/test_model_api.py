@@ -12,6 +12,7 @@ import os
 import subprocess
 import time
 import unittest
+from unittest.mock import patch
 
 from cueback.server import Application, Server
 
@@ -33,7 +34,21 @@ class ModelAPITest(unittest.TestCase):
                 subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', source,
                                 '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', str(media / f'asset-{number}.mp4')], check=True)
             encoder = make_encoder(Path(os.environ['CUEBACK_TEST_MODEL']))
-            app = Application(root / 'data', encoder=encoder)
+            usearch = os.environ.get('CUEBACK_TEST_USEARCH') == '1'
+            app = Application(root / 'data', encoder=encoder, vector_index=usearch)
+            used_candidates = []
+            if usearch:
+                index = app.candidate_index
+                retrieve = index.window_ids
+
+                def record(*args):
+                    result = retrieve(*args)
+                    used_candidates.append(result)
+                    return result
+
+                binding = patch.object(index, 'window_ids', side_effect=record)
+                binding.start()
+                self.addCleanup(binding.stop)
             server = Server(('127.0.0.1', 0), app)
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
@@ -63,10 +78,14 @@ class ModelAPITest(unittest.TestCase):
                 self.assertEqual(info['status'], 'ready', info)
                 self.assertEqual(info['asset_count'], 2)
                 for query, name in [('纯红色画面', 'asset-0'), ('纯蓝色画面', 'asset-1')]:
-                    hits = request('/api/search', {'query': query, 'library_ids': [library['id']]})['results']
+                    hits = request('/api/search', {'query': query, 'library_ids': [library['id']], 'limit': 2})['results']
                     self.assertTrue(hits, query)
                     self.assertEqual(hits[0]['title'], name, [(h['title'], h['evidence']) for h in hits])
                     self.assertEqual(hits[0]['kind'], 'semantic')
+                if usearch:
+                    self.assertEqual(len(used_candidates), 2)
+                    self.assertTrue(all(candidate is not None and len(candidate) == 2
+                                        for candidate in used_candidates))
             finally:
                 server.shutdown()
                 server.server_close()

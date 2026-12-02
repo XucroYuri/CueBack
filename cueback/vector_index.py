@@ -18,7 +18,8 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from collections import OrderedDict
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -29,6 +30,7 @@ from .catalog import _current_path, _encode, _fingerprint, _root_info, _root_key
 __all__ = [
     "INDEX_VERSION",
     "IndexInfo",
+    "LiveCandidates",
     "SearchOutcome",
     "VectorCandidate",
     "VectorIndex",
@@ -983,3 +985,257 @@ class VectorIndex:
                     valid_files[file_key] = True
                 accepted.append(item)
         return tuple(accepted)
+
+
+_LIVE_MAX_INDEXES = 8
+_LIVE_MAX_WINDOWS = 50_000
+_LIVE_MAX_DIMENSIONS = 4096
+_LIVE_MAX_BYTES = 256 * 1024 * 1024
+_LIVE_INDEX_OVERHEAD = 16 * 1024 * 1024
+_LIVE_MIN_CANDIDATES = 64
+_LIVE_MAX_CANDIDATES = 1024
+_LIVE_OVERSAMPLE = 8
+_LIVE_BATCH = 256
+
+
+@dataclass(frozen=True)
+class _LiveGeneration:
+    library: str
+    library_generation: int
+    revision: str
+    vector_generation: int
+    dimensions: int
+    schema_version: int
+
+
+@dataclass(frozen=True)
+class _LiveObservation:
+    observer: sqlite3.Connection
+    signature: dict[str, list[int] | None]
+    data_version: int
+    generations: tuple[_LiveGeneration, ...] | None
+
+
+@dataclass(frozen=True)
+class _LiveIndex:
+    generation: _LiveGeneration
+    index: Any
+    memory_bytes: int
+
+
+def _live_generations(db: sqlite3.Connection, libraries: tuple[str, ...],
+                      fingerprint: str) -> tuple[_LiveGeneration, ...] | None:
+    # VACUUM can reassign clip rowids without firing the generation triggers.
+    schema_version = db.execute("PRAGMA main.schema_version").fetchone()[0]
+    placeholders = ",".join("?" for _ in libraries)
+    rows = db.execute(f"""
+        SELECT l.id, lg.generation, r.revision, vg.generation, m.dimensions
+        FROM main.libraries l
+        JOIN main.library_generations lg ON lg.library_id=l.id
+        JOIN main.library_index_revisions r ON r.library_id=l.id
+        JOIN main.vector_generations vg ON vg.library_id=l.id AND vg.fingerprint=?
+        JOIN main.models m ON m.fingerprint=vg.fingerprint
+        WHERE l.id IN ({placeholders}) AND l.status<>'offline' AND l.scan_token IS NULL
+          AND vg.missing_vectors=0 AND typeof(r.revision)='text' AND length(r.revision)=32
+          AND typeof(m.dimensions)='integer' AND m.dimensions BETWEEN 1 AND ?
+        ORDER BY l.id
+    """, (fingerprint, *libraries, _LIVE_MAX_DIMENSIONS))
+    snapshots = tuple(_LiveGeneration(*row, schema_version) for row in rows)
+    return snapshots if tuple(item.library for item in snapshots) == libraries else None
+
+
+def _build_live_index(db: sqlite3.Connection, library: str, fingerprint: str, dimensions: int,
+                      size: int, backend: _Backend) -> Any:
+    np = backend.numpy
+    index = backend.Index(ndim=dimensions, metric=_METRIC, dtype=_DTYPE, connectivity=32,
+                          expansion_add=128, expansion_search=128, enable_key_lookups=False)
+    # Start with scoped assets and read only window vectors for this fingerprint.
+    with closing(db.execute("""
+        SELECT c.rowid, CASE WHEN typeof(v.embedding)='blob' AND length(v.embedding)=?
+                             THEN v.embedding END
+        FROM main.assets a
+        CROSS JOIN main.clips c ON c.asset_id=a.id AND c.kind='window'
+        LEFT JOIN main.vectors v ON v.clip_id=c.id AND v.fingerprint=?
+        WHERE a.library_id=?
+    """, (dimensions * 4, fingerprint, library))) as cursor:
+        while rows := cursor.fetchmany(_LIVE_BATCH):
+            keys = np.empty(len(rows), dtype=np.int64)
+            matrix = np.empty((len(rows), dimensions), dtype=np.float32)
+            for number, (key, blob) in enumerate(rows):
+                if blob is None or key == -1:  # USearch reserves the unsigned representation of -1.
+                    raise VectorIndexError("Unusable window vector or rowid")
+                keys[number] = key
+                matrix[number] = np.frombuffer(blob, dtype="<f4")
+            lengths = np.einsum("ij,ij->i", matrix, matrix)
+            if not np.allclose(lengths, 1.0, rtol=1e-3, atol=0):
+                raise VectorIndexError("Invalid window vector norm")
+            index.add(keys.view(np.uint64), matrix, threads=1)
+    if len(index) != size:
+        raise VectorIndexError("USearch did not index every window")
+    return index
+
+
+def _live_window_ids(db: sqlite3.Connection, library: str, fingerprint: str, index: Any,
+                     query: Any, count: int, backend: _Backend) -> tuple[int, ...]:
+    count = min(count, len(index))
+    matches = index.search(query, count=count, threads=1)
+    unsigned_keys = backend.numpy.asarray(matches.keys, dtype=backend.numpy.uint64)
+    keys = tuple(int(key) for key in unsigned_keys.view(backend.numpy.int64))
+    if len(keys) != count or len(set(keys)) != count:
+        raise VectorIndexError("USearch returned an incomplete candidate set")
+    for start in range(0, count, _LIVE_BATCH):
+        batch = keys[start:start + _LIVE_BATCH]
+        placeholders = ",".join("?" for _ in batch)
+        valid = db.execute(f"""
+            SELECT c.rowid FROM main.clips c
+            CROSS JOIN main.assets a ON a.id=c.asset_id
+            CROSS JOIN main.vectors v ON v.clip_id=c.id AND v.fingerprint=?
+            WHERE c.rowid IN ({placeholders}) AND a.library_id=? AND c.kind='window'
+        """, (fingerprint, *batch, library))
+        if {row[0] for row in valid} != set(batch):
+            raise VectorIndexError("USearch returned a key outside this library and model")
+    return keys
+
+
+class LiveCandidates:
+    """Process-local USearch window candidates for an authorized catalog snapshot."""
+
+    def __init__(self, database: Path | str):
+        self._database = Path(database).expanduser().resolve()
+        self._lock = threading.Lock()
+        self._observer: sqlite3.Connection | None = None
+        self._signature: dict[str, list[int] | None] | None = None
+        self._data_version: int | None = None
+        self._indexes: OrderedDict[tuple[str, str], _LiveIndex] = OrderedDict()
+        self._closed = False
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._reset_observer()
+
+    def _reset_observer(self) -> None:
+        self._indexes.clear()
+        self._signature = None
+        self._data_version = None
+        if self._observer is not None:
+            self._observer.close()
+            self._observer = None
+
+    def _observe(self, libraries: tuple[str, ...], fingerprint: str) -> _LiveObservation:
+        signature = _source_signature(self._database)
+        if signature != self._signature:
+            # Discard SQLite's page cache as well as the graph after an out-of-band restore.
+            self._reset_observer()
+        if signature["database"] is None:
+            raise VectorIndexError("Catalog database is unavailable")
+        if self._observer is None:
+            self._observer = sqlite3.connect(
+                self._database.as_uri() + "?mode=ro&cache=private", uri=True,
+                isolation_level=None, timeout=0.1, check_same_thread=False,
+            )
+        observer = self._observer
+        version = observer.execute("PRAGMA main.data_version").fetchone()[0]
+        if version != self._data_version:
+            self._indexes.clear()
+        observer.execute("BEGIN")
+        try:
+            generations = _live_generations(observer, libraries, fingerprint)
+        finally:
+            observer.execute("ROLLBACK")
+        if (observer.execute("PRAGMA main.data_version").fetchone()[0] != version
+                or _source_signature(self._database) != signature):
+            raise VectorIndexError("Catalog changed while checking index freshness")
+        self._signature = signature
+        self._data_version = version
+        return _LiveObservation(observer, signature, version, generations)
+
+    def _make_room(self, scoped_keys: set[tuple[str, str]], pending: dict[tuple[str, str], _LiveIndex],
+                   memory_bytes: int) -> None:
+        used = sum(entry.memory_bytes for entry in self._indexes.values())
+        used += sum(entry.memory_bytes for entry in pending.values())
+        while (len(self._indexes) + len(pending) >= _LIVE_MAX_INDEXES
+               or used + memory_bytes > _LIVE_MAX_BYTES):
+            evict = next((key for key in self._indexes if key not in scoped_keys), None)
+            if evict is None:
+                raise VectorIndexError("Live index capacity exceeded")
+            used -= self._indexes.pop(evict).memory_bytes
+
+    def window_ids(self, db: sqlite3.Connection, fingerprint: str, unit: Iterable[float],
+                   limit: int) -> tuple[int, ...] | None:
+        """Oversample each scoped library, or return None so the caller can rank exactly."""
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
+            return None
+        if limit == 0:
+            return ()
+        count = max(_LIVE_MIN_CANDIDATES, limit * _LIVE_OVERSAMPLE)
+        if count > _LIVE_MAX_CANDIDATES or not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if self._closed or not db.in_transaction:
+                return None
+            database = db.execute("PRAGMA database_list").fetchone()[2]
+            if not database or Path(database).resolve() != self._database:
+                return None
+            libraries = tuple(row[0] for row in db.execute(
+                "SELECT id FROM temp.scope ORDER BY id LIMIT ?", (_LIVE_MAX_INDEXES + 1,),
+            ))
+            if not libraries:
+                return ()
+            if len(libraries) > _LIVE_MAX_INDEXES:
+                return None
+            backend, _ = _load_backend()
+            if backend is None:
+                return None
+            snapshot = _live_generations(db, libraries, fingerprint)
+            before = self._observe(libraries, fingerprint)
+            if snapshot is None or before.generations != snapshot:
+                return None
+            query = backend.numpy.asarray(unit, dtype=backend.numpy.float32)
+            if query.shape != (snapshot[0].dimensions,) or not backend.numpy.isfinite(query).all():
+                return None
+            if not query.any():
+                return None
+
+            scoped_keys = {(library, fingerprint) for library in libraries}
+            pending: dict[tuple[str, str], _LiveIndex] = {}
+            candidates = []
+            for generation in snapshot:
+                key = generation.library, fingerprint
+                entry = self._indexes.get(key)
+                if entry is not None and entry.generation != generation:
+                    del self._indexes[key]
+                    entry = None
+                if entry is None:
+                    size = db.execute("""
+                        SELECT count(*) FROM (
+                            SELECT 1 FROM main.assets a CROSS JOIN main.clips c
+                            ON c.asset_id=a.id AND c.kind='window'
+                            WHERE a.library_id=? LIMIT ?
+                        )
+                    """, (generation.library, _LIVE_MAX_WINDOWS + 1)).fetchone()[0]
+                    if size == 0 or size > _LIVE_MAX_WINDOWS:
+                        return None
+                    # Allow for vector bytes, HNSW links and USearch's native allocation blocks.
+                    estimate = _LIVE_INDEX_OVERHEAD + size * (generation.dimensions * 4 + 1024)
+                    self._make_room(scoped_keys, pending, estimate)
+                    index = _build_live_index(db, generation.library, fingerprint, generation.dimensions,
+                                              size, backend)
+                    memory_bytes = max(estimate, int(getattr(index, "memory_usage", estimate)))
+                    self._make_room(scoped_keys, pending, memory_bytes)
+                    entry = pending[key] = _LiveIndex(generation, index, memory_bytes)
+                candidates.extend(_live_window_ids(db, generation.library, fingerprint, entry.index,
+                                                   query, count, backend))
+
+            # Publish only after the fresh catalog still agrees with the ranking snapshot.
+            if self._observe(libraries, fingerprint) != before:
+                return None
+            self._indexes.update(pending)
+            for library in libraries:
+                self._indexes.move_to_end((library, fingerprint))
+            return tuple(candidates)
+        except Exception:
+            self._reset_observer()
+            return None
+        finally:
+            self._lock.release()
