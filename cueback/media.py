@@ -6,6 +6,7 @@ from ctypes import wintypes
 from dataclasses import dataclass
 import hashlib
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import shutil
@@ -35,6 +36,8 @@ INPUT_FORMATS = 'mov,matroska,avi,mpeg,mpegts,mpegvideo,asf,flv,ogg,mxf'
 _PLATFORM = os.name
 WINDOWS_FD_INPUT = 'fd:'
 _WINDOWS_LINK_TAGS = frozenset((0xA0000003, 0xA000000C))  # mount point / junction, symlink
+_FAST_SEEK_FORMATS = frozenset(('mov', 'mp4', 'm4a', '3gp', '3g2', 'mj2'))
+_FAST_SEEK_PREROLL_MS = 1000
 
 
 @dataclass(frozen=True)
@@ -256,16 +259,75 @@ def pin_source(clip):
             raise FileNotFoundError('素材在处理期间已改变。')
 
 
-def conversion(clip: dict, first_ms: int) -> list[str]:
-    path = str(clip['path'])
+def _input_args(path: str) -> list[str]:
     if path == WINDOWS_FD_INPUT:
-        source = ['-protocol_whitelist', 'fd', '-format_whitelist', INPUT_FORMATS,
-                  '-fd', '0', '-i', WINDOWS_FD_INPUT]
-    else:
-        source = ['-protocol_whitelist', 'file', '-format_whitelist', INPUT_FORMATS,
-                  '-i', path]
-    return [executable('ffmpeg'), '-nostdin', '-hide_banner', '-loglevel', 'error',
-            *source, '-ss', f'{first_ms / 1000:.3f}']
+        return ['-protocol_whitelist', 'fd', '-format_whitelist', INPUT_FORMATS,
+                '-fd', '0', '-i', WINDOWS_FD_INPUT]
+    return ['-protocol_whitelist', 'file', '-format_whitelist', INPUT_FORMATS,
+            '-i', path]
+
+
+def _rewind_source(kwargs: dict):
+    if stream := kwargs.get('stdin'):
+        stream.seek(0)
+    elif descriptors := kwargs.get('pass_fds'):
+        os.lseek(descriptors[0], 0, os.SEEK_SET)
+
+
+def _probe_format(pinned: dict, kwargs: dict):
+    options = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.PIPE,
+               'stderr': subprocess.PIPE, 'timeout': 15}
+    options.update(kwargs)
+    try:
+        command = [executable('ffprobe'), '-v', 'error', '-show_entries',
+                   'format=format_name,start_time', '-of', 'json',
+                   *_input_args(str(pinned['path']))]
+        result = subprocess.run(command, **options)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return None
+    finally:
+        _rewind_source(kwargs)
+    if result.returncode:
+        return None
+    try:
+        info = json.loads(result.stdout)['format']
+    except (KeyError, TypeError, ValueError):
+        return None
+    return info if isinstance(info, dict) else None
+
+
+def _seek_preroll(pinned: dict, kwargs: dict, first_ms: int) -> int | None:
+    """Return a validated fast-seek preroll, or None for the conservative path."""
+    # Rebase by whole seconds so the 24 fps output grid has the same phase as a full decode.
+    seek_ms = (first_ms // 1000) * 1000 - _FAST_SEEK_PREROLL_MS
+    if seek_ms <= 0:
+        return None
+    info = _probe_format(pinned, kwargs)
+    if not info:
+        return None
+    names = {name.strip() for name in str(info.get('format_name', '')).split(',')}
+    if not names.intersection(_FAST_SEEK_FORMATS):
+        return None
+    try:
+        start = float(info['start_time'])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if start != 0:
+        return None
+    return first_ms - seek_ms
+
+
+def conversion(clip: dict, first_ms: int, *, seek_preroll_ms: int | None = None) -> list[str]:
+    source = _input_args(str(clip['path']))
+    command = [executable('ffmpeg'), '-nostdin', '-hide_banner', '-loglevel', 'error']
+    if seek_preroll_ms is None:
+        return command + source + ['-ss', f'{first_ms / 1000:.3f}']
+    seek_ms = max(0, first_ms - seek_preroll_ms)
+    trim_ms = first_ms - seek_ms
+    return command + [
+        '-ss', f'{seek_ms / 1000:.3f}', '-noaccurate_seek', *source,
+        '-ss', f'{trim_ms / 1000:.3f}',
+    ]
 
 
 def tracks() -> list[str]:
@@ -282,7 +344,8 @@ def open_continuation(clip: dict) -> subprocess.Popen:
     proc = None
     try:
         with pin_source(clip) as (pinned, kwargs):
-            command = conversion(pinned, clip['end_ms']) + tracks() + [
+            preroll = _seek_preroll(pinned, kwargs, clip['end_ms'])
+            command = conversion(pinned, clip['end_ms'], seek_preroll_ms=preroll) + tracks() + [
                 '-movflags', '+frag_keyframe+empty_moov+default_base_moof', '-frag_duration', '1000000', '-f', 'mp4', 'pipe:1']
             options = {'stdout': subprocess.PIPE, 'stderr': subprocess.DEVNULL,
                        'stdin': subprocess.DEVNULL}
@@ -332,16 +395,31 @@ class PreviewCache:
     def _render(self, clip, key, movie, poster):
         try:
             with TemporaryDirectory(dir=self.root) as folder:
-                output = Path(folder) / 'clip.mp4'
-                still = Path(folder) / 'poster.jpg'
-                length = (clip['end_ms'] - clip['play_start_ms']) / 1000
+                first_ms = clip['play_start_ms']
+                length = (clip['end_ms'] - first_ms) / 1000
                 if length <= 0:
                     raise ValueError('片段时间范围无效。')
                 with pin_source(clip) as (pinned, kwargs):
-                    cmd = conversion(pinned, clip['play_start_ms']) + ['-t', f'{length:.3f}'] + tracks()
-                    self._run(cmd + ['-movflags', '+faststart', str(output)], **kwargs)
-                self._run([executable('ffmpeg'), '-nostdin', '-v', 'error', '-i', str(output),
-                           '-frames:v', '1', '-vf', 'scale=min(640\\,iw):-2', '-threads', '1', str(still)])
+                    preroll = _seek_preroll(pinned, kwargs, first_ms)
+                    for attempt in (preroll, None) if preroll is not None else (None,):
+                        fast = attempt is not None
+                        name = 'fast' if fast else 'clip'
+                        output = Path(folder) / f'{name}.mp4'
+                        still = Path(folder) / f'{name}.jpg'
+                        try:
+                            command = conversion(pinned, first_ms, seek_preroll_ms=attempt)
+                            self._run(command + ['-t', f'{length:.3f}'] + tracks() +
+                                      ['-movflags', '+faststart', str(output)], report=not fast, **kwargs)
+                            self._run([executable('ffmpeg'), '-nostdin', '-v', 'error', '-i', str(output),
+                                       '-frames:v', '1', '-vf', 'scale=min(640\\,iw):-2',
+                                       '-threads', '1', str(still)], report=not fast)
+                            if not still.is_file() or not still.stat().st_size:
+                                raise RuntimeError('该区间没有可用的视频帧。')
+                            break
+                        except (RuntimeError, subprocess.TimeoutExpired):
+                            if not fast:
+                                raise
+                            _rewind_source(kwargs)
                 with self.lock:
                     os.replace(still, poster)
                     os.replace(output, movie)
@@ -357,13 +435,14 @@ class PreviewCache:
                 self.pending.pop(key, None)
 
     @staticmethod
-    def _run(command, **kwargs):
+    def _run(command, *, report=True, **kwargs):
         options = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL,
                    'stderr': subprocess.PIPE, 'timeout': 180, 'check': False}
         options.update(kwargs)
         result = subprocess.run(command, **options)
         if result.returncode:
-            print(result.stderr[-1000:].decode(errors='replace'), file=sys.stderr)
+            if report:
+                print(result.stderr[-1000:].decode(errors='replace'), file=sys.stderr)
             raise RuntimeError('无法生成此媒体的预览，请检查源片和 FFmpeg 编码器。')
 
     def _trim(self, keep):
