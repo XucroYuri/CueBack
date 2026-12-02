@@ -455,11 +455,18 @@ def _manual_range(start_ms, end_ms, duration_ms):
         raise ValueError("手动片段不得超过 120 秒")
 
 
-def _media_hash(path: Path) -> str:
+def _media_hash(path: Path, expected: str) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+    info = inspect_path(path)
+    if file_signature(info) != expected:
+        raise FileNotFoundError('素材在扫描期间发生变化')
+    with info.path.open('rb') as stream:
+        if file_signature(inspect_handle(stream)) != expected:
+            raise FileNotFoundError('素材在扫描期间发生变化')
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
             digest.update(chunk)
+        if file_signature(inspect_handle(stream)) != expected or file_signature(inspect_path(path)) != expected:
+            raise FileNotFoundError('素材在扫描期间发生变化')
     return digest.hexdigest()
 
 
@@ -728,7 +735,7 @@ def _index_file(db, library_id, token, root, source, sidecars, encoder):
     file_sig = _signature(_stat(source))
     sub_sig = _subtitle_signature(sidecars)
     same_file = old is not None and old["file_sig"] == file_sig
-    revision = old["revision"] if same_file else _media_hash(source)
+    revision = old["revision"] if same_file else _media_hash(source, file_sig)
     new_revision = old is None or old["revision"] != revision
     if new_revision and _signature(_stat(source)) != file_sig:
         raise CatalogError("素材在扫描期间发生变化")
