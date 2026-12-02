@@ -30,6 +30,7 @@ _GENERATION_SCHEMA_VERSION = 3
 _MANUAL_KIND = "manual"
 _MANUAL_EVIDENCE = "手动选择"
 _MANUAL_MAX_MS = 120_000
+_CATALOG_CLIP_PROTOCOL = 1
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS libraries (
     id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
@@ -773,11 +774,11 @@ def _fingerprint(encoder) -> str:
     return fingerprint
 
 
-def _encode(encoder, method, *args):
+def _encode(encoder, method, *args, **kwargs):
     try:
         # A single runtime can serve background scans and interactive queries.
         with _lock_for(id(encoder)):
-            raw = getattr(encoder, method)(*args)
+            raw = getattr(encoder, method)(*args, **kwargs)
             if isinstance(raw, (str, bytes, bytearray)):
                 raise ValueError("向量须为数值序列")
             values = tuple(float(value) for value in raw)
@@ -792,6 +793,15 @@ def _encode(encoder, method, *args):
     except Exception as exc:
         subject = "查询" if method == "encode_query" else "视频窗口"
         raise ModelError(f"模型编码{subject}失败：{exc}") from exc
+
+
+def _encode_clip(encoder, source, start, end, file_sig):
+    method = getattr(type(encoder), "_encode_clip_for_catalog", None)
+    if (getattr(type(encoder), "_catalog_clip_protocol", None) == _CATALOG_CLIP_PROTOCOL
+            and callable(method)):
+        return _encode(encoder, "_encode_clip_for_catalog", source, start, end,
+                       expected_file_sig=file_sig)
+    return _encode(encoder, "encode_clip", source, start, end)
 
 
 def _index_vectors(db, library_id, token, asset_id, revision, duration_ms, source, file_sig, encoder):
@@ -811,7 +821,7 @@ def _index_vectors(db, library_id, token, asset_id, revision, duration_ms, sourc
         for start, end in _windows(duration_ms):
             if _signature(_stat(source)) != file_sig:
                 raise CatalogError("素材在编码期间发生变化")
-            unit = _encode(encoder, "encode_clip", source, start, end)
+            unit = _encode_clip(encoder, source, start, end, file_sig)
             if dimensions is None:
                 dimensions = len(unit)
             if len(unit) != dimensions:

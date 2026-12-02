@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from unittest.mock import Mock, patch
 import wave
 
 from cueback import embedding
+from cueback.media import INPUT_FORMATS, file_signature, inspect_path
 
 
 def fake_api():
@@ -119,7 +121,7 @@ class EncoderTests(unittest.TestCase):
             path = Path(folder) / 'changing.mkv'
             path.touch()
 
-            def changed_audio(*args):
+            def changed_audio(*args, **kwargs):
                 path.write_bytes(b'changed')
                 return b'wav'
 
@@ -129,6 +131,159 @@ class EncoderTests(unittest.TestCase):
                 with self.assertRaisesRegex(embedding.EmbeddingError, '解码期间发生变化'):
                     self.encoder.encode_clip(path, 0, 1000)
             self.native.compute_embedding.assert_not_called()
+
+    def test_pinned_processes_reuse_one_handle_and_rewind(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'video.mkv'
+            path.write_bytes(b'source')
+            calls, handles = [], []
+
+            def position(options):
+                if os.name == 'nt':
+                    return options['stdin'].tell()
+                return os.lseek(options['pass_fds'][0], 0, os.SEEK_CUR)
+
+            def advance(options):
+                if os.name == 'nt':
+                    options['stdin'].seek(5)
+                else:
+                    os.lseek(options['pass_fds'][0], 5, os.SEEK_SET)
+
+            def run(command, action, output_limit, **options):
+                self.assertEqual(position(options), 0, action)
+                calls.append((command, action))
+                if os.name == 'nt':
+                    handles.append(options['stdin'])
+                else:
+                    self.assertNotIn('stdin', options)
+                    handles.append(options['pass_fds'][0])
+                advance(options)
+                if action == '探测媒体轨道':
+                    data = json.dumps({'streams': [{'index': 0, 'codec_type': 'video'},
+                                                   {'index': 1, 'codec_type': 'audio'}]}).encode()
+                    return data, b''
+                if action == '解码片段画面':
+                    return b'\0' * embedding._FRAME_BYTES, b'[Parsed_showinfo_3 @ 0x1] n: 0 pts: 0 '
+                return b'\0\0' * 100, b''
+
+            with patch.object(embedding, '_run', side_effect=run):
+                self.encoder.encode_clip(path, 0, 1000)
+
+        self.assertEqual([action for _, action in calls],
+                         ['探测媒体轨道', '解码片段画面', '解码片段音频'])
+        if os.name == 'nt':
+            self.assertTrue(handles[1] is handles[0] and handles[2] is handles[0])
+        else:
+            self.assertEqual(handles, [handles[0]] * 3)
+        expected = embedding.WINDOWS_FD_INPUT if os.name == 'nt' else f'/dev/fd/{handles[0]}'
+        for command, action in calls:
+            with self.subTest(action=action):
+                before = command[:command.index('-i')]
+                self.assertEqual(command[command.index('-i') + 1], expected)
+                self.assertEqual(before[before.index('-format_whitelist') + 1], INPUT_FORMATS)
+                if os.name == 'nt':
+                    self.assertEqual(before[before.index('-protocol_whitelist') + 1], 'fd')
+                    self.assertEqual(before[before.index('-fd') + 1], '0')
+                else:
+                    self.assertEqual(before[before.index('-protocol_whitelist') + 1], 'file')
+                    self.assertNotIn('-fd', before)
+
+    def test_catalog_method_checks_the_expected_file_signature(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'video.mkv'
+            path.write_bytes(b'source')
+            with self.assertRaisesRegex(embedding.EmbeddingError, '解码期间发生变化'):
+                self.encoder._encode_clip_for_catalog(
+                    path, 0, 1000, expected_file_sig='wrong')
+        self.native.compute_embedding.assert_not_called()
+
+    def test_source_swap_after_open_never_sends_replacement_to_model(self):
+        try:
+            ffmpeg = embedding.executable('ffmpeg')
+        except RuntimeError as exc:
+            self.skipTest(str(exc))
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / 'source.mkv'
+            outside = Path(folder) / 'outside.mkv'
+            for path, color in ((source, 'red'), (outside, 'blue')):
+                subprocess.run([
+                    ffmpeg, '-v', 'error', '-nostdin', '-f', 'lavfi', '-i',
+                    f'color={color}:s=96x64:r=2:d=2', '-c:v', 'mpeg4',
+                    '-threads', '1', str(path),
+                ], check=True, capture_output=True, timeout=15)
+            expected = file_signature(inspect_path(source))
+            original_streams = embedding._streams
+            original_frames = embedding._frames
+            decoded = []
+            swapped = False
+
+            def swap_then_probe(ffprobe, pinned, **options):
+                nonlocal swapped
+                if not swapped:
+                    try:
+                        source.rename(Path(folder) / 'saved.mkv')
+                        source.symlink_to(outside)
+                    except OSError as exc:
+                        self.skipTest(f'cannot replace the pinned path: {exc}')
+                    swapped = True
+                return original_streams(ffprobe, pinned, **options)
+
+            def record_frames(command, stream, duration, **options):
+                frames = original_frames(command, stream, duration, **options)
+                decoded.extend(frames)
+                return frames
+
+            with patch.object(embedding, '_streams', side_effect=swap_then_probe), \
+                 patch.object(embedding, '_frames', side_effect=record_frames):
+                with self.assertRaisesRegex(embedding.EmbeddingError, '解码期间发生变化'):
+                    self.encoder._encode_clip_for_catalog(
+                        source, 0, 1000, expected_file_sig=expected)
+
+        self.assertTrue(swapped)
+        image = decoded[0][1]
+        start = len(embedding._PPM_HEADER) + (192 * embedding._FRAME_SIZE + 192) * 3
+        red, green, blue = image[start:start + 3]
+        self.assertGreater(red, 160)
+        self.assertLess(blue, 80)
+        self.native.compute_embedding.assert_not_called()
+
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows fd protocol')
+    def test_windows_fd_transport_covers_probe_video_and_audio(self):
+        try:
+            ffmpeg = embedding.executable('ffmpeg')
+        except RuntimeError as exc:
+            self.skipTest(str(exc))
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'windows.mkv'
+            subprocess.run([
+                ffmpeg, '-v', 'error', '-nostdin', '-f', 'lavfi', '-i',
+                'color=red:s=128x96:r=4:d=3', '-f', 'lavfi', '-i',
+                'sine=f=440:r=16000:d=3', '-c:v', 'mpeg4',
+                '-c:a', 'pcm_s16le', str(path),
+            ], check=True, capture_output=True, timeout=15)
+            calls = []
+            original_run = embedding._run
+
+            def record(command, action, output_limit, **options):
+                calls.append((command, action, options))
+                return original_run(command, action, output_limit, **options)
+
+            with patch.object(embedding, '_run', side_effect=record):
+                self.encoder.encode_clip(path, 250, 1500)
+
+        self.assertEqual([action for _, action, _ in calls],
+                         ['探测媒体轨道', '解码片段画面', '解码片段音频'])
+        stdin = calls[0][2]['stdin']
+        for command, action, options in calls:
+            self.assertIs(options['stdin'], stdin)
+            before = command[:command.index('-i')]
+            self.assertEqual(before[before.index('-protocol_whitelist') + 1], 'fd')
+            self.assertEqual(before[before.index('-format_whitelist') + 1], INPUT_FORMATS)
+            self.assertEqual(before[before.index('-fd') + 1], '0')
+            self.assertEqual(command[command.index('-i') + 1], 'fd:')
+        parts = self.native.compute_embedding.call_args.kwargs['contents']
+        with wave.open(io.BytesIO(parts[-1][1])) as wav:
+            self.assertEqual(wav.getnframes(), 20_000)
 
     def test_fingerprint_uses_content_runtime_and_preprocessing(self):
         api = fake_api()

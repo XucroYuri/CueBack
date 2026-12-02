@@ -88,6 +88,19 @@ class TestEncoder:
         return [1, 0]
 
 
+class CatalogProtocolEncoder(TestEncoder):
+    """Three-argument test encoder plus the optional catalog-bound protocol."""
+    _catalog_clip_protocol = 1
+
+    def __init__(self, clip_vector=None):
+        super().__init__(clip_vector)
+        self.expected = []
+
+    def _encode_clip_for_catalog(self, path, start_ms, end_ms, *, expected_file_sig):
+        self.expected.append((path, start_ms, end_ms, expected_file_sig))
+        return self.encode_clip(path, start_ms, end_ms)
+
+
 class CatalogTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -265,6 +278,32 @@ class CatalogTests(unittest.TestCase):
         source.unlink()
         status = self.catalog.scan(self.lid)
         self.assertEqual((status["asset_count"], status["clip_count"]), (0, 0))
+
+    def test_catalog_passes_the_current_file_signature_to_the_restricted_protocol(self):
+        source = movie(self.root / "受限编码.mp4", "4")
+        encoder = CatalogProtocolEncoder()
+        self.catalog.scan(self.lid, encoder)
+        expected = catalog._signature(catalog._stat(source))
+        self.assertTrue(encoder.expected)
+        self.assertTrue(all(call[0] == source and call[3] == expected
+                            for call in encoder.expected))
+
+    def test_source_change_during_encoding_does_not_publish_staged_vectors(self):
+        source = movie(self.root / "编码中变化.mp4", "24")
+
+        class ChangingEncoder(CatalogProtocolEncoder):
+            def _encode_clip_for_catalog(encoder, path, start_ms, end_ms,
+                                         *, expected_file_sig):
+                result = super()._encode_clip_for_catalog(
+                    path, start_ms, end_ms, expected_file_sig=expected_file_sig)
+                path.write_bytes(b"changed after encoding")
+                return result
+
+        with self.assertRaises(CatalogError):
+            self.catalog.scan(self.lid, ChangingEncoder())
+        with closing(sqlite3.connect(self.catalog._database)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM vectors").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM models").fetchone()[0], 0)
 
     def test_isolation_offline_retention_and_symlink_substitution(self):
         other = self.base / "其他库"

@@ -81,3 +81,5 @@ jobs:
         run: python -W error::ResourceWarning -m unittest discover -s tests -p test_server.py -v
       - name: Test native Windows manual clip ranges
         run: python -W error::ResourceWarning -m unittest discover -s tests -p test_custom_clips.py -v
+      - name: Test native Windows model media adapter
+        run: python -W error::ResourceWarning -m unittest discover -s tests -p test_embedding.py -v

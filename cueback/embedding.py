@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import math
+import os
 from importlib.metadata import version
 from pathlib import Path
 import re
@@ -16,7 +17,8 @@ from types import ModuleType
 from typing import TYPE_CHECKING, BinaryIO, Sequence
 import wave
 
-from .media import executable
+from .media import (INPUT_FORMATS, WINDOWS_FD_INPUT, executable, file_signature,
+                    inspect_handle, inspect_path, pin_source)
 
 if TYPE_CHECKING:
     import litert_lm
@@ -57,11 +59,14 @@ class EmbeddingError(RuntimeError):
     """A local model, media tool, or inference failure."""
 
 
-def _run(command: list[str], action: str, output_limit: int) -> tuple[bytes, bytes]:
+def _run(command: list[str], action: str, output_limit: int,
+         **process_options) -> tuple[bytes, bytes]:
     # Drain both pipes while enforcing byte limits and a wall clock deadline.
     try:
-        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE) as process, ThreadPoolExecutor(2) as readers:
+        options = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.PIPE,
+                   'stderr': subprocess.PIPE}
+        options.update(process_options)
+        with subprocess.Popen(command, **options) as process, ThreadPoolExecutor(2) as readers:
             def read(pipe: BinaryIO, limit: int) -> bytes:
                 data = pipe.read(limit + 1)
                 if len(data) > limit:
@@ -90,12 +95,35 @@ def _run(command: list[str], action: str, output_limit: int) -> tuple[bytes, byt
     return data, diagnostics
 
 
-def _streams(ffprobe: str, path: Path) -> tuple[int, int | None]:
+def _source_options(source: Path | str) -> list[str]:
+    if str(source) == WINDOWS_FD_INPUT:
+        return ['-protocol_whitelist', 'fd', '-format_whitelist', INPUT_FORMATS,
+                '-fd', '0']
+    return ['-protocol_whitelist', 'file', '-format_whitelist', INPUT_FORMATS]
+
+
+def _rewind_source(process_options: dict) -> None:
+    if stream := process_options.get('stdin'):
+        stream.seek(0)
+    if descriptors := process_options.get('pass_fds'):
+        os.lseek(descriptors[0], 0, os.SEEK_SET)
+
+
+def _pinned_signature(process_options: dict) -> str:
+    if stream := process_options.get('stdin'):
+        return file_signature(inspect_handle(stream))
+    if descriptors := process_options.get('pass_fds'):
+        return file_signature(os.fstat(descriptors[0]))
+    raise RuntimeError('缺少已固定的媒体文件句柄。')
+
+
+def _streams(ffprobe: str, source: Path | str, **process_options) -> tuple[int, int | None]:
+    _rewind_source(process_options)
     data, diagnostics = _run([
-        ffprobe, '-v', 'error', '-max_alloc', _MAX_ALLOC, '-protocol_whitelist', 'file',
-        '-max_streams', _MAX_STREAMS, '-show_entries',
-        'stream=index,codec_type:stream_disposition=attached_pic', '-of', 'json', str(path),
-    ], '探测媒体轨道', 64 * 1024)
+        ffprobe, '-v', 'error', '-max_alloc', _MAX_ALLOC, '-max_streams', _MAX_STREAMS,
+        '-show_entries', 'stream=index,codec_type:stream_disposition=attached_pic',
+        '-of', 'json', *_source_options(source), '-i', str(source),
+    ], '探测媒体轨道', 64 * 1024, **process_options)
     if diagnostics.strip():
         raise EmbeddingError(f'媒体探测报告错误。{diagnostics[-1500:].decode(errors="replace").strip()}')
     try:
@@ -115,13 +143,15 @@ def _seconds(ms: int) -> str:
     return f'{whole}.{remainder:03d}'
 
 
-def _frames(command: list[str], stream: int, duration_ms: int) -> list[tuple[str, bytes]]:
+def _frames(command: list[str], stream: int, duration_ms: int,
+            **process_options) -> list[tuple[str, bytes]]:
     end_us = duration_ms * 1000
+    _rewind_source(process_options)
     data, diagnostics = _run(command + [
         '-map', f'0:{stream}', '-vf', _VIDEO_FILTER.format(end_us=end_us),
         '-frames:v', str(_MAX_FRAMES), '-c:v', 'rawvideo', '-threads:v', '1',
         '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1',
-    ], '解码片段画面', _MAX_FRAMES * _FRAME_BYTES)
+    ], '解码片段画面', _MAX_FRAMES * _FRAME_BYTES, **process_options)
     if not data:
         raise EmbeddingError('指定时间范围内没有解码到视频帧。')
     timestamps = [int(pts) for pts in _FRAME_PTS.findall(diagnostics)]
@@ -136,11 +166,13 @@ def _frames(command: list[str], stream: int, duration_ms: int) -> list[tuple[str
     return frames
 
 
-def _audio(command: list[str], stream: int, duration_ms: int) -> bytes:
+def _audio(command: list[str], stream: int, duration_ms: int,
+           **process_options) -> bytes:
+    _rewind_source(process_options)
     pcm, diagnostics = _run(command + [
         '-map', f'0:{stream}', '-t', _seconds(duration_ms), '-af', _AUDIO_FILTER,
         '-ac', '1', '-ar', str(_AUDIO_RATE), '-c:a', 'pcm_s16le', '-f', 's16le', 'pipe:1',
-    ], '解码片段音频', duration_ms * _AUDIO_RATE * 2 // 1000)
+    ], '解码片段音频', duration_ms * _AUDIO_RATE * 2 // 1000, **process_options)
     if diagnostics.strip():
         raise EmbeddingError(f'音轨解码报告错误。{diagnostics[-1500:].decode(errors="replace").strip()}')
     if not pcm or len(pcm) % 2:
@@ -153,6 +185,8 @@ def _audio(command: list[str], stream: int, duration_ms: int) -> bytes:
 
 
 class _Encoder:
+    _catalog_clip_protocol = 1
+
     def __init__(self, native: litert_lm.EmbeddingEngine, api: ModuleType, fingerprint: str,
                  ffmpeg: str, ffprobe: str):
         self._native: litert_lm.EmbeddingEngine | None = native
@@ -207,33 +241,59 @@ class _Encoder:
             return self._encode(_QUERY_PREFIX + text)
 
     def encode_clip(self, path: Path, start_ms: int, end_ms: int) -> tuple[float, ...]:
+        return self._encode_clip(path, start_ms, end_ms, None)
+
+    def _encode_clip_for_catalog(self, path: Path, start_ms: int, end_ms: int, *,
+                                 expected_file_sig: str) -> tuple[float, ...]:
+        if not isinstance(expected_file_sig, str) or not expected_file_sig:
+            raise ValueError('catalog 必须提供非空的素材签名。')
+        return self._encode_clip(path, start_ms, end_ms, expected_file_sig)
+
+    def _encode_clip(self, path: Path, start_ms: int, end_ms: int,
+                     expected_file_sig: str | None) -> tuple[float, ...]:
         if (type(start_ms) is not int or type(end_ms) is not int
                 or not 0 <= start_ms < end_ms <= (2**63 - 1) // 1000
                 or end_ms - start_ms > _MAX_CLIP_MS):
             raise ValueError(f'片段需使用非负整数毫秒，且时长在 1–{_MAX_CLIP_MS} 毫秒内。')
         path = _local_file(path)
         duration_ms = end_ms - start_ms
+        clip = {'path': str(path)}
+        if expected_file_sig is not None:
+            clip['file_sig'] = expected_file_sig
         with self._lock:
             self._engine()
-            source_state = _file_state(path)
-            video, audio = _streams(self._ffprobe, path)
-            decode_args = [
-                '-nostdin', '-hide_banner', '-nostats', '-xerror',
-                '-max_alloc', _MAX_ALLOC, '-filter_threads', '1',
-                '-protocol_whitelist', 'file', '-max_streams', _MAX_STREAMS,
-                '-threads', '1', '-max_pixels', _MAX_DECODE_PIXELS, '-err_detect', 'explode',
-                '-ss', _seconds(start_ms), '-i', str(path),
-            ]
-            frames = _frames([self._ffmpeg, '-v', 'info', *decode_args], video, duration_ms)
-            parts: list[str | litert_lm.Content] = []
-            for timestamp, image in frames:
-                parts.extend((timestamp, self._api.Content.ImageBytes(image)))
-            if audio is not None:
-                wav = _audio([self._ffmpeg, '-v', 'error', *decode_args], audio, duration_ms)
-                parts.append(self._api.Content.AudioBytes(wav))
-            if _file_state(path) != source_state:
-                raise EmbeddingError('素材在解码期间发生变化。')
-            return self._encode(parts)
+            try:
+                with pin_source(clip) as (pinned, process_options):
+                    source_signature = _pinned_signature(process_options)
+                    video, audio = _streams(
+                        self._ffprobe, pinned['path'], **process_options)
+                    decode_args = [
+                        '-nostdin', '-hide_banner', '-nostats', '-xerror',
+                        '-max_alloc', _MAX_ALLOC, '-filter_threads', '1',
+                        '-max_streams', _MAX_STREAMS, '-threads', '1',
+                        '-max_pixels', _MAX_DECODE_PIXELS, '-err_detect', 'explode',
+                        *_source_options(pinned['path']), '-ss', _seconds(start_ms),
+                        '-i', str(pinned['path']),
+                    ]
+                    frames = _frames(
+                        [self._ffmpeg, '-v', 'info', *decode_args], video, duration_ms,
+                        **process_options)
+                    wav = None
+                    if audio is not None:
+                        wav = _audio(
+                            [self._ffmpeg, '-v', 'error', *decode_args], audio, duration_ms,
+                            **process_options)
+                    if (_pinned_signature(process_options) != source_signature
+                            or file_signature(inspect_path(path)) != source_signature):
+                        raise FileNotFoundError('素材在处理期间已改变。')
+                    parts: list[str | litert_lm.Content] = []
+                    for timestamp, image in frames:
+                        parts.extend((timestamp, self._api.Content.ImageBytes(image)))
+                    if wav is not None:
+                        parts.append(self._api.Content.AudioBytes(wav))
+                    return self._encode(parts)
+            except (FileNotFoundError, PermissionError) as exc:
+                raise EmbeddingError(f'素材在解码期间发生变化。{exc}') from exc
 
 
 def _local_file(path: str | Path) -> Path:
