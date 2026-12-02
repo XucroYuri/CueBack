@@ -200,7 +200,7 @@
     const fragment = document.createDocumentFragment();
     for (const lib of state.libraries) {
       const id = String(lib.id);
-      const selected = state.scope.has(id);
+      const selected = !state.favoritesView && state.scope.has(id);
       const row = element('div', 'library-row');
       const choose = makeButton('library-select', `${lib.name}，限定检索范围`);
       choose.dataset.lib = id;
@@ -232,7 +232,7 @@
     text('model-note', !state.caps ? '' : state.caps.model_enabled ? '已启用模型检索' : '片名与字幕检索');
     const names = state.libraries.filter((lib) => state.scope.has(String(lib.id))).map((lib) => lib.name);
     const scope = state.librariesLoaded ? (names.length ? names.join('、') : '全部片库') : '';
-    text('scope-hint', scope ? `搜索范围　${scope}` : '');
+    text('scope-hint', state.favoritesView ? '全部已授权片库' : scope ? `搜索范围　${scope}` : '');
     $('scope-hint').title = scope;
   }
   function libraryNote(value, error = false) {
@@ -518,7 +518,7 @@
       row.dataset.clip = rep.key;
       row.setAttribute('aria-current', String(group.key === clip.film));
       row.querySelector('.candidate-title').textContent = rep.title;
-      row.querySelector('.candidate-meta').textContent = `${filmMeta(rep)}　${allowedHits(group).length} 段命中`;
+      row.querySelector('.candidate-meta').textContent = `${filmMeta(rep)}　${allowedHits(group).length} 段${state.favoritesView ? '收藏' : '命中'}`;
       row.querySelector('.evidence').textContent = evidence(rep);
       row.title = `预览${rep.title}，${code(rep.start_ms)} 至 ${code(rep.end_ms)}`;
       paintRow(row, rep);
@@ -747,6 +747,7 @@
   }
   function renderWorkspace() {
     const caps = state.caps;
+    text('results-heading', state.favoritesView ? '我的收藏' : '候选影片');
     text('service', state.locked ? '等待团队登录' : caps ? (caps.mode === 'personal' ? '个人工作区' : '团队工作区') : state.stage === 'offline' ? '服务不可用' : '连接服务中');
     $('service').dataset.state = caps ? 'online' : state.stage === 'offline' ? 'error' : '';
     $('query').placeholder = caps && !caps.model_enabled ? '输入台词或片名' : '输入台词、片名或场景描述';
