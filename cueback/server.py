@@ -407,7 +407,7 @@ class Handler(BaseHTTPRequestHandler):
     def run_request(self):
         try:
             self.dispatch()
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+        except (ConnectionError, TimeoutError):
             self.close_connection=True
         except APIError as exc:
             self.reply(exc.status,{'error':str(exc)})

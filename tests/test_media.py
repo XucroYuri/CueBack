@@ -47,20 +47,22 @@ def audio_bytes(path):
 @unittest.skipUnless(shutil.which('ffmpeg'), 'requires FFmpeg')
 class MediaBoundaryTests(unittest.TestCase):
     @unittest.skipUnless(os.name == 'nt', 'requires native Windows file IDs')
-    def test_windows_file_id_matches_python_stat(self):
+    def test_windows_file_identity_matches_opened_handle(self):
         with TemporaryDirectory() as folder:
             source = Path(folder) / 'source.mp4'
-            source.write_bytes(b'not a movie, only identity matters')
+            other = Path(folder) / 'other.mp4'
+            for path in (source, other):
+                path.write_bytes(b'not a movie, only identity matters')
             by_path = inspect_path(source)
-            path_reference = os.stat(source)
             with source.open('rb') as stream:
                 by_handle = inspect_handle(stream)
-                handle_reference = os.fstat(stream.fileno())
-            for attribute in ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns'):
-                self.assertEqual(getattr(by_path, attribute), getattr(path_reference, attribute), attribute)
-                self.assertEqual(getattr(by_handle, attribute), getattr(handle_reference, attribute), attribute)
-                self.assertEqual(getattr(path_reference, attribute), getattr(handle_reference, attribute), attribute)
+            # Win32 and Python stat can use different representations of volume and file IDs.
             self.assertEqual(file_signature(by_path), file_signature(by_handle))
+            self.assertEqual(by_handle.st_size, source.stat().st_size)
+            self.assertEqual(by_handle.st_mtime_ns, source.stat().st_mtime_ns)
+            self.assertEqual(file_signature(inspect_path(source.with_name('SOURCE.MP4'))), file_signature(by_path))
+            self.assertNotEqual((by_path.st_dev, by_path.st_ino),
+                                (inspect_path(other).st_dev, inspect_path(other).st_ino))
 
     def test_pin_reads_the_opened_handle_not_the_swapped_path(self):
         with TemporaryDirectory() as folder:
@@ -68,10 +70,11 @@ class MediaBoundaryTests(unittest.TestCase):
             for path,color in [(source,'red'),(replacement,'blue')]:
                 run(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i',f'color={color}:size=160x90:rate=24:duration=2',
                      '-c:v','libx264','-threads','1','-pix_fmt','yuv420p',str(path)],check=True)
-            info=source.stat()
-            sig=':'.join(str(x) for x in (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns))
-            clip={'path':str(source),'file_sig':sig,'id':'windows','revision':'1','play_start_ms':0,'end_ms':1000}
-            swapped=False; changed=None
+            sig = file_signature(inspect_path(source))
+            clip = {'path': str(source), 'file_sig': sig, 'id': 'pin', 'revision': '1',
+                    'play_start_ms': 0, 'end_ms': 1000}
+            swapped = changed = False
+            rendered = None
             try:
                 with pin_source(clip) as (pinned,kwargs):
                     if os.name == 'nt':
@@ -89,22 +92,27 @@ class MediaBoundaryTests(unittest.TestCase):
                         self.assertLess(command.index('-format_whitelist'),command.index('-i'))
                     else:
                         self.assertEqual(command[command.index('-protocol_whitelist')+1],'file')
-                    if os.name == 'nt':
-                        try:
-                            replacement.replace(source); swapped=True
-                        except OSError:
-                            pass
-                    options={'stdin':stdin,'stdout':PIPE,'stderr':PIPE,'check':True}
+                    self.assertEqual(source.resolve(strict=True), root.resolve() / 'source.mp4')
+                    self.assertEqual(replacement.resolve(strict=True), root.resolve() / 'new.mp4')
+                    try:
+                        replacement.replace(source)
+                        swapped = True
+                    except PermissionError:
+                        if os.name != 'nt':
+                            raise
+                    options = {'stdin': stdin, 'stdout': PIPE, 'stderr': PIPE, 'check': True}
                     options.update(kwargs)
-                    rendered=run(command+['-frames:v','1','-pix_fmt','rgb24','-f','rawvideo','-'],**options)
-                    if os.name != 'nt':
-                        replacement.replace(source); swapped=True
-            except FileNotFoundError as exc:
-                changed=exc
-            pixel=rendered.stdout[:3]
-            self.assertEqual(len(pixel),3,rendered.stderr.decode(errors='replace'))
-            self.assertGreater(pixel[0],200); self.assertLess(pixel[2],50)
-            self.assertEqual(changed is not None,swapped)
+                    rendered = run(command + ['-frames:v', '1', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'], **options)
+            except FileNotFoundError:
+                if not swapped or rendered is None:
+                    raise
+                changed = True
+            self.assertIsNotNone(rendered)
+            pixel = rendered.stdout[:3]
+            self.assertEqual(len(pixel), 3, rendered.stderr.decode(errors='replace'))
+            self.assertGreater(pixel[0], 200)
+            self.assertLess(pixel[2], 50)
+            self.assertEqual(changed, swapped)
 
     def test_continuation_uses_handle_without_a_snapshot(self):
         with TemporaryDirectory() as folder:

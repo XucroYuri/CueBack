@@ -73,8 +73,9 @@ jobs:
           if ((Get-FileHash $archive -Algorithm SHA256).Hash -ine $expected) { throw 'Unexpected FFmpeg archive digest' }
           Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP -Force
           (Join-Path $env:RUNNER_TEMP "$name/bin") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-      - name: Run native Windows path, catalog, media and API tests
-        run: |
-          python -W error::ResourceWarning -m unittest discover -s tests -p test_catalog.py -v
-          python -W error::ResourceWarning -m unittest discover -s tests -p test_media.py -v
-          python -W error::ResourceWarning -m unittest discover -s tests -p test_server.py -v
+      - name: Test native Windows catalog and paths
+        run: python -W error::ResourceWarning -m unittest discover -s tests -p test_catalog.py -v
+      - name: Test native Windows media boundaries
+        run: python -W error::ResourceWarning -m unittest discover -s tests -p test_media.py -v
+      - name: Test native Windows API and authorization
+        run: python -W error::ResourceWarning -m unittest discover -s tests -p test_server.py -v
