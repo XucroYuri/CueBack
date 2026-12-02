@@ -12,7 +12,9 @@ CueBack 是面向影视和动画创作者的本地影视库、片段检索与播
 
 ## 个人版试运行
 
-桌面版正在集成。个人助手可先从源码运行。在项目目录执行：
+Linux x64、Windows x64、Apple Silicon 和 Intel Mac 有开发安装包。打开桌面启动器，选片库目录。要启用多模态检索，在「本地模型」中绑定权重并重新扫描片库。[桌面使用说明](docs/desktop.md) · [安装包与验证记录](docs/开发记录.md#个人版测试安装包)
+
+也可以在项目目录运行个人助手。
 
 ```sh
 python -m cueback serve --open
@@ -22,7 +24,7 @@ python -m cueback serve --open
 
 ## 团队模式
 
-团队访问的权限边界与部署步骤见 [团队模式](docs/team.md)。只在后端支持验证的路径上运行，不要直接把未鉴权服务或文件共享端口暴露在公网。桌面打包进展见 [桌面端](docs/desktop.md)。
+团队管理员在能访问素材目录的机器上运行服务，再分配库权限。创作者可使用浏览器、个人版中的团队窗口，或独立的 CueBack Team 客户端。服务端默认精确检索，也可试用 USearch 候选索引。[团队服务](docs/team.md) · [团队客户端](docs/desktop-team.md) · [索引对照结果](docs/vector-index.md)
 
 ## 验证
 
