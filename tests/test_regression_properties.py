@@ -579,6 +579,23 @@ class SearchLimitContracts(unittest.TestCase):
                 app.close()
 
 
+class HostAllowlistContracts(unittest.TestCase):
+    def test_only_ipv4_loopback_also_accepts_localhost(self):
+        with TemporaryDirectory() as temp:
+            app = Application(Path(temp).resolve() / 'data')
+            server = Server(('127.0.0.1', 0), app, 'HTTP://Media.Example:9/')
+            try:
+                port = server.server_address[1]
+                self.assertEqual(server.public_url, 'HTTP://Media.Example:9')
+                self.assertIn(f'127.0.0.1:{port}', server.hosts)
+                self.assertIn(f'localhost:{port}', server.hosts)
+                self.assertIn('media.example:9', server.hosts)
+                self.assertNotIn(f'127.0.0.2:{port}', server.hosts)
+            finally:
+                server.server_close()
+                app.close()
+
+
 class ByteRangeContracts(unittest.TestCase):
     def test_an_open_range_reads_through_the_last_byte(self):
         start, size = z3.Ints('start size')
