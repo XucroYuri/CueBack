@@ -8,7 +8,7 @@ import struct
 import unicodedata
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -743,6 +743,72 @@ class HostAllowlistContracts(unittest.TestCase):
             finally:
                 server.server_close()
                 app.close()
+
+
+class ScanQueueContracts(unittest.TestCase):
+    def test_a_second_library_waits_behind_one_worker(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            media = root / 'films'
+            media.mkdir()
+            (media / 'scene.mp4').write_bytes(b'queue-fixture')
+            config = root / 'team.json'
+            config.write_text(json.dumps({'roots': [str(root)], 'users': [
+                {'name': 'admin', 'token_sha256': digest('queue-token'),
+                 'libraries': ['*'], 'manage': True},
+            ]}), encoding='utf-8')
+            app = Application(root / 'data', config)
+            entered, release = Event(), Event()
+            calls = []
+
+            def blocked(library_id, encoder=None):
+                calls.append(library_id)
+                entered.set()
+                self.assertTrue(release.wait(5))
+
+            try:
+                with patch.object(app.catalog, 'scan', side_effect=blocked):
+                    first = app.catalog.add_library(str(media))['id']
+                    second = app.catalog.add_library(str(root))['id']
+                    app.scan(first)
+                    self.assertTrue(entered.wait(5))
+                    app.scan(second)
+                    with app.lock:
+                        reported = {library_id: 'scanning' for library_id in app.queued}
+                    self.assertEqual(reported, {first: 'scanning', second: 'scanning'})
+                    self.assertEqual(calls, [first])
+            finally:
+                release.set()
+                app.close()
+
+
+class SymlinkContracts(unittest.TestCase):
+    def test_linked_files_and_directories_never_enter_the_catalog(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            library_dir = root / 'library'
+            outside = root / 'outside'
+            library_dir.mkdir()
+            outside.mkdir()
+            hidden = outside / 'secret.mp4'
+            hidden.write_bytes(b'secret-bytes')
+            nested = outside / 'nested'
+            nested.mkdir()
+            (nested / 'inside.mp4').write_bytes(b'inside')
+            try:
+                (library_dir / 'secret.mp4').symlink_to(hidden)
+                (library_dir / 'nested').symlink_to(nested, target_is_directory=True)
+            except OSError:
+                self.skipTest('symlinks are unavailable')
+            (library_dir / 'local.mp4').write_bytes(b'local-bytes')
+            library = Catalog(root / 'data')
+            library_id = library.add_library(str(library_dir))['id']
+            with patch('cueback.catalog._duration_ms', return_value=1000):
+                state = library.scan(library_id)
+            titles = [row['title'] for row in library.search('', [library_id], 5)]
+            self.assertEqual((state['asset_count'], titles), (1, ['local']))
+            with self.assertRaises(ValueError):
+                library.add_library(str(library_dir / 'nested'))
 
 
 class ByteRangeContracts(unittest.TestCase):
