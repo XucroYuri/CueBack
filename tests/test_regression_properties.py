@@ -978,3 +978,33 @@ class VectorContracts(unittest.TestCase):
                     catalog._encode(_VectorEncoder(vector), 'encode_query', '蓝色')
         unit = catalog._encode(_VectorEncoder([3, 4]), 'encode_query', '蓝色')
         self.assertAlmostEqual(math.hypot(*unit), 1.0)
+
+
+class VectorPublicationContracts(unittest.TestCase):
+    def test_a_failed_film_publishes_no_partial_vectors(self):
+        class FailOnSecond:
+            fingerprint = 'publish-test'
+
+            def encode_clip(self, path, start, end):
+                if path.stem == 'b' and start:
+                    raise RuntimeError('second window failed')
+                return [1, 0]
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            media = root / 'films'
+            media.mkdir()
+            for name in ('a.mp4', 'b.mp4'):
+                (media / name).write_bytes(name.encode())
+            library = Catalog(root / 'data')
+            library_id = library.add_library(str(media))['id']
+            with patch('cueback.catalog._duration_ms', return_value=24_000):
+                with self.assertRaises(catalog.ModelError):
+                    library.scan(library_id, FailOnSecond())
+            with library._connect() as db:
+                rows = db.execute('''SELECT a.relpath, count(v.clip_id)
+                                     FROM assets a JOIN clips c ON c.asset_id=a.id
+                                     LEFT JOIN vectors v ON v.clip_id=c.id
+                                     GROUP BY a.relpath ORDER BY a.relpath''').fetchall()
+            self.assertEqual([tuple(row) for row in rows], [('a.mp4', 2), ('b.mp4', 0)])
+            self.assertEqual(library.libraries()[0]['status'], 'error')
