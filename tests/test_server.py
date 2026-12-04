@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import ctypes
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from http.cookiejar import CookieJar
 import os
 from pathlib import Path
@@ -16,6 +16,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from cueback import catalog
 from cueback.access import digest
 from cueback.server import Application, Server, byte_range
 
@@ -135,6 +136,56 @@ class ServerTests(LocalServerTest):
         saved = json.load(self.req('/api/favorites/clips'))
         self.assertEqual(saved['results'], [])
         self.assertEqual(saved['unavailable'], 1)
+
+    def test_favorites_share_a_snapshot_and_only_check_each_source_once(self):
+        store = self.app.catalog
+        library = store.add_library(str(self.media))['id']
+        store.scan(library)
+        source, = store.search('', [library], 1)
+        saved = []
+        for start in (0, 1000, 1700):
+            endpoint = f'/api/clips/{source["id"]}/trim'
+            with closing(self.req(endpoint, 'POST', {'start_ms': start, 'end_ms': start + 800})) as response:
+                clip = json.load(response)['clip']
+            with closing(self.req('/api/favorites', 'POST', {'id': clip['id'], 'saved': True})) as response:
+                self.assertEqual(response.status, 200)
+            saved.append(clip)
+
+        other = self.root / 'other'
+        other.mkdir()
+        misplaced = other / 'misplaced.mp4'
+        misplaced.write_bytes(b'fixture')
+        other_library = store.add_library(str(other))['id']
+        with patch.object(catalog, '_duration_ms', return_value=1000):
+            store.scan(other_library)
+        wrong, = store.search('', [other_library], 1)
+        misplaced.write_bytes(b'fixture changed')
+        with closing(self.app.favorite_db()) as db, db:
+            db.executemany('INSERT INTO favorite VALUES (?,?,?)', (
+                ('personal', 'missing-clip', library), ('personal', wrong['id'], library),
+            ))
+
+        connect, current = store._connect, catalog._current_path
+
+        def update_catalog(row):
+            path = current(row)
+            with closing(connect()) as db, db:
+                db.execute('UPDATE assets SET title=? WHERE id=?', ('renamed', source['asset_id']))
+            return path
+
+        with patch.object(store, '_connect', wraps=connect) as connections, \
+             patch.object(catalog, '_current_path', side_effect=update_catalog) as checked, \
+             patch.object(catalog, '_library_root_available', wraps=catalog._library_root_available) as roots:
+            with closing(self.req('/api/favorites/clips')) as response:
+                result = json.load(response)
+        self.assertEqual(result, {'results': saved[::-1], 'unavailable': 1})
+        self.assertEqual(connections.call_count, 2)  # Allowed libraries and one snapshot for the result.
+        checked.assert_called_once()
+        roots.assert_called_once()
+        with closing(self.req('/api/favorites/clips')) as response:
+            self.assertEqual([clip['title'] for clip in json.load(response)['results']], ['renamed'] * len(saved))
+        with closing(self.req('/api/favorites')) as response:
+            self.assertEqual(json.load(response)['ids'], [wrong['id'], 'missing-clip', *(c['id'] for c in saved[::-1])])
 
     def test_team_user_only_sees_granted_library_and_revocation(self):
         second=self.root/'second';second.mkdir()

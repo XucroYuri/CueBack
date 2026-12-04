@@ -356,10 +356,11 @@ SELECT l.id, l.name, l.path, l.status,
         WHERE a.library_id = l.id) AS clip_count
 FROM libraries l
 """
-_RESULT = """
-SELECT c.id, a.library_id, a.id AS asset_id, a.revision, a.title,
-       c.start_ms, c.end_ms, a.duration_ms, c.evidence, c.kind,
-       l.path AS root, a.relpath, a.file_sig
+_CLIP_FIELDS = """c.id, a.library_id, a.id AS asset_id, a.revision, a.title,
+                  c.start_ms, c.end_ms, a.duration_ms, c.evidence, c.kind,
+                  l.path AS root, a.relpath, a.file_sig"""
+_RESULT = f"""
+SELECT {_CLIP_FIELDS}
 FROM clips c JOIN assets a ON a.id = c.asset_id JOIN libraries l ON l.id = a.library_id
 """
 _LOCKS = weakref.WeakValueDictionary()
@@ -423,9 +424,15 @@ def _root_key(info) -> str:
     return f"{info.st_dev}:{info.st_ino}"
 
 
+def _library_root_available(path, library) -> bool:
+    if library is None or library['status'] == 'offline':
+        return False
+    current = _root_info(Path(path))
+    return current is not None and _root_key(current) == library['root_key']
+
+
 def _require_library_root(path, library):
-    current = _root_info(Path(path)) if library is not None and library['status'] != 'offline' else None
-    if current is None or _root_key(current) != library['root_key']:
+    if not _library_root_available(path, library):
         raise FileNotFoundError('片库根目录已更换或离线。')
 
 
@@ -449,6 +456,14 @@ def _current_path(row) -> Path:
     if _signature(info) != row["file_sig"]:
         raise FileNotFoundError("源文件已更改，请重新扫描")
     return info.path
+
+
+def _source_available(row) -> bool:
+    try:
+        _current_path(row)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _manual_range(start_ms, end_ms, duration_ms):
@@ -972,11 +987,7 @@ def _select_results(rows, query, limit):
     for row in rows:
         asset_id = row['asset_id']
         if asset_id not in valid:
-            try:
-                _current_path(row)
-                valid[asset_id] = True
-            except FileNotFoundError:
-                valid[asset_id] = False
+            valid[asset_id] = _source_available(row)
         if not valid[asset_id] or _overlaps(row['start_ms'], row['end_ms'], selected.get(asset_id, ())):
             continue
         result = _result(row)
@@ -1235,6 +1246,44 @@ class Catalog:
             result["path"] = str(_current_path(row))
             result["file_sig"] = row["file_sig"]
             return result
+
+    def resolve_favorites(self, records: list[tuple[str, str]]) -> tuple[list[dict], int]:
+        """Read authorized (clip ID, library ID) pairs in the supplied order from one snapshot."""
+        results, unavailable = [], 0
+        if not records:
+            return results, unavailable
+        if any(not isinstance(clip_id, str) for clip_id, _ in records):
+            raise ValueError("片段 ID 无效")
+        roots, sources = {}, {}
+        with closing(self._connect()) as db:
+            db.execute('CREATE TEMP TABLE saved_clips (clip_id TEXT, library_id TEXT)')
+            db.executemany('INSERT INTO saved_clips VALUES (?,?)', records)
+            rows = db.execute(f"""SELECT {_CLIP_FIELDS}, l.status, l.root_key, s.library_id AS saved_library
+                                  FROM saved_clips s
+                                  LEFT JOIN clips c ON c.id=s.clip_id
+                                  LEFT JOIN assets a ON a.id=c.asset_id
+                                  LEFT JOIN libraries l ON l.id=a.library_id
+                                  ORDER BY s.rowid""")
+            for row in rows:
+                library_id = row['library_id']
+                if library_id is not None and library_id != row['saved_library']:
+                    continue
+                if row['root'] is None:
+                    unavailable += 1
+                    continue
+                if library_id not in roots:
+                    roots[library_id] = _library_root_available(row['root'], row)
+                if not roots[library_id]:
+                    unavailable += 1
+                    continue
+                asset_id = row['asset_id']
+                if asset_id not in sources:
+                    sources[asset_id] = _source_available(row)
+                if sources[asset_id]:
+                    results.append(_result(row))
+                else:
+                    unavailable += 1
+        return results, unavailable
 
     def create_manual_clip(self, source_clip_id: str, start_ms: int, end_ms: int) -> dict:
         """Persist an absolute source range without accepting client paths or revisions."""
