@@ -5,6 +5,7 @@ import json
 import math
 import os
 import struct
+import unicodedata
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -420,3 +421,33 @@ class SubtitleContracts(unittest.TestCase):
     def test_one_fraction_digit_means_tenths_not_milliseconds(self):
         self.assertEqual(catalog._milliseconds('00:00:01.5'), 1_500)
         self.assertNotEqual(catalog._milliseconds('00:00:01.5'), 1_005)
+
+
+class LibraryIdentityContracts(unittest.TestCase):
+    def test_identifier_is_a_stable_sha256(self):
+        first = catalog._id('library', '/影片')
+        self.assertEqual(first, catalog._id('library', '/影片'))
+        self.assertEqual(len(first), 64)
+        self.assertNotEqual(first, catalog._id('library', '/影片/子目录'))
+
+    def test_unicode_normalization_and_posix_case_do_not_share_an_identifier(self):
+        composed = unicodedata.normalize('NFC', 'café')
+        decomposed = unicodedata.normalize('NFD', 'café')
+        self.assertNotEqual(composed, decomposed)
+        self.assertNotEqual(catalog._id('library', composed), catalog._id('library', decomposed))
+        if os.name != 'nt':
+            self.assertEqual(os.path.normcase('Library'), 'Library')
+            self.assertNotEqual(
+                catalog._id('library', os.path.normcase('/Library')),
+                catalog._id('library', os.path.normcase('/library')),
+            )
+
+    def test_registering_one_directory_twice_keeps_one_identifier(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve() / 'films'
+            root.mkdir()
+            library = Catalog(Path(temp).resolve() / 'data')
+            first = library.add_library(str(root))
+            second = library.add_library(str(root))
+            self.assertEqual(first['id'], second['id'])
+            self.assertEqual(library.libraries()[0]['id'], first['id'])
