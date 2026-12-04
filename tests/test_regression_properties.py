@@ -840,6 +840,41 @@ class FileSignatureContracts(unittest.TestCase):
                     pass
 
 
+class RootIdentityContracts(unittest.TestCase):
+    def test_root_key_is_only_the_device_and_inode(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve() / 'films'
+            root.mkdir()
+            info = inspect_path(root, directory=True)
+            self.assertEqual(catalog._root_key(info), f'{info.st_dev}:{info.st_ino}')
+            self.assertEqual(catalog._root_key(inspect_path(root, directory=True)),
+                             catalog._root_key(info))
+
+    def test_same_pathname_does_not_inherit_a_replaced_directory(self):
+        with TemporaryDirectory() as temp:
+            base = Path(temp).resolve()
+            root = base / 'films'
+            root.mkdir()
+            (root / 'original.mp4').write_bytes(b'original')
+            library = Catalog(base / 'data')
+            library_id = library.add_library(str(root))['id']
+            with patch('cueback.catalog._duration_ms', return_value=1000):
+                library.scan(library_id)
+                old = library.search('', [library_id], 1)[0]['id']
+            root.rename(base / 'previous-films')
+            root.mkdir()
+            (root / 'replacement.mp4').write_bytes(b'replacement')
+            with patch('cueback.catalog._duration_ms', return_value=1000):
+                state = library.scan(library_id)
+            self.assertEqual(state['status'], 'offline')
+            self.assertEqual(state['asset_count'], 1)
+            self.assertEqual(library.search('', [library_id], 5), [])
+            self.assertNotEqual(catalog._root_key(inspect_path(root, directory=True)),
+                                catalog._root_key(inspect_path(base / 'previous-films', directory=True)))
+            with self.assertRaises(FileNotFoundError):
+                library.resolve(old)
+
+
 class ByteRangeContracts(unittest.TestCase):
     def test_an_open_range_reads_through_the_last_byte(self):
         start, size = z3.Ints('start size')
