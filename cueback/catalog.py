@@ -424,11 +424,14 @@ def _root_key(info) -> str:
     return f"{info.st_dev}:{info.st_ino}"
 
 
+def _root_matches(root: Path, key: str | None) -> bool:
+    info = _root_info(root)
+    return info is not None and _root_key(info) == key
+
+
 def _library_root_available(path, library) -> bool:
-    if library is None or library['status'] == 'offline':
-        return False
-    current = _root_info(Path(path))
-    return current is not None and _root_key(current) == library['root_key']
+    return (library is not None and library['status'] != 'offline'
+            and _root_matches(Path(path), library['root_key']))
 
 
 def _require_library_root(path, library):
@@ -657,10 +660,8 @@ def _publication(db, library_id, token, *, require_root=True):
         row = db.execute("SELECT scan_token,path,root_key FROM libraries WHERE id=?", (library_id,)).fetchone()
         if row is None or row['scan_token'] != token:
             raise _Superseded("另一个进程已开始重新扫描此库")
-        if require_root:
-            root = _root_info(Path(row['path']))
-            if root is None or _root_key(root) != row['root_key']:
-                raise CatalogError('片库根目录已更换或离线。')
+        if require_root and not _root_matches(Path(row['path']), row['root_key']):
+            raise CatalogError('片库根目录已更换或离线。')
         yield
 
 
@@ -1129,7 +1130,7 @@ class Catalog:
             row = db.execute("SELECT path,root_key FROM libraries WHERE id=?", (library_id,)).fetchone()
             if row is None:
                 raise KeyError(library_id)
-            root = Path(row["path"])
+            root, root_key = Path(row["path"]), row["root_key"]
             token = uuid.uuid4().hex
             with db:
                 db.execute("UPDATE libraries SET scan_token=? WHERE id=?", (token, library_id))
@@ -1137,15 +1138,13 @@ class Catalog:
                               CREATE TEMP TABLE staged_clips AS SELECT * FROM clips WHERE 0;
                               CREATE UNIQUE INDEX temp.staged_id ON staged_clips(id);
                               CREATE TEMP TABLE staged_vectors (clip_id TEXT PRIMARY KEY, embedding BLOB NOT NULL);""")
-            initial = _root_info(root)
+            # A scan stays bound to the directory registered for this library.
+            initially_online = _root_matches(root, root_key)
             error, error_count, complete = None, 0, False
-            if initial is not None and row['root_key'] != _root_key(initial):
-                # A replaced mount must never inherit the previous library's grants.
-                initial = None
-            if initial is not None:
+            if initially_online:
                 try:
                     for source, sidecars in _walk(root):
-                        if _root_key(_stat(root, directory=True)) != _root_key(initial):
+                        if _root_key(_stat(root, directory=True)) != root_key:
                             raise OSError("片库根目录在扫描期间发生变化")
                         try:
                             _index_file(db, library_id, token, root, source, sidecars, encoder)
@@ -1160,18 +1159,12 @@ class Catalog:
                 except OSError as exc:
                     error = error or exc
                     error_count += 1
-            current = _root_info(root)
-            online = initial and current and _root_key(current) == _root_key(initial)
-            # A disconnected mount can leave an empty directory at the same pathname.
-            if online and row["root_key"] != _root_key(current) and not db.execute("SELECT 1 FROM seen LIMIT 1").fetchone():
-                if db.execute("SELECT 1 FROM assets WHERE library_id=? LIMIT 1", (library_id,)).fetchone():
-                    online = False
+            online = initially_online and _root_matches(root, root_key)
             status = "offline" if not online else "error" if error else "ready"
-            with _publication(db, library_id, token, require_root=bool(online)):
+            with _publication(db, library_id, token, require_root=online):
                 if online and complete:
                     db.execute("DELETE FROM assets WHERE library_id=? AND id NOT IN (SELECT id FROM seen)", (library_id,))
-                db.execute("UPDATE libraries SET status=?, scan_token=NULL, root_key=coalesce(?,root_key) WHERE id=?",
-                           (status, _root_key(current) if online else None, library_id))
+                db.execute("UPDATE libraries SET status=?, scan_token=NULL WHERE id=?", (status, library_id))
             if status == "error":
                 failure_type = ModelError if isinstance(error, ModelError) else CatalogError
                 raise failure_type(f"扫描有 {error_count} 项失败。{error}") from error
@@ -1191,14 +1184,11 @@ class Catalog:
             db.execute("BEGIN")
             db.execute("CREATE TEMP TABLE scope (id TEXT PRIMARY KEY)")
             for library_id in dict.fromkeys(library_ids):
-                lib = db.execute("SELECT path,status FROM libraries WHERE id=?", (library_id,)).fetchone()
+                lib = db.execute("SELECT path,status,root_key FROM libraries WHERE id=?", (library_id,)).fetchone()
                 if lib is None:
                     raise KeyError(library_id)
-                root_info = _root_info(Path(lib['path']))
-                if lib['status'] != 'offline' and root_info is not None:
-                    stored = db.execute('SELECT root_key FROM libraries WHERE id=?', (library_id,)).fetchone()
-                    if stored and stored['root_key'] == _root_key(root_info):
-                        db.execute('INSERT INTO scope VALUES (?)', (library_id,))
+                if _library_root_available(lib['path'], lib):
+                    db.execute('INSERT INTO scope VALUES (?)', (library_id,))
             if not query:
                 rows = db.execute(_RESULT + """ WHERE a.library_id IN (SELECT id FROM scope)
                                   AND c.kind='window' AND c.start_ms=0 ORDER BY a.title,a.id""")

@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from .catalog import _current_path, _encode, _fingerprint, _root_info, _root_key
+from .catalog import _current_path, _encode, _fingerprint, _library_root_available
 
 
 __all__ = [
@@ -378,10 +378,7 @@ def _libraries(db: sqlite3.Connection, library_ids: Iterable[str]) -> tuple[_Lib
         ).fetchone()
         if row is None:
             raise KeyError(library_id)
-        eligible = False
-        if row["status"] != "offline":
-            info = _root_info(Path(row["path"]))
-            eligible = bool(info is not None and row["root_key"] == _root_key(info))
+        eligible = _library_root_available(row["path"], row)
         result.append(_Library(row["id"], row["path"], row["status"], row["root_key"], eligible))
     return tuple(result)
 

@@ -770,8 +770,11 @@ print(json.dumps(catalog.generation(sys.argv[2], sys.argv[3]), ensure_ascii=True
         self.root.rename(parked)
         self.root.mkdir()
 
-        state = self.scan()
-        self.assertEqual(state["status"], "offline")
+        with patch.object(catalog, '_root_info', wraps=catalog._root_info) as probe:
+            self.assertEqual(self.scan()["status"], "offline")
+            for query in ('', '旧片名'):
+                self.assertEqual(self.catalog.search(query, [self.lid], 5), [])
+            probe.assert_called_once_with(self.root)
         offline = self.generation()
         self.assertGreater(offline["library_generation"], before["library_generation"])
         self.assertGreater(offline["generation"], before["generation"])
