@@ -372,65 +372,97 @@ class VectorIndexTests(unittest.TestCase):
         self.assertTrue(reused.cache_hit)
         self.assertEqual(reused.data_digest, first.data_digest)
 
-    def test_interrupted_force_rebuild_keeps_the_current_index_readable(self):
-        asset = self.add_asset()
-        self.add_vectors(asset, [[1, 0, 0, 0]])
+    def test_rebuild_histories_preserve_every_published_generation(self):
+        clip, = self.add_vectors(self.add_asset(), [[1, 0, 0, 0]])
+        stages = (None, 'manifest', 'rename', 'pointer')
+        with patch.object(vector_index, '_load_backend', return_value=(_backend(), None)), \
+             patch.dict(vector_index._LOADED):
+            for vary, history in product((False, True), product(stages, repeat=3)):
+                with self.subTest(vary_serialization=vary, history=history), \
+                     tempfile.TemporaryDirectory(dir=self.base) as temporary:
+                    self.assert_rebuild_history(Path(temporary), history, clip, vary_serialization=vary)
+
+    def assert_rebuild_history(self, cache, history, clip, *, vary_serialization):
         scope = [self.library_id]
-        index = vector_index.VectorIndex(self.catalog._database, self.cache)
-        save = FakeIndex.save
+        index = vector_index.VectorIndex(self.catalog._database, cache)
+        key = vector_index._cache_key(self.library_id, self.encoder.fingerprint)
+        pointer = vector_index._pointer_path(cache, key)
+        generations = cache / 'generations'
+        first, = index.refresh(scope, self.encoder, allowed_library_ids=scope)
+        expected = index.search('query', scope, 1, self.encoder, allowed_library_ids=scope, fallback=False).candidates
+        self.assertEqual([candidate.clip_id for candidate in expected], [clip])
+        published = {}
+
+        def read_files(name):
+            folder = generations / name
+            return (folder / 'index.usearch').read_bytes(), (folder / 'manifest.json').read_bytes()
+
+        def ready_generation(payload):
+            pending = json.loads(payload)
+            name = pending['generation']
+            graph, manifest_bytes = read_files(name)
+            manifest = json.loads(manifest_bytes)
+            for field in ('generation', 'data_digest', 'shape_digest'):
+                self.assertEqual(manifest[field], pending[field])
+            self.assertEqual(pending['data_digest'], first.data_digest)
+            self.assertEqual(manifest['index_sha256'], hashlib.sha256(graph).hexdigest())
+            return name, (graph, manifest_bytes)
+
+        def assert_published_files_unchanged():
+            for name, previous in published.items():
+                self.assertEqual(read_files(name), previous, f'published generation {name} was modified')
+
+        save, rename, replace = FakeIndex.save, os.rename, os.replace
 
         def save_variant(graph, path, progress=None):
             save(graph, path, progress)
-            with Path(path).open('ab') as stream:
-                stream.write(suffix)
+            if vary_serialization:
+                # The catalog data stays identical even when the graph bytes change.
+                with Path(path).open('ab') as stream:
+                    stream.write(bytes([attempt]) * (16 * attempt))
 
-        with patch.object(vector_index, '_load_backend', return_value=(_backend(), None)):
-            index.refresh(scope, self.encoder, allowed_library_ids=scope)
-            pointer = next((self.cache / 'current').glob('*.json'))
-            pointer_before = pointer.read_bytes()
-            generation = self.current_generation()
-            graph = generation / 'index.usearch'
-            manifest = generation / 'manifest.json'
-            data_before = (graph.read_bytes(), manifest.read_bytes())
-            rename, replace = os.rename, os.replace
+        def rename_directory(source, destination):
+            if stage == 'rename' and Path(destination).parent == generations:
+                raise OSError('injected rename failure')
+            return rename(source, destination)
 
-            def rename_directory(source, destination):
-                if stage == 'rename' and Path(destination).parent == generation.parent:
-                    raise OSError('injected rename failure')
-                return rename(source, destination)
-
-            def replace_file(source, destination):
-                if stage == 'pointer' and Path(destination) == pointer:
-                    pending = json.loads(Path(source).read_bytes())
-                    graph_to_publish = generation.parent / pending['generation'] / 'index.usearch'
-                    manifest_to_publish = json.loads(graph_to_publish.with_name('manifest.json').read_bytes())
-                    self.assertNotEqual(graph_to_publish, graph)
-                    self.assertEqual(manifest_to_publish['index_sha256'], vector_index._file_digest(graph_to_publish))
+        def replace_file(source, destination):
+            destination = Path(destination)
+            if stage == 'manifest' and destination.name == 'manifest.json':
+                raise OSError('injected manifest failure')
+            if destination == pointer:
+                self.assertEqual(pointer.read_bytes(), current)
+                assert_published_files_unchanged()
+                name, _ = ready_generation(Path(source).read_bytes())
+                self.assertNotIn(name, published)
+                if stage == 'pointer':
                     raise OSError('injected pointer failure')
-                if stage == 'manifest' and Path(destination).name == 'manifest.json':
-                    raise OSError('injected manifest failure')
-                return replace(source, destination)
+            return replace(source, destination)
 
-            variants = (b'', b'different graph serialization', bytes(range(32)))
-            for suffix, stage in product(variants, ('manifest', 'rename', 'pointer')):
-                with self.subTest(suffix=suffix, stage=stage), patch.object(FakeIndex, 'save', save_variant), \
-                     patch.object(os, 'rename', rename_directory), patch.object(os, 'replace', replace_file):
+        current = pointer.read_bytes()
+        selected, contents = ready_generation(current)
+        published[selected] = contents
+        for attempt, stage in enumerate(history, start=1):
+            with patch.object(FakeIndex, 'save', save_variant), patch.object(os, 'rename', rename_directory), \
+                 patch.object(os, 'replace', replace_file):
+                if stage is None:
+                    index.refresh(scope, self.encoder, allowed_library_ids=scope, force=True)
+                    current = pointer.read_bytes()
+                    selected, contents = ready_generation(current)
+                    self.assertNotIn(selected, published)
+                    published[selected] = contents
+                else:
                     with self.assertRaisesRegex(OSError, f'injected {stage} failure'):
                         index.refresh(scope, self.encoder, allowed_library_ids=scope, force=True)
-                    self.assertEqual(pointer.read_bytes(), pointer_before)
-                    self.assertEqual((graph.read_bytes(), manifest.read_bytes()), data_before)
-                    self.assertEqual(list(generation.parent.glob('.tmp-*')), [])
-                    retained = index.search('query', scope, 1, self.encoder, allowed_library_ids=scope, fallback=False)
-                    self.assertEqual([candidate.clip_id for candidate in retained.candidates], ['clip-0'])
-
-            with patch.object(FakeIndex, 'save', save_variant):
-                index.refresh(scope, self.encoder, allowed_library_ids=scope, force=True)
-            self.assertNotEqual(self.current_generation(), generation)
-            self.assertEqual((graph.read_bytes(), manifest.read_bytes()), data_before)
+            self.assertEqual(pointer.read_bytes(), current)
+            assert_published_files_unchanged()
+            self.assertEqual(list(generations.glob('.tmp-*')), [])
+            self.assertEqual(list(pointer.parent.iterdir()), [pointer])
             result = index.search('query', scope, 1, self.encoder, allowed_library_ids=scope, fallback=False)
-            slots = [entry for slot, entry in vector_index._LOADED.items() if slot[0] == generation.parent]
-        self.assertEqual(result.candidates, retained.candidates)
-        self.assertEqual([entry.identity[0] for entry in slots], [self.current_generation() / 'index.usearch'])
+            self.assertEqual(result.candidates, expected)
+            loaded_paths = [entry.identity[0] for slot, entry in vector_index._LOADED.items()
+                            if slot[0] == generations]
+            self.assertEqual(loaded_paths, [generations / selected / 'index.usearch'])
 
     def test_force_rebuild_replaces_corrupt_index_with_same_data_digest(self):
         asset_id = self.add_asset()
