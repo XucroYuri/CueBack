@@ -747,6 +747,13 @@ class SubtitleAttachmentContracts(unittest.TestCase):
             self.assertEqual(_attachments(root)['film.mp4'], [])
             self.assertEqual(_attachments(root), {'film.mp4': []})
 
+    def test_extension_matching_ignores_case_but_not_unknown_types(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            for name in ('Film.MP4', 'Film.VTT', 'notes.txt', 'archive.mp4.bak'):
+                (root / name).write_bytes(b'fixture')
+            self.assertEqual(_attachments(root), {'Film.MP4': ['Film.VTT']})
+
 
 class PathBoundaryContracts(unittest.TestCase):
     def test_parent_segments_are_rejected_before_normalization(self):
