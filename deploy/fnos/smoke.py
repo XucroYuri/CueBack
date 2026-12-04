@@ -201,11 +201,12 @@ def container_check():
         reader = {'Authorization': f'Bearer {restricted["token"]}'}
         assert request('/api/libraries', headers=reader)[1]['libraries'] == []
         request(clip['source_url'], status=404, headers=reader)
-        restricted_row['libraries'] = [library_id]
+        restricted_row['workspace_grants'] = True
         write(team_path, team | {'users': team['users'] + [restricted_row]})
+        members_url = f'/api/libraries/{library_id}/members'
+        before = request(members_url)[1]
+        request(members_url, {'revision': before['revision'], 'granted': ['reader']})
         assert request('/api/libraries', headers=reader)[1]['libraries'][0]['id'] == library_id
-        write(team_path, team)
-        request('/api/capabilities', status=401, headers=reader)
 
         run('main', 'stop')
         run('main', 'status', status=3)
@@ -213,6 +214,15 @@ def container_check():
         run('main', 'start')
         assert request('/api/libraries')[1]['libraries'][0]['id'] == library_id
         assert request('/api/capabilities')[1]['model_fingerprint'] == caps['model_fingerprint']
+        assert request('/api/libraries', headers=reader)[1]['libraries'][0]['id'] == library_id
+        current = request(members_url)[1]
+        request(members_url, {'revision': current['revision'], 'granted': []})
+        request(clip['source_url'], status=404, headers=reader)
+        restricted_row['libraries'] = [library_id]
+        write(team_path, team | {'users': team['users'] + [restricted_row]})
+        assert request('/api/libraries', headers=reader)[1]['libraries'][0]['id'] == library_id
+        write(team_path, team)
+        request('/api/capabilities', status=401, headers=reader)
         print(json.dumps({'uid': os.getuid(), 'python': sys.version.split()[0], 'litert': version('litert-lm-api'),
                           'glibc': os.confstr('CS_GNU_LIBC_VERSION'), 'model_fingerprint': caps['model_fingerprint'],
                           'media_count': library['asset_count'], 'lan': True, 'https': True,

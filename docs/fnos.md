@@ -19,7 +19,7 @@
 | `/var/apps/cueback-team/target` | 已安装的应用与运行时 |
 | `/var/apps/cueback-team/etc/server.json` | 监听、访问地址、模型、TLS、持久目录 |
 | `/var/apps/cueback-team/etc/team.json` | 媒体根目录、成员令牌摘要与访问范围 |
-| `/var/apps/cueback-team/var/data` | 默认 SQLite、索引、收藏及预览缓存 |
+| `/var/apps/cueback-team/var/data` | 默认 SQLite、索引、收藏、工作台成员授权及预览缓存 |
 | `/var/apps/cueback-team/var/control/service.log` | 当前运行日志，上一次启动记录为 `service.previous.log` |
 
 配置文件初始权限为 `0600`。修改配置时保持 `cueback_team` 可读，原子替换 `team.json`。应用在每次请求读取团队权限，令牌撤销和库级授权立即影响后续请求。网络、TLS、模型及数据设置在启动时读取。使用普通本地文件系统保存 SQLite，并在移动或备份持久目录前停止服务。卸载前备份 `etc` 和默认 `var/data`，也可选用已授权的外置持久目录保存数据。包脚本保留外置文件。
@@ -33,7 +33,7 @@
   "roots": ["/vol1/团队媒体", "/vol2/授权归档"],
   "users": [
     {"name": "admin", "token_sha256": "<管理员摘要>", "libraries": ["*"], "manage": true},
-    {"name": "editor", "token_sha256": "<剪辑成员摘要>", "libraries": ["<已登记的库 ID>"], "manage": false}
+    {"name": "editor", "token_sha256": "<剪辑成员摘要>", "libraries": [], "workspace_grants": true, "manage": false}
   ]
 }
 ```

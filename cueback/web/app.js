@@ -14,7 +14,9 @@
   const inspectorPosition = new Map();
   const views = new Map();
   const scans = new Set();
-  let currentView = '', session = 0, libraryRequest = 0, queryRequest = null;
+  const accountChanges = typeof BroadcastChannel === 'function' ? new BroadcastChannel('cueback-session') : null;
+  let currentView = '', session = 0, capabilityRequest = 0, libraryRequest = 0, queryRequest = null;
+  let memberEditor = null;
   let scanTimer, preparation, pendingPlay = null, emptyAction, retryFavorite;
   let focusOrigin, previewOrigin, focusScroll, previewResultsY = 0;
   let trimContext = null, trimOrigin = null, trimRequest = 0, trimSubmitting = false, trimController = null;
@@ -105,7 +107,7 @@
       if (error.name === 'AbortError') throw error;
       throw new Error('连接服务失败，请检查服务地址和网络。');
     }
-    if (response.status === 401 && !login && ticket === session) lockSession();
+    if (response.status === 401 && !login && !signal?.aborted && ticket === session) lockSession();
     const raw = await response.text();
     let data = null;
     if (raw) {
@@ -114,18 +116,13 @@
     }
     if (!response.ok) {
       if (response.status === 403 && ticket === session && state.caps?.can_manage && method === 'POST' && ['/api/library-folders', '/api/libraries'].includes(path)) {
-        const caps = await api('/api/capabilities');
-        if (ticket === session && !caps.can_manage) {
-          if ($('library-dialog').open) $('library-dialog').close();
-          resetFolderBrowser();
-          state.caps = caps;
-          await loadLibraries();
-          renderLibraries();
-        }
+        if (!signal?.aborted && await loadCapabilities() && !state.caps.can_manage) await loadLibraries();
       }
       const detail = data?.error?.message || data?.error || data?.detail || data?.message;
       const reason = { 401: login ? '令牌无效，请重新输入。' : '请登录团队服务。', 403: '当前账号没有访问权限。', 404: '服务找不到这项资源。', 409: '资源状态已改变，请刷新后重试。', 429: '服务繁忙，请稍后重试。' };
-      throw new Error(typeof detail === 'string' && detail ? detail : reason[response.status] || `服务请求失败（HTTP ${response.status}）。`);
+      const error = new Error(typeof detail === 'string' && detail ? detail : reason[response.status] || `服务请求失败（HTTP ${response.status}）。`);
+      error.status = response.status;
+      throw error;
     }
     return data;
   }
@@ -173,6 +170,7 @@
     state.unavailableFavorites = 0;
     state.saving.clear();
     state.stage = 'locked';
+    closeMembers();
     if ($('library-dialog').open) $('library-dialog').close();
     resetFolderBrowser();
     if ($('access-dialog').open) $('access-dialog').close();
@@ -186,16 +184,40 @@
     renderWorkspace();
     showLogin();
   }
+  async function loadCapabilities() {
+    const ticket = session, request = ++capabilityRequest;
+    let caps;
+    try { caps = await api('/api/capabilities'); }
+    catch (error) {
+      if (ticket !== session || request !== capabilityRequest) return false;
+      throw error;
+    }
+    if (ticket !== session || request !== capabilityRequest) return false;
+    if (!['personal', 'team'].includes(caps?.mode) || typeof caps.model_enabled !== 'boolean' || typeof caps.can_manage !== 'boolean') throw new Error('服务没有返回有效的能力信息。');
+    state.caps = caps;
+    if (!caps.can_manage && $('library-dialog').open) {
+      $('library-dialog').close();
+      resetFolderBrowser();
+    }
+    renderLibraries();
+    return true;
+  }
+  async function refreshLibraries() {
+    const ticket = session;
+    try {
+      if (state.caps?.mode === 'team' && !await loadCapabilities()) return;
+      await loadLibraries();
+    } catch (error) {
+      if (ticket === session) libraryNote(`片库权限刷新失败。${message(error)}`, true);
+    }
+  }
   async function connect() {
     const ticket = session;
     state.stage = 'boot';
     state.problem = '';
     renderWorkspace();
     try {
-      const caps = await api('/api/capabilities');
-      if (ticket !== session) return;
-      if (!['personal', 'team'].includes(caps?.mode) || typeof caps.model_enabled !== 'boolean' || typeof caps.can_manage !== 'boolean') throw new Error('服务没有返回有效的能力信息。');
-      state.caps = caps;
+      if (!await loadCapabilities()) return;
       renderWorkspace();
       await Promise.all([loadLibraries(), loadFavorites()]);
       if (ticket !== session) return;
@@ -211,11 +233,12 @@
       renderWorkspace();
     }
   }
+  function canManageMembers() { return state.caps?.mode === 'team' && state.caps.can_manage === true; }
   function renderLibraries() {
     const list = $('library-list');
     const active = document.activeElement;
     const activeId = active?.dataset.lib;
-    const wasScan = active?.classList.contains('scan');
+    const manageMembers = canManageMembers();
     const fragment = document.createDocumentFragment();
     for (const lib of state.libraries) {
       const id = String(lib.id);
@@ -239,10 +262,20 @@
         scan.append(icon('refresh'));
         row.append(scan);
       }
+      if (manageMembers) {
+        row.classList.add('with-members');
+        const access = makeButton('member-access', `「${lib.name}」的成员访问`);
+        access.dataset.lib = id;
+        access.setAttribute('aria-haspopup', 'dialog');
+        access.setAttribute('aria-controls', 'members-dialog');
+        access.append(icon('members'), document.createTextNode('成员访问'));
+        row.append(access);
+      }
       fragment.append(row);
     }
     list.replaceChildren(fragment);
-    if (activeId !== undefined) [...list.querySelectorAll('button')].find((b) => b.dataset.lib === activeId && b.classList.contains('scan') === wasScan)?.focus({ preventScroll: true });
+    if (memberEditor && (!manageMembers || !state.libraries.some((lib) => String(lib.id) === memberEditor.id))) closeMembers();
+    if (activeId !== undefined) [...list.querySelectorAll('button')].find((b) => b.dataset.lib === activeId && b.className === active.className)?.focus({ preventScroll: true });
     text('library-count', state.librariesLoaded ? String(state.libraries.length) : '');
     $('all-libraries').setAttribute('aria-pressed', String(!state.scope.size && !state.favoritesView));
     $('all-libraries').disabled = !state.librariesLoaded;
@@ -350,12 +383,151 @@
     if (state.caps?.mode !== 'team') return;
     const admin = state.caps.can_manage;
     let role = '片库对当前账号只读。你可以检索和预览已授权的片库。';
-    if (admin) role = '当前账号是全库管理员，可以添加片库并重新扫描。';
+    if (admin) role = '当前账号是全库管理员，可以添加、扫描片库，也可以从片库列表管理每个库的成员访问。';
     else if (state.caps.can_scan) role = '你可以重新扫描已授权的片库。添加片库需要全库管理员。';
     text('access-role', role);
     $('access-help').hidden = admin;
     text('switch-account', admin ? '切换登录账号' : '切换管理员登录');
     dialogOpen($('access-dialog'));
+  }
+  function memberStatus(value, error = false) {
+    text('members-status', value);
+    $('members-status').dataset.tone = error ? 'error' : '';
+  }
+  function clearMemberChoices(editor) {
+    editor.revision = null;
+    editor.choices = [];
+    $('members-list').replaceChildren();
+    $('members-fields').hidden = true;
+  }
+  function closeMembers() {
+    const editor = memberEditor;
+    if (!editor) return;
+    memberEditor = null;
+    editor.controller.abort();
+    clearMemberChoices(editor);
+    $('members-fields').removeAttribute('aria-busy');
+    $('members-reload').hidden = true;
+    updateMemberSave();
+    text('members-cancel', '取消');
+    text('members-library', '');
+    memberStatus('');
+    const dialog = $('members-dialog');
+    if (dialog.open) dialog.close();
+    if (session !== editor.session || document.querySelector('dialog[open]')) return;
+    const origin = canManageMembers() && [...document.querySelectorAll('.member-access')].find((button) => button.dataset.lib === editor.id);
+    (origin || $('libraries-heading')).focus({ preventScroll: true });
+  }
+  function validMemberSnapshot(data) {
+    if (data?.revision == null || !Array.isArray(data.members)) return false;
+    const names = new Set();
+    return data.members.every((row) => {
+      if (!row || typeof row.name !== 'string' || !row.name || names.has(row.name) ||
+          !['fixed', 'granted', 'none'].includes(row.access) || typeof row.editable !== 'boolean') return false;
+      names.add(row.name);
+      return true;
+    });
+  }
+  function showMemberChoices(editor, data) {
+    editor.revision = data.revision;
+    const fragment = document.createDocumentFragment();
+    editor.choices = data.members.map((member) => {
+      const label = element('label', 'member-option');
+      const input = element('input');
+      const fixed = member.access === 'fixed';
+      const editable = member.editable && !fixed;
+      input.type = 'checkbox';
+      input.defaultChecked = member.access !== 'none';
+      input.disabled = !editable;
+      label.append(input, element('bdi', '', member.name));
+      if (!editable) label.append(element('small', '', fixed ? '固定配置（只读）' : '不允许工作台管理'));
+      fragment.append(label);
+      return { name: member.name, editable, input };
+    });
+    $('members-list').replaceChildren(fragment);
+    $('members-fields').hidden = !editor.choices.length;
+    const editable = editor.choices.some((choice) => choice.editable);
+    text('members-legend', editable ? '勾选要授权访问此片库的成员' : '成员名单');
+    if (!editor.choices.length) memberStatus('暂无团队成员。');
+    else memberStatus(editable ? '' : '此片库没有可在工作台编辑的成员。');
+  }
+  function memberChoicesChanged(editor) {
+    return editor.choices.some(({ editable, input }) => editable && input.checked !== input.defaultChecked);
+  }
+  function updateMemberSave() {
+    $('members-save').disabled = !memberEditor || memberEditor.busy || !memberChoicesChanged(memberEditor);
+  }
+  function currentMemberEditor(editor) {
+    return editor === memberEditor && editor.session === session && canManageMembers() && $('members-dialog').open;
+  }
+  async function requestMembers(editor, save = false) {
+    if (!editor || !currentMemberEditor(editor) || editor.busy || (save && !memberChoicesChanged(editor))) return;
+    let body;
+    if (save) {
+      const granted = editor.choices.filter(({ editable, input }) => editable && input.checked).map(({ name }) => name);
+      body = { revision: editor.revision, granted };
+    } else {
+      clearMemberChoices(editor);
+      if (document.activeElement === $('members-reload')) $('members-title').focus();
+    }
+    editor.busy = true;
+    $('members-fields').setAttribute('aria-busy', 'true');
+    $('members-fields').disabled = true;
+    $('members-reload').hidden = true;
+    updateMemberSave();
+    text('members-cancel', save ? '关闭' : '取消');
+    memberStatus(save ? '正在保存成员访问…' : '正在读取成员名单…');
+    try {
+      const data = await api(`/api/libraries/${encodeURIComponent(editor.id)}/members`, {
+        method: save ? 'POST' : 'GET', body, signal: editor.controller.signal,
+      });
+      if (!currentMemberEditor(editor)) return;
+      if (!validMemberSnapshot(data)) {
+        clearMemberChoices(editor);
+        throw new Error('服务返回的成员名单无效，请重新加载。');
+      }
+      if (save) {
+        closeMembers();
+        libraryNote(`已保存「${libraryName(editor.id)}」的成员访问。`);
+      } else showMemberChoices(editor, data);
+    } catch (error) {
+      if (!currentMemberEditor(editor)) return;
+      if (error.status === 403 || error.status === 404) {
+        if (error.status === 403) {
+          state.caps = { ...state.caps, can_manage: false, can_scan: false };
+          renderLibraries();
+          renderWorkspace();
+        } else closeMembers();
+        await refreshLibraries();
+        if (editor.session === session && !memberEditor) libraryNote(error.status === 403 ? '当前账号没有管理此片库成员访问的权限。' : '此片库的成员名单不可用，请刷新片库后重试。', true);
+        return;
+      }
+      const conflict = error.status === 409;
+      if (conflict) clearMemberChoices(editor);
+      memberStatus(conflict ? '成员访问已变更。请重新加载名单并重新选择，再保存。' : `${save ? '保存失败' : '读取失败'}。${message(error)}`, true);
+      if (editor.revision === null) {
+        $('members-reload').hidden = false;
+        $('members-reload').focus();
+      }
+    } finally {
+      if (currentMemberEditor(editor)) {
+        editor.busy = false;
+        $('members-fields').removeAttribute('aria-busy');
+        $('members-fields').disabled = false;
+        text('members-cancel', '取消');
+        updateMemberSave();
+      }
+    }
+  }
+  function openMembers(id) {
+    const library = state.libraries.find((lib) => String(lib.id) === id);
+    if (!canManageMembers() || !library) return;
+    closeMembers();
+    const editor = { id, session, controller: new AbortController(), choices: [], revision: null, busy: false };
+    memberEditor = editor;
+    text('members-library', library.name);
+    dialogOpen($('members-dialog'));
+    requestMembers(editor);
   }
   function showLibraries() {
     goPanel('libraries');
@@ -1329,12 +1501,18 @@
   });
   $('library-list').addEventListener('click', (event) => {
     const button = event.target.closest('button[data-lib]');
-    if (button?.classList.contains('scan')) scanLibrary(button.dataset.lib);
+    if (button?.classList.contains('member-access')) openMembers(button.dataset.lib);
+    else if (button?.classList.contains('scan')) scanLibrary(button.dataset.lib);
     else if (button) changeScope(button.dataset.lib);
   });
   $('all-libraries').addEventListener('click', () => changeScope(null));
   $('all-favorites').addEventListener('click', showFavorites);
-  $('refresh-libraries').addEventListener('click', loadLibraries);
+  $('refresh-libraries').addEventListener('click', refreshLibraries);
+  $('members-list').addEventListener('change', updateMemberSave);
+  $('members-reload').addEventListener('click', () => requestMembers(memberEditor));
+  $('members-form').addEventListener('submit', (event) => { event.preventDefault(); requestMembers(memberEditor, true); });
+  $('members-dialog').addEventListener('cancel', (event) => { event.preventDefault(); closeMembers(); });
+  $('members-dialog').addEventListener('close', () => { if (!$('members-dialog').open) closeMembers(); });
   $('empty-action').addEventListener('click', () => emptyAction?.());
   $('favorite-filter').addEventListener('click', toggleFilter);
   $('favorite-retry').addEventListener('click', () => retryFavorite?.());
@@ -1413,6 +1591,15 @@
       }
     }
   });
+  function reconnectAccount() {
+    if (!state.locked) lockSession();
+    $('token').value = ''; $('login-dialog').close();
+    state.locked = false; session++;
+    return connect();
+  }
+  accountChanges?.addEventListener('message', ({ data }) => {
+    if (data === 'changed' && state.caps?.mode === 'team') reconnectAccount();
+  });
   $('login-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     const token = $('token').value.trim(), button = event.target.querySelector('[type="submit"]');
@@ -1420,15 +1607,16 @@
     button.disabled = true; text('login-error', '正在登录…');
     try {
       await api('/api/session', { method: 'POST', body: { token }, login: true });
-      if (!state.locked) lockSession();
-      $('token').value = ''; $('login-dialog').close();
-      state.locked = false; session++;
-      await connect();
+      accountChanges?.postMessage('changed');
+      await reconnectAccount();
     } catch (error) { text('login-error', message(error)); $('token').focus(); }
     finally { button.disabled = false; }
   });
   $('keys-open').addEventListener('click', () => dialogOpen($('keys-dialog')));
-  document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => b.closest('dialog').close()));
+  document.querySelectorAll('[data-close]').forEach((button) => {
+    const dialog = button.closest('dialog');
+    button.addEventListener('click', dialog === $('members-dialog') ? closeMembers : () => dialog.close());
+  });
   document.querySelectorAll('[data-view]').forEach((b) => b.addEventListener('click', () => goPanel(b.dataset.view)));
   $('focus-open').addEventListener('click', enterFocus);
   $('focus-back').addEventListener('click', leavePlayer);
@@ -1454,7 +1642,12 @@
     else if (!editing && event.key.toLowerCase() === 'f' && state.clip) { event.preventDefault(); if (state.focused) leavePlayer(); else enterFocus(); }
     else if (!editing && event.key === ' ' && !event.target.closest('button, a') && state.clip) { event.preventDefault(); togglePlay(); }
   });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) pumpPreparation(preparation); });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      pumpPreparation(preparation);
+      if (memberEditor) refreshLibraries();
+    }
+  });
   if (!window.IntersectionObserver) {
     for (const id of ['results-scroll', 'inspect-scroll']) $(id).addEventListener('scroll', watchRows, { passive: true });
     addEventListener('resize', watchRows, { passive: true });

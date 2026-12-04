@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, urlsplit
 from . import __version__
 from .access import Access, digest
 from .catalog import Catalog, _id, _LIBRARY, _root_key
+from .grants import StaleGrants
 from .media import (PreviewCache, _kernel32, _windows_final_path, _windows_handle_metadata, _windows_open, _windows_path,
                     file_signature, inspect_handle, inspect_path, open_continuation)
 
@@ -227,6 +228,27 @@ class TeamDirectories:
                 folders, truncated = self.list_children(path, directory, roots)
         return {'current': current, 'folders': folders, 'truncated': truncated}
 
+    @contextmanager
+    def registered(self, catalog, library_id):
+        query = 'SELECT path, root_key FROM libraries WHERE id=?'
+        with closing(catalog._connect()) as db:
+            row = db.execute(query, (library_id,)).fetchone()
+            if row is None:
+                raise KeyError(library_id)
+            try:
+                with self.checked(Path(row['path'])) as (directory, info, _, _):
+                    if _root_key(info) != row['root_key']:
+                        raise directory_changed()
+                    with os.scandir(directory):
+                        pass
+                    yield row['root_key']
+            except APIError as exc:
+                if exc.status in (400, 403, 409):
+                    raise KeyError(library_id) from exc
+                raise
+            if db.execute(query, (library_id,)).fetchone() != row:
+                raise KeyError(library_id)
+
     def register(self, catalog, path, key, principal):
         # Publish the verified handle's identity in the same transaction as the final path check.
         # Catalog.scan enforces this stored identity even if the mount changes after commit.
@@ -249,7 +271,7 @@ class Application:
     def __init__(self, data_dir: Path, team_config=None, encoder=None, *, vector_index=False):
         data_dir.mkdir(parents=True, exist_ok=True)
         self.data_dir = data_dir.resolve()
-        self.access = Access(team_config)
+        self.access = Access(team_config, self.data_dir / 'grants.sqlite3')
         self.directories = TeamDirectories(self.access)
         self.catalog = Catalog(data_dir)
         self.previews = PreviewCache(data_dir)
@@ -413,7 +435,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(block)
                 remaining -= len(block)
 
-    def body(self):
+    def body(self, *, unique_keys=False):
         if self.headers.get('Content-Length') is None and self.headers.get('Transfer-Encoding') is None:
             return {}
         if self.headers.get_content_type() != 'application/json':
@@ -424,7 +446,14 @@ class Handler(BaseHTTPRequestHandler):
             raise APIError(400, '请求长度无效。')
         if not 0 < length <= 64*1024:
             raise APIError(413, '请求内容为空或过大。')
-        value = json.loads(self.rfile.read(length))
+
+        def distinct_names(pairs):
+            obj = dict(pairs)
+            if len(obj) != len(pairs):
+                raise ValueError('JSON 字段重复。')
+            return obj
+
+        value = json.loads(self.rfile.read(length), object_pairs_hook=distinct_names if unique_keys else None)
         if not isinstance(value, dict):
             raise ValueError('需要 JSON 对象。')
         return value
@@ -444,12 +473,12 @@ class Handler(BaseHTTPRequestHandler):
             cookie += '; Secure'
         return {'Set-Cookie': cookie}
 
-    def principal(self):
+    def principal(self, settings=None):
         bearer = self.headers.get('Authorization', '')
         if bearer.startswith('Bearer ') and self.app.access.config:
-            user = self.app.access.principal(digest(bearer[7:]))
+            user = self.app.access.principal(digest(bearer[7:]), settings=settings)
         else:
-            user = self.app.access.session(self.session_key())
+            user = self.app.access.session(self.session_key(), settings=settings)
         if not user:
             raise APIError(401, '请连接团队服务或使用个人助手的新启动链接。')
         return user
@@ -462,9 +491,17 @@ class Handler(BaseHTTPRequestHandler):
             available = {}
 
             def permitted(row):
-                root = directories.matching_root(Path(row['path']), roots)
+                path = Path(row['path'])
+                root = directories.matching_root(path, roots)
                 if root is None:
                     return False
+                if not user.fixed(row['id']):
+                    try:
+                        with open_directory(path, root, roots[root]) as (directory, info):
+                            with os.scandir(directory):
+                                return _root_key(info) == user.workspace[row['id']]
+                    except APIError:
+                        return False
                 if root not in available:
                     try:
                         with open_directory(root, root, roots[root]):
@@ -475,6 +512,31 @@ class Handler(BaseHTTPRequestHandler):
 
             libraries = [row for row in libraries if permitted(row)]
         return libraries
+
+    def library_members(self, library_id, user):
+        access = self.app.access
+        if not access.config or not full_manager(user):
+            raise PermissionError()
+        if self.command not in ('GET', 'POST'):
+            raise APIError(405, '请求方法无效。')
+        update = self.command == 'POST'
+        request = self.body(unique_keys=True) if update else None
+
+        def require_manager(settings):
+            current = self.principal(settings)
+            if current.name != user.name or not full_manager(current):
+                raise PermissionError()
+
+        with access.grants.transaction(access.settings, write=update) as (db, settings):
+            require_manager(settings)
+            with self.app.directories.registered(self.app.catalog, library_id) as key:
+                page = access.grants.members(db, settings['users'], library_id, key, request)
+            # Configuration, sessions and mounts can change independently of the grants database.
+            latest = access.settings()
+            require_manager(latest)
+            if latest != settings:
+                raise StaleGrants()
+        return self.reply(200, page)
 
     def clip(self, clip_id, user):
         clip = self.app.catalog.resolve(clip_id)
@@ -589,6 +651,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.app.access.config:
                 library.pop('path', None)
             return self.reply(201, {'library':library})
+        members = re.fullmatch(r'/api/libraries/([\w-]+)/members', route)
+        if members:
+            return self.library_members(members[1], user)
         scan = re.fullmatch(r'/api/libraries/([\w-]+)/scan',route)
         if scan and self.command == 'POST':
             if not user.manage or not user.allows(scan[1]):
@@ -642,6 +707,9 @@ class Handler(BaseHTTPRequestHandler):
                     clip=self.clip(clip_id,user)
                     db.execute('INSERT OR IGNORE INTO favorite VALUES (?,?,?)',(user.name,clip_id,clip['library_id']))
                 else:
+                    record = db.execute('SELECT library FROM favorite WHERE owner=? AND clip=?', (user.name, clip_id)).fetchone()
+                    if self.app.access.config and record and record[0] not in {row['id'] for row in self.allowed_libraries(user)}:
+                        raise KeyError(clip_id)
                     db.execute('DELETE FROM favorite WHERE owner=? AND clip=?',(user.name,clip_id))
                 db.commit()
                 return self.reply(200,{'saved':saved})
@@ -708,6 +776,8 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection=True
         except APIError as exc:
             self.reply(exc.status,{'error':str(exc)})
+        except StaleGrants:
+            self.reply(409, {'error': '成员或授权已更新，请重新加载名单。'})
         except PermissionError:
             self.reply(403,{'error':'没有访问权限。'})
         except (FileNotFoundError, KeyError):

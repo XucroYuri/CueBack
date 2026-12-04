@@ -56,7 +56,9 @@ cueback_compose ps
 
 ## 更新权限和维护数据
 
-每位成员用 `team-token` 单独生成令牌。更新权限时在宿主认证目录准备完整 JSON，检查摘要和片库 ID，设置原有权限，再把临时文件原子替换成 `team.json`。服务重新读取配置，删除令牌摘要后，此令牌对应的后续请求和现有会话即失效。保留用户的 `name` 可以沿用该用户的收藏。浏览器用同源登录 Cookie，API 客户端可在 `Authorization` 请求头发送 `Bearer <token>`。[认证实现](../cueback/access.py)
+需要由工作台管理片库访问的成员，在其账号配置上设置 `"workspace_grants": true`。全库管理员登录后从该片库的「成员访问」勾选或移除成员。配置中的 `libraries` 是固定授权。工作台授权保存在数据卷，认证目录可继续只读挂载。
+
+每位成员用 `team-token` 单独生成令牌。更新账号或固定授权时在宿主认证目录准备完整 JSON，检查摘要和片库 ID，设置原有权限，再把临时文件原子替换成 `team.json`。服务重新读取配置，删除令牌摘要后，此令牌对应的后续请求和现有会话即失效。保留用户的 `name` 可以沿用该用户的收藏。浏览器用同源登录 Cookie，API 客户端可在 `Authorization` 请求头发送 `Bearer <token>`。[认证实现](../cueback/access.py)
 
 普通 `cueback_compose down` 保留命名卷。数据目录只运行一份服务实例。备份前等索引完成并执行 `cueback_compose stop`，按卷备份 SQLite 文件及预览缓存，认证配置在宿主机另行备份。更新 FFmpeg、模型或模型运行时后，用 `cueback_compose up -d --force-recreate --wait` 重新挂载和加载，随后重新扫描相关片库。运行中的权重文件保持不变。故障时用 `cueback_compose logs --tail=80 server` 查看模型初始化、授权配置和索引错误。[模型指纹约定](model.md#编码约定)
 
