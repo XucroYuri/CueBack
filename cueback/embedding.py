@@ -191,7 +191,8 @@ class _Encoder:
                  ffmpeg: str, ffprobe: str):
         self._native: litert_lm.EmbeddingEngine | None = native
         self._api = api
-        self._lock = Lock()
+        self._clip_lock = Lock()
+        self._inference_lock = Lock()
         self._fingerprint = fingerprint
         self._ffmpeg = ffmpeg
         self._ffprobe = ffprobe
@@ -206,7 +207,7 @@ class _Encoder:
         return self._fingerprint
 
     def close(self) -> None:
-        with self._lock:
+        with self._clip_lock, self._inference_lock:
             if self._native is not None:
                 self._native.close()
                 self._native = None
@@ -237,7 +238,7 @@ class _Encoder:
         text = text.strip()
         if not text or '\0' in text:
             raise ValueError('请输入非空且不含空字节的查询。')
-        with self._lock:
+        with self._inference_lock:
             return self._encode(_QUERY_PREFIX + text)
 
     def encode_clip(self, path: Path, start_ms: int, end_ms: int) -> tuple[float, ...]:
@@ -260,7 +261,8 @@ class _Encoder:
         clip = {'path': str(path)}
         if expected_file_sig is not None:
             clip['file_sig'] = expected_file_sig
-        with self._lock:
+        # Keep at most one clip's decoded buffers and pinned source open per encoder.
+        with self._clip_lock:
             self._engine()
             try:
                 with pin_source(clip) as (pinned, process_options):
@@ -283,15 +285,16 @@ class _Encoder:
                         wav = _audio(
                             [self._ffmpeg, '-v', 'error', *decode_args], audio, duration_ms,
                             **process_options)
-                    if (_pinned_signature(process_options) != source_signature
-                            or file_signature(inspect_path(path)) != source_signature):
-                        raise FileNotFoundError('素材在处理期间已改变。')
-                    parts: list[str | litert_lm.Content] = []
-                    for timestamp, image in frames:
-                        parts.extend((timestamp, self._api.Content.ImageBytes(image)))
-                    if wav is not None:
-                        parts.append(self._api.Content.AudioBytes(wav))
-                    return self._encode(parts)
+                    with self._inference_lock:
+                        if (_pinned_signature(process_options) != source_signature
+                                or file_signature(inspect_path(path)) != source_signature):
+                            raise FileNotFoundError('素材在处理期间已改变。')
+                        parts: list[str | litert_lm.Content] = []
+                        for timestamp, image in frames:
+                            parts.extend((timestamp, self._api.Content.ImageBytes(image)))
+                        if wav is not None:
+                            parts.append(self._api.Content.AudioBytes(wav))
+                        return self._encode(parts)
             except (FileNotFoundError, PermissionError) as exc:
                 raise EmbeddingError(f'素材在解码期间发生变化。{exc}') from exc
 

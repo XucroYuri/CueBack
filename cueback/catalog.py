@@ -15,10 +15,11 @@ import threading
 import unicodedata
 import uuid
 import weakref
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from fractions import Fraction
 from pathlib import Path
 
+from .embedding import _Encoder
 from .media import executable, file_signature, inspect_handle, inspect_path
 
 
@@ -783,8 +784,9 @@ def _fingerprint(encoder) -> str:
 
 def _encode(encoder, method, *args, **kwargs):
     try:
-        # A single runtime can serve background scans and interactive queries.
-        with _lock_for(id(encoder)):
+        # The built-in encoder serializes inference itself. Other adapters may also return lazy buffers.
+        guard = nullcontext() if type(encoder) is _Encoder else _lock_for(id(encoder))
+        with guard:
             raw = getattr(encoder, method)(*args, **kwargs)
             if isinstance(raw, (str, bytes, bytearray)):
                 raise ValueError("向量须为数值序列")

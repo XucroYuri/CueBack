@@ -7,13 +7,13 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Lock
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 import wave
 
-from cueback import embedding
+from cueback import catalog, embedding
 from cueback.media import INPUT_FORMATS, file_signature, inspect_path
 
 
@@ -86,6 +86,97 @@ class EncoderTests(unittest.TestCase):
         self.native.close.assert_called_once()
         with self.assertRaisesRegex(embedding.EmbeddingError, '已关闭'):
             self.encoder.encode_query('再次')
+
+    def test_catalog_search_finishes_while_the_next_film_is_decoding(self):
+        outputs = {'_streams': (0, 1), '_frames': [('00:00 ', b'frame')], '_audio': b'wav'}
+        for stage in outputs:
+            with self.subTest(stage=stage), TemporaryDirectory() as folder:
+                root = Path(folder).resolve()
+                media = root / 'films'
+                media.mkdir()
+                for name in ('a.mp4', 'b.mp4'):
+                    (media / name).write_bytes(name.encode())
+                library = catalog.Catalog(root / 'data')
+                library_id = library.add_library(str(media))['id']
+                decoding, resume = Event(), Event()
+                decoders = {name: Mock(return_value=value) for name, value in outputs.items()}
+
+                def pause_second_film(*args, **kwargs):
+                    if decoders[stage].call_count == 2:
+                        decoding.set()
+                        if not resume.wait(10):
+                            raise TimeoutError('test did not release the second film')
+                    return outputs[stage]
+
+                decoders[stage].side_effect = pause_second_film
+                self.native.compute_embedding.reset_mock()
+                with patch.object(catalog, '_duration_ms', return_value=1000), \
+                     patch.multiple(embedding, **decoders), ThreadPoolExecutor(2) as pool:
+                    scan = pool.submit(library.scan, library_id, self.encoder)
+                    try:
+                        self.assertTrue(decoding.wait(5))
+                        search = pool.submit(library.search, '红色画面', [library_id], 2, self.encoder)
+                        hits = search.result(timeout=5)
+                        self.assertEqual([(hit['title'], hit['kind']) for hit in hits], [('a', 'semantic')])
+                        self.assertEqual(self.native.compute_embedding.call_count, 2)
+                    finally:
+                        resume.set()
+                    self.assertEqual(scan.result(5)['status'], 'ready')
+                self.assertEqual(library.generation(library_id, self.encoder.fingerprint)['missing_vectors'], 0)
+
+    def test_clip_rechecks_the_decoded_source_after_waiting_for_query_inference(self):
+        query_entered, clip_waiting, finish_query = Event(), Event(), Event()
+        inference_lock = self.encoder._inference_lock
+
+        class ObservedLock:
+            def __enter__(self):
+                if inference_lock.locked():
+                    clip_waiting.set()
+                inference_lock.acquire()
+
+            def __exit__(self, *exc):
+                inference_lock.release()
+
+        def inference(*, contents, options):
+            self.assertIsInstance(contents, str)
+            query_entered.set()
+            if not finish_query.wait(10):
+                raise TimeoutError('test did not release query inference')
+            return SimpleNamespace(embedding=[1.0] * 768)
+
+        self.native.compute_embedding.side_effect = inference
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'video.mkv'
+            path.write_bytes(b'source')
+            with patch.object(self.encoder, '_inference_lock', ObservedLock()), \
+                 patch.object(embedding, '_streams', return_value=(0, None)), \
+                 patch.object(embedding, '_frames', return_value=[('00:00 ', b'frame')]), \
+                 ThreadPoolExecutor(2) as pool:
+                query = pool.submit(self.encoder.encode_query, '红色画面')
+                try:
+                    self.assertTrue(query_entered.wait(5))
+                    clip = pool.submit(self.encoder.encode_clip, path, 0, 1000)
+                    self.assertTrue(clip_waiting.wait(5))
+                    path.write_bytes(b'changed during the inference wait')
+                finally:
+                    finish_query.set()
+                self.assertEqual(len(query.result(5)), 768)
+                with self.assertRaisesRegex(embedding.EmbeddingError, '解码期间发生变化'):
+                    clip.result(5)
+        self.assertEqual(self.native.compute_embedding.call_count, 1)
+
+    def test_catalog_consumes_an_external_encoders_lazy_vector_under_lock(self):
+        guard = Lock()
+
+        def values():
+            self.assertTrue(guard.locked())
+            yield 1
+            yield 0
+
+        adapter = SimpleNamespace(encode_query=lambda _: values())
+        with patch.object(catalog, '_lock_for', return_value=guard) as lock_for:
+            self.assertEqual(catalog._encode(adapter, 'encode_query', 'fixture'), (1.0, 0.0))
+        lock_for.assert_called_once_with(id(adapter))
 
     def test_clip_passes_ordered_frames_and_selected_audio(self):
         with TemporaryDirectory() as folder:
