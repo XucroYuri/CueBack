@@ -364,6 +364,16 @@ class ResultBoundContracts(unittest.TestCase):
             selected = catalog._select_results(rows, '', 2)
         self.assertEqual([row['id'] for row in selected], ['high', 'later'])
 
+    def test_one_asset_keeps_only_its_highest_ranked_overlapping_hit(self):
+        rows = [
+            _candidate(id='best', asset_id='film', start_ms=0, end_ms=10_000, similarity=0.9),
+            _candidate(id='worse', asset_id='film', start_ms=1_000, end_ms=11_000, similarity=0.2),
+            _candidate(id='other-film', asset_id='other', start_ms=0, end_ms=10_000, similarity=0.8),
+        ]
+        with patch('cueback.catalog._current_path', return_value=Path('scene.mp4')):
+            selected = catalog._select_results(rows, 'query', 5)
+        self.assertEqual([row['id'] for row in selected], ['best', 'other-film'])
+
     @given(limit=st.integers(1, 5),
            starts=st.lists(st.integers(0, 40_000), min_size=1, max_size=8),
            widths=st.lists(st.integers(1, 16_000), min_size=1, max_size=8))
