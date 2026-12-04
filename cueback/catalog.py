@@ -15,7 +15,7 @@ import threading
 import unicodedata
 import uuid
 import weakref
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from fractions import Fraction
 from pathlib import Path
 
@@ -783,8 +783,9 @@ def _fingerprint(encoder) -> str:
 
 def _encode(encoder, method, *args, **kwargs):
     try:
-        # A single runtime can serve background scans and interactive queries.
-        with _lock_for(id(encoder)):
+        # Let the native runtime schedule queries and video windows. Other adapters still need a lock.
+        schedules_inference = getattr(type(encoder), '_schedules_inference', False)
+        with nullcontext() if schedules_inference else _lock_for(id(encoder)):
             raw = getattr(encoder, method)(*args, **kwargs)
             if isinstance(raw, (str, bytes, bytearray)):
                 raise ValueError("向量须为数值序列")

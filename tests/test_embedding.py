@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 import wave
 
-from cueback import embedding
+from cueback import catalog, embedding
 from cueback.media import INPUT_FORMATS, file_signature, inspect_path
 
 
@@ -115,12 +115,12 @@ class EncoderTests(unittest.TestCase):
             with patch.object(embedding, '_streams', return_value=(0, None)), \
                  patch.object(embedding, '_frames', return_value=[('00:00 ', b'frame')]), \
                  patch.object(self.encoder._condition, 'wait', side_effect=notify_waiter):
-                first = workers.submit(self.encoder.encode_clip, path, 0, 16000)
+                first = workers.submit(catalog._encode, self.encoder, 'encode_clip', path, 0, 16000)
                 try:
                     self.assertTrue(first_started.wait(2))
-                    next_window = workers.submit(self.encoder.encode_clip, path, 8000, 24000)
+                    next_window = workers.submit(catalog._encode, self.encoder, 'encode_clip', path, 8000, 24000)
                     self.assertTrue(scan_waiting.wait(2))
-                    query = workers.submit(self.encoder.encode_query, '测试查询')
+                    query = workers.submit(catalog._encode, self.encoder, 'encode_query', '测试查询')
                     self.assertTrue(query_waiting.wait(2))
                     self.assertEqual(calls, ['clip'])
                 finally:

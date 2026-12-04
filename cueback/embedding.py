@@ -187,6 +187,7 @@ def _audio(command: list[str], stream: int, duration_ms: int,
 
 class _Encoder:
     _catalog_clip_protocol = 1
+    _schedules_inference = True
 
     def __init__(self, native: litert_lm.EmbeddingEngine, api: ModuleType, fingerprint: str,
                  ffmpeg: str, ffprobe: str):
