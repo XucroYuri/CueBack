@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 from contextlib import closing
+from dataclasses import replace
 from itertools import product
 from pathlib import Path
 from unittest.mock import patch
@@ -302,6 +303,59 @@ class VectorIndexTests(unittest.TestCase):
         self.assertEqual({item.revision for item in first.candidates}, {"revision-1"})
         self.assertEqual({item.revision for item in second.candidates}, {"revision-2"})
 
+    def test_hot_manifest_is_decoded_once_and_same_size_changes_are_detected(self):
+        clip, = self.add_vectors(self.add_asset(), [[1, 0, 0, 0]])
+        scope = [self.library_id]
+        index = vector_index.VectorIndex(self.catalog._database, self.cache, exact_search=lambda *args: [])
+        vector_index.clear_process_cache()
+        self.addCleanup(vector_index.clear_process_cache)
+
+        def search():
+            return index.search('query', scope, 1, self.encoder, allowed_library_ids=scope)
+
+        with patch.object(vector_index, '_load_backend', return_value=(_backend(), None)):
+            index.refresh(scope, self.encoder, allowed_library_ids=scope)
+            manifest = self.current_generation() / 'manifest.json'
+            original = manifest.read_bytes()
+            info = manifest.stat()
+            digest = json.loads(original)['records'][0]['vector_sha256'].encode('ascii')
+            wrong = (b'0' if digest[:1] != b'0' else b'1') + digest[1:]
+            modified = original.replace(digest, wrong, 1)
+            self.assertEqual(len(modified), len(original))
+            with patch.object(vector_index.json, 'loads', wraps=json.loads) as decode:
+                first = search()
+                self.assertEqual([candidate.clip_id for candidate in first.candidates], [clip])
+                self.assertEqual(search(), first)
+                self.assertEqual(sum(call.args == (original,) for call in decode.call_args_list), 1)
+                manifest.write_bytes(modified)
+                os.utime(manifest, ns=(info.st_atime_ns, info.st_mtime_ns))
+                self.assertEqual(manifest.stat().st_mtime_ns, info.st_mtime_ns)
+                after = search()
+                self.assertTrue(after.exact)
+                self.assertIn('候选片段版本已变化', after.fallback_reason)
+                self.assertTrue(any(call.args == (modified,) for call in decode.call_args_list))
+
+    def test_manifest_parse_cache_evicts_and_skips_large_payloads(self):
+        vector_index.clear_process_cache()
+        self.addCleanup(vector_index.clear_process_cache)
+        path = self.base / 'manifest.json'
+
+        def read(data):
+            path.write_bytes(data)
+            return vector_index._read_json(path, 64, reuse_manifest=True)
+
+        with patch.object(vector_index, '_MAX_REUSED_MANIFEST_BYTES', 8):
+            for value in (b'{"n":0}', b'{"n":1}', b'{"n":2}', b'{"n":0}'):
+                self.assertEqual(read(value), json.loads(value))
+            self.assertEqual(read(b'{"n":0}'), {'n': 0})
+            prior = vector_index._decoded_manifest.cache_info()
+            self.assertEqual((prior.currsize, prior.hits, prior.misses), (2, 1, 4))
+            for _ in range(2):
+                self.assertEqual(read(b'{"long":10}'), {'long': 10})
+            self.assertEqual(vector_index._decoded_manifest.cache_info(), prior)
+        vector_index.clear_process_cache()
+        self.assertEqual(vector_index._decoded_manifest.cache_info().currsize, 0)
+
     def test_index_version_mismatch_rebuilds(self):
         asset_id = self.add_asset()
         self.add_vectors(asset_id, [[1, 0, 0, 0], [0, 1, 0, 0]])
@@ -528,11 +582,10 @@ class VectorIndexTests(unittest.TestCase):
 
         def observe(*args):
             cached = manifest_for(*args)
-            records = cached.manifest['records']
+            records = cached.manifest['records'].copy()
             if changed:
-                records[0]['vector_sha256'] = records[1]['vector_sha256']
-            cached.manifest['records'] = Records(records)
-            return cached
+                records[0] = dict(records[0], vector_sha256=records[1]['vector_sha256'])
+            return replace(cached, manifest=dict(cached.manifest, records=Records(records)))
 
         with patch.object(vector_index, '_load_backend', return_value=(_backend(), None)):
             index.refresh(scope, self.encoder, allowed_library_ids=scope)

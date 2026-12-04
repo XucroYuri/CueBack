@@ -21,6 +21,7 @@ import uuid
 from collections import OrderedDict
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from secrets import token_hex
 from typing import Any, Callable, Iterable
@@ -51,6 +52,7 @@ _EXPANSION_SEARCH = 512
 _VECTOR_BATCH = 256
 _MAX_POINTER_BYTES = 64 * 1024
 _MAX_MANIFEST_BYTES = 128 * 1024 * 1024
+_MAX_REUSED_MANIFEST_BYTES = 16 * 1024 * 1024
 _CACHE_DIR_ENV = "CUEBACK_VECTOR_INDEX_DIR"
 _LOCKS: dict[str, threading.Lock] = {}
 _LOCKS_GUARD = threading.Lock()
@@ -229,12 +231,23 @@ def _index_parameters() -> dict[str, Any]:
     }
 
 
-def _read_json(path: Path, limit: int) -> Any:
+@lru_cache(maxsize=2)
+def _decoded_manifest(data: bytes) -> Any:
+    # Callers treat the shared parsed document as read-only.
+    return json.loads(data)
+
+
+def _read_json(path: Path, limit: int, *, reuse_manifest: bool = False) -> Any:
     info = path.lstat()
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+    if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
         raise VectorIndexError("索引缓存文件无效")
     with path.open("rb") as stream:
-        return json.loads(stream.read())
+        data = stream.read()
+    if len(data) > limit:
+        raise VectorIndexError("索引缓存文件无效")
+    if reuse_manifest and len(data) <= _MAX_REUSED_MANIFEST_BYTES:
+        return _decoded_manifest(data)
+    return json.loads(data)
 
 
 def _ensure_private_directory(path: Path) -> None:
@@ -518,7 +531,7 @@ def _manifest_for(cache_dir: Path, key: str, library: _Library, fingerprint: str
         if generation_dir.is_symlink() or not generation_dir.is_dir():
             return None
         manifest_path = generation_dir / "manifest.json"
-        manifest = _read_json(manifest_path, _MAX_MANIFEST_BYTES)
+        manifest = _read_json(manifest_path, _MAX_MANIFEST_BYTES, reuse_manifest=True)
         if not isinstance(manifest, dict):
             return None
         count = manifest.get("count")
@@ -673,8 +686,9 @@ def _load_index(cached: _CachedIndex, backend: _Backend) -> _LoadedIndex:
 
 
 def clear_process_cache() -> None:
-    """Drop restored indexes from this process; useful for cold-load benchmarks."""
+    """Drop decoded manifests and restored indexes for cold-load benchmarks."""
 
+    _decoded_manifest.cache_clear()
     with _LOADED_GUARD:
         _LOADED.clear()
 
