@@ -42,6 +42,16 @@ async function connectTeam(event) {
   }
 }
 
+const agentCLI = document.getElementById('agent-cli');
+const userAgent = navigator.userAgent;
+if (userAgent.includes('Macintosh') || userAgent.includes('Linux')) {
+  const cliPath = userAgent.includes('Macintosh')
+    ? '"/Applications/CueBack Team.app/Contents/MacOS/cueback"'
+    : '/usr/bin/cueback';
+  document.getElementById('agent-command').textContent = `${cliPath} --help`;
+  agentCLI.hidden = false;
+}
+
 form.addEventListener('submit', connectTeam);
 address.addEventListener('input', () => {
   address.removeAttribute('aria-invalid');

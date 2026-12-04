@@ -1,0 +1,20 @@
+[
+  {
+    "stepTitle": "设置 CueBack 团队管理员",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "先在可信电脑上运行 python3 -m cueback team-token。保留 token 用于登录，在此仅填写 token_sha256。安装后在应用设置授权目录，再配置媒体、权重和访问地址。"
+      },
+      {
+        "type": "password",
+        "field": "wizard_admin_sha256",
+        "label": "初始管理员令牌的 SHA-256 摘要",
+        "rules": [
+          {"required": true, "message": "请输入 token_sha256"},
+          {"pattern": "^[a-fA-F0-9]{64}$", "message": "请输入 64 位十六进制 SHA-256 摘要"}
+        ]
+      }
+    ]
+  }
+]

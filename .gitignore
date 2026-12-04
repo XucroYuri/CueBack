@@ -9,6 +9,7 @@ artifacts/
 *.spec
 .env
 .env.*
+!deploy/docker/.env.example
 .cueback/
 *.sqlite*
 *.litertlm

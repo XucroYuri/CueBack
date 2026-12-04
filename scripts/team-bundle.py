@@ -3,6 +3,7 @@
 from argparse import ArgumentParser
 from contextlib import suppress
 from filecmp import cmp
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,7 +23,15 @@ ROOT = Path(__file__).resolve().parent.parent
 TEAM = ROOT / 'desktop' / 'team-client'
 SRC = TEAM / 'src-tauri'
 REPORT = ROOT / 'desktop' / '.build' / 'team' / 'bundle-report.json'
-CLI = ROOT / 'desktop' / 'node_modules' / '@tauri-apps' / 'cli' / 'tauri.js'
+TAURI_CLI = ROOT / 'desktop' / 'node_modules' / '@tauri-apps' / 'cli' / 'tauri.js'
+CLIENT_BUILDER = ROOT / 'scripts' / 'build-client.py'
+CLIENT_SKILL = ROOT / 'client' / 'skill' / 'SKILL.md'
+CLIENT_TARGETS = {
+    'aarch64-apple-darwin': 'darwin-arm64',
+    'x86_64-apple-darwin': 'darwin-amd64',
+    'aarch64-unknown-linux-gnu': 'linux-arm64',
+    'x86_64-unknown-linux-gnu': 'linux-amd64',
+}
 MIB = 1024 * 1024
 PERSONAL_BASELINES = {
     ('x86_64-unknown-linux-gnu', '.deb'): 57_850_730,
@@ -89,7 +98,8 @@ def audit_contract():
 
     bundle = config['bundle']
     require(bundle.get('active') is True, 'team packaging must be enabled')
-    require(not (bundle.get('resources') or bundle.get('externalBin')), 'team bundle must not include resources or sidecars')
+    require(not (bundle.get('resources') or bundle.get('externalBin')),
+            'base team configuration must keep resources and external binaries empty')
     require(bundle['windows']['webviewInstallMode'].get('type') == 'embedBootstrapper',
             'team installer must use the WebView2 bootstrapper')
     audit_debian_dependencies(', '.join(bundle['linux']['deb']['depends']), DEBIAN_PLAYBACK_PACKAGES)
@@ -153,12 +163,28 @@ def audit_tree(root):
     return binary
 
 
+def audit_agent_cli(path):
+    require(path.is_file() and not path.is_symlink() and os.access(path, os.X_OK),
+            f'agent CLI missing or not executable: {path}')
+    version = subprocess.check_output([str(path), '--version'], text=True, timeout=20).strip()
+    require(re.fullmatch(r'cueback \d+\.\d+\.\d+', version), f'unexpected agent CLI version: {version!r}')
+    skill = subprocess.check_output([str(path), 'skill', 'show'], timeout=20)
+    require(skill == CLIENT_SKILL.read_bytes(), 'installed CLI must export the bundled CueBack skill')
+
+
 def payload_metrics(root, binary):
-    return {
+    metrics = {
         'installed_binary': binary.relative_to(root).as_posix(),
         'installed_binary_bytes': binary.stat().st_size,
         'installed_tree_bytes': tree_bytes(root),
     }
+    if sys.platform in ('linux', 'darwin'):
+        cli = binary.with_name('cueback')
+        audit_agent_cli(cli)
+        metrics.update(installed_agent_cli=cli.relative_to(root).as_posix(),
+                       installed_agent_cli_bytes=cli.stat().st_size,
+                       installed_agent_cli_sha256=hashlib.sha256(cli.read_bytes()).hexdigest())
+    return metrics
 
 
 def debian_metadata(artifact):
@@ -224,9 +250,19 @@ def start_smoke(binary, timeout):
                 process.wait()
 
 
+def build_agent_cli(target, staging):
+    go_target = CLIENT_TARGETS.get(target)
+    require(go_target, f'no standalone agent CLI build for {target}')
+    require(shutil.which('go'), 'Go 1.22 or newer is required to build the agent CLI')
+    subprocess.run([sys.executable, str(CLIENT_BUILDER), '--target', go_target, '--out-dir', str(staging)], check=True)
+    # Tauri discovers executables by Rust target suffix and signs nested macOS code.
+    shutil.copy2(staging / f'cueback-{go_target}', staging / f'cueback-{target}')
+    return json.dumps({'bundle': {'externalBin': [str(staging / 'cueback')]}})
+
+
 def build(args):
     audit_contract()
-    require(CLI.is_file(), f'missing Tauri CLI: {CLI}. Run npm --prefix desktop ci')
+    require(TAURI_CLI.is_file(), f'missing Tauri CLI: {TAURI_CLI}. Run npm --prefix desktop ci')
     node = shutil.which('node')
     require(node, 'node is required to run the Tauri CLI')
     default_bundles = 'deb' if sys.platform.startswith('linux') else 'nsis' if os.name == 'nt' else 'app,dmg'
@@ -234,19 +270,21 @@ def build(args):
     require(set(bundles) <= BUNDLE_PATTERNS.keys(), f'unrecognized bundle request: {bundles}')
     installers = [bundle for bundle in bundles if bundle != 'app']
     require(len(installers) <= 1, 'request at most one installer format per report')
-    command = [node, str(CLI), 'build', '--ci', '--features', 'custom-protocol']
-    if args.target:
-        command += ['--target', args.target]
-    command += ['--bundles', *bundles, '--', '--locked']
-    subprocess.run(command, cwd=TEAM, check=True)
-
+    command = [node, str(TAURI_CLI), 'build', '--ci', '--features', 'custom-protocol']
     target_dir = SRC / 'target'
     if args.target:
         target = args.target
         target_dir /= target
+        command += ['--target', target]
     else:
         rust_info = subprocess.check_output(['rustc', '-vV'], text=True, timeout=15)
         target = next(line.removeprefix('host: ') for line in rust_info.splitlines() if line.startswith('host: '))
+    with TemporaryDirectory(prefix='cueback-agent-cli-') as temp:
+        if {'deb', 'app', 'dmg'}.intersection(bundles):
+            command += ['--config', build_agent_cli(target, Path(temp).resolve())]
+        command += ['--bundles', *bundles, '--', '--locked']
+        subprocess.run(command, cwd=TEAM, check=True)
+
     bundle_dir = target_dir / 'release' / 'bundle'
     artifact = single_bundle(bundle_dir, installers[0] if installers else 'app')
     size = tree_bytes(artifact) if artifact.is_dir() else artifact.stat().st_size
@@ -296,6 +334,11 @@ def audit_installed(args):
         installed = args.binary.resolve()
         require(installed.name == binary.name and installed.is_file() and cmp(installed, binary, shallow=False),
                 f'installed executable differs from the audited executable: {installed}')
+        if sys.platform in ('linux', 'darwin'):
+            cli = installed.with_name('cueback')
+            audit_agent_cli(cli)
+            require(cmp(cli, binary.with_name('cueback'), shallow=False),
+                    f'installed agent CLI differs from the audited executable: {cli}')
         binary = installed
     print(f'Installed tree {root} is {metrics["installed_tree_bytes"]} bytes. Payload audit passed.')
     print(f'Executable {binary} is {metrics["installed_binary_bytes"]} bytes.')

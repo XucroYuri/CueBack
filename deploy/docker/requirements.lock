@@ -1,0 +1,3 @@
+# Linux amd64 wheel from the same LiteRT-LM release as requirements-model.txt.
+litert-lm-api==0.20.0 \
+    --hash=sha256:df1f57db8382590106844510b38a6a6c30882cec55223266ccd0410cde0730a1

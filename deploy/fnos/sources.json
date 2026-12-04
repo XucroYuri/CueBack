@@ -1,0 +1,30 @@
+{
+  "fnpack-1.3.4-linux-amd64": {
+    "url": "https://static2.fnnas.com/fnpack/fnpack-1.3.4-linux-amd64",
+    "sha256": "f1c8579c161b4dea79cbe193343a32a52b238a77312c73ade7672880408a0269"
+  },
+  "python-3.12.15.tar.gz": {
+    "url": "https://releases.astral.sh/github/python-build-standalone/releases/download/20261021/cpython-3.12.15%2B20261021-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+    "sha256": "6d7521138fd33afddc1ccd08abb007d9a2829e38117c2576f9efdc0ec73ce772"
+  },
+  "litert_lm_api-0.20.0-py3-none-manylinux_2_27_x86_64.whl": {
+    "url": "https://files.pythonhosted.org/packages/58/68/db893c22e4e869a52e5c67b44163ab7f987f7a553f19ac1de74e281a0b74/litert_lm_api-0.20.0-py3-none-manylinux_2_27_x86_64.whl",
+    "sha256": "df1f57db8382590106844510b38a6a6c30882cec55223266ccd0410cde0730a1"
+  },
+  "LiteRT-LM-v0.20.0-LICENSE": {
+    "url": "https://raw.githubusercontent.com/google-ai-edge/LiteRT-LM/v0.20.0/LICENSE",
+    "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+  },
+  "ffmpeg_5.1.9.orig.tar.xz": {
+    "url": "https://deb.debian.org/debian/pool/main/f/ffmpeg/ffmpeg_5.1.9.orig.tar.xz",
+    "sha256": "d9b593bb2ba93d4b50f74177e0cdcd41747e708596367deed0c30348a71dd176"
+  },
+  "x264_0.164.3095+gitbaee400.orig.tar.gz": {
+    "url": "https://deb.debian.org/debian/pool/main/x/x264/x264_0.164.3095+gitbaee400.orig.tar.gz",
+    "sha256": "8b237e94b08c196a1da22f2f25875f10be4cff3648df4eeff21e00da8f683fc2"
+  },
+  "nasm_2.16.01-1_amd64.deb": {
+    "url": "https://deb.debian.org/debian/pool/main/n/nasm/nasm_2.16.01-1_amd64.deb",
+    "sha256": "0180693ad5d2da8b36e7d73b9b596dc3e9f900238e3de699976c0576875b878f"
+  }
+}

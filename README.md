@@ -24,7 +24,9 @@ python -m cueback serve --open
 
 ## 团队模式
 
-团队管理员在能访问素材目录的机器上运行服务，再分配库权限。创作者可使用浏览器、个人版中的团队窗口，或独立的 CueBack Team 客户端。服务端默认精确检索，也可试用 USearch 候选索引。[团队服务](docs/team.md) · [团队客户端](docs/desktop-team.md) · [索引对照结果](docs/vector-index.md)
+NAS 负责加载 EmbeddingGemma 2、建立共享片库的索引和生成片段预览。飞牛管理员可安装原生 FPK；通用 Linux 服务器可部署 Docker Compose。将素材与权重只读挂载，目录索引、预览缓存和访问配置放在独立的持久目录。[fnOS 应用](docs/fnos.md) · [Docker 部署](docs/docker.md)
+
+制作人员在 CueBack Team 或浏览器打开服务地址，输入剧情描述即可比较、播放候选片段。桌面 Agent 通过 `cueback libraries`、`cueback search` 和 `cueback clip` 访问同一服务和片库授权，`cueback skill show` 可查看内置使用说明。可信局域网可显式使用内网 IP 的 HTTP，公网入口使用 HTTPS。[团队授权](docs/team.md) · [桌面客户端](docs/desktop-team.md) · [CLI 与 Skill](docs/client-cli.md)
 
 ## 验证
 

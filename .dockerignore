@@ -1,0 +1,9 @@
+# Only the service and locked build inputs enter the image context.
+**
+!Dockerfile
+!.dockerignore
+!cueback/*.py
+!cueback/web/style.css
+!cueback/web/index.html
+!cueback/web/app.js
+!deploy/docker/requirements.lock

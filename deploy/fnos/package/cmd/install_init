@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+
+# A restored installation may already have its team configuration.
+if [ -n "${TRIM_PKGETC:-}" ] && [ -f "$TRIM_PKGETC/team.json" ]; then
+    exit 0
+fi
+value=${wizard_admin_sha256:-}
+case "$value" in
+    ''|*[!0123456789abcdefABCDEF]*) ;;
+    *) [ "${#value}" -ne 64 ] || exit 0 ;;
+esac
+message='请在安装向导中填写管理员 token_sha256（64 位十六进制）。'
+printf '%s\n' "$message" >&2
+if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+    printf '%s\n' "$message" > "$TRIM_TEMP_LOGFILE"
+fi
+exit 1

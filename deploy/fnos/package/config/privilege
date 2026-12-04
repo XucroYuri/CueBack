@@ -1,0 +1,5 @@
+{
+  "defaults": {"run-as": "package"},
+  "username": "cueback_team",
+  "groupname": "cueback_team"
+}

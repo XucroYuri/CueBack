@@ -1,0 +1,3 @@
+#!/bin/sh
+# External media, data and model files are owned by the administrator.
+exit 0

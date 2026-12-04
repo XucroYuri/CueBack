@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+if [ -z "${TRIM_APPDEST:-}" ]; then
+    printf '%s\n' '缺少飞牛应用目录 TRIM_APPDEST。' >&2
+    exit 1
+fi
+if [ ! -x "$TRIM_APPDEST/python/bin/python3.12" ]; then
+    message='CueBack 包内 Python 运行时不可用。请重新安装完整的应用包。'
+    printf '%s\n' "$message" >&2
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        printf '%s\n' "$message" > "$TRIM_TEMP_LOGFILE"
+    fi
+    exit 1
+fi
+exec "$TRIM_APPDEST/python/bin/python3.12" -IB "$TRIM_APPDEST/fnos.py" "$@"

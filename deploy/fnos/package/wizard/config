@@ -1,0 +1,17 @@
+[
+  {
+    "stepTitle": "检查服务配置",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "通过应用设置授权媒体、模型和外置数据目录。服务设置和团队权限保存在 /var/apps/cueback-team/etc 下的 server.json 和 team.json。更新文件后提交此向导可检查配置。服务参数需停止再启动，team.json 权限按请求即时读取。"
+      },
+      {
+        "type": "switch",
+        "field": "wizard_check_configuration",
+        "label": "检查当前配置",
+        "initValue": "true"
+      }
+    ]
+  }
+]

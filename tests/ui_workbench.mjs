@@ -98,7 +98,8 @@ try {
   const launch = JSON.parse(start).url;
   assert.equal(new URL(launch).hostname,'127.0.0.1');
   const flags=['--headless','--remote-debugging-pipe',`--user-data-dir=${join(root,'profile')}`,
-    '--disable-background-networking','--disable-extensions','--no-first-run','--mute-audio','about:blank'];
+    '--disable-background-networking','--disable-extensions','--no-first-run','--mute-audio',
+    '--no-proxy-server','--password-store=basic','--disable-gpu','about:blank'];
   if (process.getuid?.()===0) flags.unshift('--no-sandbox');
   chrome=spawn(chromePath,flags,{stdio:['ignore','ignore','pipe','pipe','pipe'], detached:process.platform!=='win32'});
   chrome.once('exit', () => {

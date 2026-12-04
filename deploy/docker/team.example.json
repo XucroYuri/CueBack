@@ -1,0 +1,11 @@
+{
+  "roots": ["/media"],
+  "users": [
+    {
+      "name": "admin",
+      "token_sha256": "REPLACE_WITH_TEAM_TOKEN_SHA256",
+      "libraries": ["*"],
+      "manage": true
+    }
+  ]
+}

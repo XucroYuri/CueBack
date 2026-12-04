@@ -1,0 +1,76 @@
+name: cueback-team
+
+services:
+  server:
+    image: cueback-team-server:dev
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    platform: linux/amd64
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 1m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,mode=1777
+    ports:
+      - "${CUEBACK_BIND_IP:-127.0.0.1}:${CUEBACK_HOST_PORT:-8312}:8312"
+    volumes:
+      - type: volume
+        source: data
+        target: /var/lib/cueback
+      - type: bind
+        source: "${CUEBACK_MEDIA_DIR:?Set CUEBACK_MEDIA_DIR to a local media directory}"
+        target: /media
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${CUEBACK_MODEL_FILE:?Set CUEBACK_MODEL_FILE to the .litertlm file}"
+        target: /models/embeddinggemma-2-740m.litertlm
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${CUEBACK_CONFIG_DIR:?Set CUEBACK_CONFIG_DIR to the directory containing team.json}"
+        target: /etc/cueback
+        read_only: true
+        bind:
+          create_host_path: false
+    command:
+      - serve
+      - --data-dir
+      - /var/lib/cueback
+      - --team-config
+      - /etc/cueback/team.json
+      - --model
+      - /models/embeddinggemma-2-740m.litertlm
+      - --host
+      - 0.0.0.0
+      - --port
+      - '8312'
+      # The upstream is HTTP on the Docker bridge. Keep the host publish on loopback for HTTPS proxying.
+      - --allow-insecure-lan
+      - --public-url
+      - "${CUEBACK_PUBLIC_URL:-http://127.0.0.1:${CUEBACK_HOST_PORT:-8312}}"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          from http.client import HTTPConnection;
+          conn = HTTPConnection('127.0.0.1', 8312, timeout=3);
+          conn.request('HEAD', '/', headers={'Host': '0.0.0.0:8312'});
+          raise SystemExit(conn.getresponse().status != 200)
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+volumes:
+  data:

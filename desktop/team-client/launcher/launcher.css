@@ -42,6 +42,11 @@ button:focus-visible, input:focus-visible { outline: 3px solid var(--accent); ou
 .status { min-height: 1.55em; margin: .2rem 0 0; font-size: .91rem; overflow-wrap: anywhere; }
 .status.error { color: var(--error); }
 .note { margin: 1rem 0 0; padding-top: .9rem; border-top: 1px solid var(--edge); font-size: .88rem; }
+.agent-cli { margin-top: .6rem; }
+.agent-cli summary { min-height: 2.75rem; padding: .55rem 0; cursor: pointer; color: var(--accent); }
+.agent-cli summary:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.agent-cli p { font-size: .88rem; }
+#agent-command { overflow-wrap: anywhere; }
 @media (max-width: 28rem) {
   button.primary { width: 100%; }
 }
