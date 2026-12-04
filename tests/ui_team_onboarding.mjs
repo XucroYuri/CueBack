@@ -144,6 +144,7 @@ try {
   await click('#add-library');
   await click('#path-mode');
   await input('#library-path', manual);
+  await waitFor("!document.querySelector('#library-submit').disabled");
   await click('#library-submit');
   await waitFor("!document.getElementById('library-dialog').open && document.querySelectorAll('#library-list .library-row').length === 2");
   await cdp('Emulation.setDeviceMetricsOverride', {width: 780, height: 375, deviceScaleFactor: 1, mobile: true});

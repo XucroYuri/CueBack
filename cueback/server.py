@@ -611,18 +611,12 @@ class Handler(BaseHTTPRequestHandler):
             if current.account_id != user.account_id or not full_manager(current):
                 raise PermissionError()
 
-        # Check a submitted selection, then pin and verify the target without a credentials write lock.
-        if update:
-            with closing(self.app.catalog._connect()) as catalog_db:
-                saved = catalog_db.execute('SELECT root_key FROM libraries WHERE id=?', (library_id,)).fetchone()
-            if not saved:
-                raise KeyError(library_id)
-            with access.grants.transaction(access.settings) as (db, settings):
-                require_manager(settings)
-                access.grants.members(db, settings['users'], library_id, saved['root_key'], request, validate_only=True)
+        # Verify the target and the submitted selection without holding a credentials write lock.
         with self.app.directories.registered(self.app.catalog, library_id) as key:
-            if update and key != saved['root_key']:
-                raise KeyError(library_id)
+            if update:
+                with access.grants.transaction(access.settings) as (db, settings):
+                    require_manager(settings)
+                    access.grants.members(db, settings['users'], library_id, key, request, validate_only=True)
         with access.grants.transaction(access.settings, write=update) as (db, settings):
             require_manager(settings)
             page = access.grants.members(db, settings['users'], library_id, key, request)
