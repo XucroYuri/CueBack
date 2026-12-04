@@ -180,9 +180,12 @@ _STREAM_TICKS = st.tuples(st.sampled_from((3, 7, 24, 1000, 48000, 90000)),
 class StreamDurationContracts(unittest.TestCase):
     def probe_duration(self, streams, start):
         payload = {'streams': streams, 'format': {'start_time': start, 'format_name': 'mov'}}
-        with patch.object(catalog, 'executable', return_value='ffprobe'), \
-             patch.object(catalog.subprocess, 'run', return_value=SimpleNamespace(stdout=json.dumps(payload))):
-            return catalog._duration_ms(Path('fixture.mp4'))
+        with TemporaryDirectory() as folder:
+            source = Path(folder).resolve() / 'fixture.mp4'
+            source.touch()
+            with patch.object(catalog, 'executable', return_value='ffprobe'), \
+                 patch.object(catalog.subprocess, 'run', return_value=SimpleNamespace(stdout=json.dumps(payload))):
+                return catalog._duration_ms(source)
 
     @given(video=_STREAM_TICKS, audio=_STREAM_TICKS, report_origin=st.booleans())
     @example(video=(3, 22, 12), audio=(48000, 352000, 192000), report_origin=True)
