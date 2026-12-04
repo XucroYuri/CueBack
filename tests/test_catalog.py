@@ -406,6 +406,51 @@ class CatalogTests(unittest.TestCase):
                 with self.subTest(query_length=len(query), text_length=len(text)):
                     self.assertEqual(scorer(text), reference(query, text))
 
+    def test_lexical_candidates_are_scored_once_per_scoped_row(self):
+        other = self.base / 'other'
+        other.mkdir()
+        other_id = self.catalog.add_library(str(other))['id']
+        titles = ('完全命中', '部分一致', '无相关标题', '外库')
+        for index, title in enumerate(titles):
+            root = other if title == '外库' else self.root
+            source = root / (title + '.mp4')
+            source.write_bytes(str(index).encode())
+            source.with_suffix('.srt').write_text(
+                '1\n00:00:01,000 --> 00:00:02,000\n完全命中\n\n'
+                '2\n00:00:10,000 --> 00:00:11,000\n只有部分\n\n'
+                '3\n00:00:20,000 --> 00:00:21,000\n没有相关\n', encoding='utf-8')
+        encoder = TestEncoder()
+        with patch.object(catalog, '_duration_ms', return_value=24_000):
+            self.catalog.scan(self.lid, encoder)
+            self.catalog.scan(other_id, encoder)
+        with closing(self.catalog._connect()) as db:
+            candidates = db.execute('''SELECT count(*) FROM clips c JOIN assets a ON a.id=c.asset_id
+                WHERE a.library_id=? AND (c.kind='subtitle' OR (c.kind='window' AND c.start_ms=0))''',
+                                    (self.lid,)).fetchone()[0]
+        self.assertEqual(candidates, 12)
+
+        class EmptyCandidates:
+            def window_ids(self, db, fingerprint, unit, limit):
+                return ()
+
+        scorer = catalog._lexical_scorer
+        for query in ('完全命中', '部分命中', '没有符合的词', 'A' * 500):
+            expected = self.hits(query, encoder, limit=50)
+            for provider in (None, EmptyCandidates()):
+                with self.subTest(query=query, fallback=provider is not None):
+                    calls = []
+                    def make_scorer(text):
+                        score = scorer(text)
+                        def count(value):
+                            calls.append(value)
+                            return score(value)
+                        return count
+                    with patch.object(catalog, '_lexical_scorer', side_effect=make_scorer):
+                        result = self.catalog.search(query, [self.lid], 50, encoder, candidate_index=provider)
+                    self.assertEqual(result, expected)
+                    self.assertEqual(len(calls), candidates)
+                    self.assertTrue(all(item['library_id'] == self.lid for item in result))
+
     def test_fused_semantic_ranking_keeps_distinct_events_and_enforces_scope(self):
         other = self.base / "其他库"
         other.mkdir()

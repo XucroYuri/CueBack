@@ -940,14 +940,17 @@ def _lexical_hits(db, query):
                lex REAL NOT NULL DEFAULT 0, similarity REAL)""")
     # Each disjoint branch can seek directly into clip_time by kind and start time.
     sources = " UNION ALL ".join(
-        f"""SELECT c.id,a.id,c.kind,c.start_ms,c.end_ms,lexical({text}) AS score
+        f"""SELECT c.rowid AS clip_row,lexical({text}) AS score
             FROM assets a CROSS JOIN clips c ON c.asset_id=a.id
             WHERE a.library_id IN (SELECT id FROM scope) AND {predicate}"""
         for text, predicate in (("c.evidence", "c.kind='subtitle'"),
                                 ("a.title", "c.kind='window' AND c.start_ms=0"))
     )
+    # Materialize narrow scored rows so SQLite does not evaluate lexical() twice for hits.
     db.execute(f"""INSERT INTO hits(clip_id,asset_id,kind,start_ms,end_ms,lex)
-                   SELECT * FROM ({sources}) WHERE score>0""")
+                   SELECT c.id,c.asset_id,c.kind,c.start_ms,c.end_ms,s.score
+                   FROM ({sources} LIMIT -1) s CROSS JOIN clips c ON c.rowid=s.clip_row
+                   WHERE s.score>0""")
 
 
 def _ranked_rows(db, model_query, candidates=None):
