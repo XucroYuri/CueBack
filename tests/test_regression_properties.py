@@ -25,6 +25,7 @@ except ImportError as exc:
 
 from cueback import catalog, embedding
 from cueback.access import Principal
+from cueback.grants import _fingerprint as policy_fingerprint
 from cueback.catalog import Catalog
 from cueback.media import file_signature, inspect_handle, inspect_path, pin_source
 from cueback.server import Application, Server, byte_range, full_manager, valid_directory_path
@@ -399,6 +400,21 @@ class AccessContracts(unittest.TestCase):
         self.assertTrue(delegated.allows(library))
         self.assertFalse(delegated.allows(library + '-other'))
         self.assertFalse(full_manager(delegated))
+
+
+class PolicyFingerprintContracts(unittest.TestCase):
+    def test_dictionary_key_order_does_not_change_policy(self):
+        first = {'b': 1, 'a': {'z': 2, 'y': 3}}
+        second = {'a': {'y': 3, 'z': 2}, 'b': 1}
+        self.assertEqual(policy_fingerprint(first), policy_fingerprint(second))
+        self.assertEqual(len(policy_fingerprint(first)), 64)
+
+    def test_list_order_changes_policy_even_when_the_set_is_equal(self):
+        forward = {'users': [{'name': 'a', 'libraries': ['one', 'two']},
+                             {'name': 'b', 'libraries': ['one']}]}
+        reverse = {'users': [{'name': 'b', 'libraries': ['one']},
+                             {'name': 'a', 'libraries': ['two', 'one']}]}
+        self.assertNotEqual(policy_fingerprint(forward), policy_fingerprint(reverse))
 
 
 class SubtitleContracts(unittest.TestCase):
