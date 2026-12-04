@@ -420,8 +420,40 @@ class CatalogTests(unittest.TestCase):
 
         index = CandidateIndex()
         self.assertEqual(self.catalog.search('两人缓慢靠拢', [self.lid], 1, encoder, candidate_index=index), semantic[1:2])
-        self.assertEqual(self.catalog.search('两人缓慢靠拢', [self.lid], 20, encoder, candidate_index=index), semantic)
         self.assertEqual(self.catalog.search('失约', [self.lid], 1, encoder, candidate_index=index), fused[:1])
+        for query, exact in (('两人缓慢靠拢', semantic), ('失约', fused), ('长片', self.hits('长片', encoder))):
+            with self.subTest(query=query), \
+                 patch.object(catalog, '_lexical_scorer', wraps=catalog._lexical_scorer) as scorer:
+                retried = self.catalog.search(query, [self.lid], 20, encoder, candidate_index=index)
+                self.assertEqual(retried, exact)
+                scorer.assert_called_once_with(query)
+
+    def test_candidate_fallback_uses_the_original_snapshot_after_a_write(self):
+        for name in ('夜景-a.mp4', '夜景-b.mp4'):
+            (self.root / name).write_bytes(name.encode())
+        encoder = TestEncoder(lambda path, start: [1, 0] if path.stem.endswith('-a') else [4, 3])
+        with patch.object(catalog, '_duration_ms', return_value=12_000):
+            self.catalog.scan(self.lid, encoder)
+        expected = self.hits('夜景', encoder)
+        first, second = expected
+        self.assertEqual(first['title'], '夜景-a')
+        verify_path = catalog._current_path
+        committed = False
+
+        def verify_during_write(row):
+            nonlocal committed
+            if not committed:
+                with closing(self.catalog._connect()) as db, db:
+                    db.execute('UPDATE vectors SET embedding=? WHERE clip_id=?',
+                               (struct.pack('<2f', 0, 1), first['id']))
+                committed = True
+            return verify_path(row)
+
+        index = type('EmptyCandidates', (), {'window_ids': lambda *args: ()})()
+        with patch.object(catalog, '_current_path', side_effect=verify_during_write):
+            self.assertEqual(self.catalog.search('夜景', [self.lid], 20, encoder, candidate_index=index), expected)
+        self.assertTrue(committed)
+        self.assertEqual(self.hits('夜景', encoder), [second, first])
 
     def test_model_failure_rolls_back_only_that_films_vectors(self):
         for name in ("a", "b"):

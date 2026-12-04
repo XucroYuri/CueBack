@@ -916,26 +916,31 @@ def _add_semantic_hits(db, fingerprint, unit, candidates=None):
                    ON CONFLICT(clip_id) DO UPDATE SET similarity=excluded.similarity""", (fingerprint,))
     db.execute("DELETE FROM hits WHERE lex=0 AND similarity<=0")
     # Add semantic support to the exact cue interval. The 16 s bound keeps each range probe local.
-    db.execute("CREATE INDEX temp.hit_time ON hits(asset_id,kind,start_ms)")
+    db.execute("CREATE INDEX IF NOT EXISTS temp.hit_time ON hits(asset_id,kind,start_ms)")
     db.execute("""UPDATE hits AS cue SET similarity=(
                   SELECT max(w.similarity) FROM hits w WHERE w.asset_id=cue.asset_id AND w.kind='window'
                   AND w.start_ms>cue.start_ms-16000 AND w.start_ms<cue.end_ms AND w.end_ms>cue.start_ms
                   ) WHERE cue.kind='subtitle'""")
 
 
-def _ranked_rows(db, query, model_query, candidates=None):
+def _lexical_hits(db, query):
     db.create_function("lexical", 1, _lexical_scorer(query), deterministic=True)
     db.execute("""CREATE TEMP TABLE hits (
                clip_id TEXT PRIMARY KEY, asset_id TEXT, kind TEXT, start_ms INTEGER, end_ms INTEGER,
                lex REAL NOT NULL DEFAULT 0, similarity REAL)""")
-    db.execute("""INSERT INTO hits(clip_id,asset_id,kind,start_ms,end_ms,lex)
-                  SELECT * FROM (
-                    SELECT c.id,a.id,c.kind,c.start_ms,c.end_ms,
-                           lexical(CASE WHEN c.kind='subtitle' THEN c.evidence ELSE a.title END) AS score
-                    FROM assets a JOIN clips c ON c.asset_id=a.id
-                    WHERE a.library_id IN (SELECT id FROM scope)
-                      AND (c.kind='subtitle' OR (c.kind='window' AND c.start_ms=0))
-                  ) WHERE score>0""")
+    # Each disjoint branch can seek directly into clip_time by kind and start time.
+    sources = " UNION ALL ".join(
+        f"""SELECT c.id,a.id,c.kind,c.start_ms,c.end_ms,lexical({text}) AS score
+            FROM assets a CROSS JOIN clips c ON c.asset_id=a.id
+            WHERE a.library_id IN (SELECT id FROM scope) AND {predicate}"""
+        for text, predicate in (("c.evidence", "c.kind='subtitle'"),
+                                ("a.title", "c.kind='window' AND c.start_ms=0"))
+    )
+    db.execute(f"""INSERT INTO hits(clip_id,asset_id,kind,start_ms,end_ms,lex)
+                   SELECT * FROM ({sources}) WHERE score>0""")
+
+
+def _ranked_rows(db, model_query, candidates=None):
     if model_query:
         _add_semantic_hits(db, *model_query, candidates=candidates)
     # Exact lexical hits outrank a lone visual match. Supporting windows add to the cue's rank.
@@ -1199,21 +1204,24 @@ class Catalog:
                         LIMIT 1''', (fingerprint,)).fetchone()
                 if has_vector:
                     model_query = fingerprint, _encode(encoder, 'encode_query', query)
+            candidates = None
             if model_query and candidate_index is not None:
                 # The provider oversamples within each library and validates rowids against
                 # this read snapshot before handing them to the exact ranker.
                 try:
                     candidates = candidate_index.window_ids(db, *model_query, limit)
                 except Exception:
-                    candidates = None
-                if candidates is not None:
-                    with closing(_ranked_rows(db, query, model_query, candidates)) as rows:
-                        results = _select_results(rows, query, limit)
-                    if len(results) == limit:
-                        return results
-                    # Overlap removal or changed files can exhaust the candidate pool.
-                    db.execute("DROP TABLE temp.hits")
-            return _select_results(_ranked_rows(db, query, model_query), query, limit)
+                    pass
+            _lexical_hits(db, query)
+            with closing(_ranked_rows(db, model_query, candidates)) as rows:
+                results = _select_results(rows, query, limit)
+            if candidates is None or len(results) == limit:
+                return results
+            # The exact pass recomputes semantic scores in the same read snapshot.
+            # Only lexical rows are needed from the candidate pass.
+            db.execute("DELETE FROM hits WHERE lex=0")
+            with closing(_ranked_rows(db, model_query)) as rows:
+                return _select_results(rows, query, limit)
 
     def resolve(self, clip_id: str) -> dict:
         if not isinstance(clip_id, str):
