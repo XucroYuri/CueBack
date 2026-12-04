@@ -426,8 +426,18 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             if self.command == 'HEAD':
                 return
-            stream.seek(start)
             remaining = stop-start
+            # Large plain TCP responses can send directly from the verified handle.
+            if (remaining >= 4 * 1024**2 and type(self.connection) is socket.socket
+                    and hasattr(os, 'sendfile')):
+                self.wfile.flush()
+                try:
+                    if self.connection.sendfile(stream, offset=start, count=remaining) != remaining:
+                        self.close_connection = True
+                except OSError:
+                    self.close_connection = True
+                return
+            stream.seek(start)
             while remaining:
                 block = stream.read(min(remaining, 256*1024))
                 if not block:

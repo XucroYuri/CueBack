@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 from contextlib import closing, contextmanager
+from http.client import IncompleteRead
 from http.cookiejar import CookieJar
 import os
 from pathlib import Path
@@ -11,13 +12,15 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 import json
+from random import Random
+import socket
 import subprocess
 import sys
 import time
 import unittest
 from unittest.mock import patch
 
-from cueback import media
+from cueback import catalog, media
 from cueback.access import digest
 from cueback.server import Application, Server, byte_range
 
@@ -137,6 +140,76 @@ class ServerTests(LocalServerTest):
         saved = json.load(self.req('/api/favorites/clips'))
         self.assertEqual(saved['results'], [])
         self.assertEqual(saved['unavailable'], 1)
+
+    @unittest.skipUnless(hasattr(os, 'sendfile'), 'requires socket file transfer support')
+    def test_large_source_ranges_use_the_verified_open_file(self):
+        fixture = self.media.resolve() / 'large.mp4'
+        data = Random(82).randbytes(5 * 1024**2 + 91)
+        fixture.write_bytes(data)
+        store = self.app.catalog
+        library = store.add_library(str(self.media))['id']
+        with patch.object(catalog, '_duration_ms', return_value=1000):
+            store.scan(library)
+        clip = next(item for item in store.search('', [library], 10) if item['title'] == 'large')
+        route = f'/api/clips/{clip["id"]}/source'
+        with closing(self.req(route, 'HEAD')) as response:
+            tag = response.headers['ETag']
+
+        send = socket.socket.sendfile
+        calls = []
+
+        def record(connection, stream, *, offset, count):
+            self.assertEqual(Path(stream.name), fixture)
+            calls.append((offset, count))
+            return send(connection, stream, offset=offset, count=count)
+
+        suffix = 4 * 1024**2
+        cases = (
+            ('GET', {}, 0, len(data), False, True),
+            ('GET', {'Range': 'bytes=79-'}, 79, len(data), True, True),
+            ('GET', {'Range': f'bytes=-{suffix}', 'If-Range': tag}, len(data)-suffix, len(data), True, True),
+            ('GET', {'Range': 'bytes=7-26'}, 7, 27, True, False),
+            ('GET', {'Range': 'bytes=7-26', 'If-Range': '"old"'}, 0, len(data), False, True),
+            ('HEAD', {'Range': 'bytes=79-'}, 79, len(data), True, False),
+        )
+        with patch.object(socket.socket, 'sendfile', record):
+            for method, headers, start, stop, partial, direct in cases:
+                with self.subTest(method=method, headers=headers):
+                    calls.clear()
+                    with closing(self.req(route, method, headers=headers)) as response:
+                        self.assertEqual(response.status, 206 if partial else 200)
+                        self.assertEqual(response.headers['ETag'], tag)
+                        self.assertEqual(int(response.headers['Content-Length']), stop-start)
+                        self.assertEqual(response.headers.get('Content-Range'),
+                                         f'bytes {start}-{stop-1}/{len(data)}' if partial else None)
+                        self.assertEqual(response.read(), data[start:stop] if method == 'GET' else b'')
+                    self.assertEqual(calls, [(start, stop-start)] if direct else [])
+
+        def interrupt(connection, stream, *, offset, count):
+            self.assertEqual(send(connection, stream, offset=offset, count=128), 128)
+            raise OSError('fixture transfer interruption')
+
+        with patch.object(socket.socket, 'sendfile', interrupt), closing(self.req(route)) as response:
+            with self.assertRaises(IncompleteRead) as interrupted:
+                response.read()
+            self.assertEqual(interrupted.exception.partial, data[:128])
+
+        parked = fixture.with_name('opened-fixture.mp4')
+        self.assertEqual(fixture.resolve(strict=True), fixture)
+        self.assertEqual(parked.resolve(), parked)
+        self.assertFalse(parked.exists())
+
+        def replace_path(connection, stream, *, offset, count):
+            fixture.rename(parked)
+            fixture.write_bytes(b'another file')
+            return record(connection, stream, offset=offset, count=count)
+
+        with patch.object(socket.socket, 'sendfile', replace_path), closing(self.req(route)) as response:
+            self.assertEqual(response.read(), data)
+        with self.assertRaises(HTTPError) as stale:
+            self.req(route)
+        self.assertEqual(stale.exception.code, 404)
+        stale.exception.close()
 
     def test_continuation_retries_only_before_output(self):
         original = self.media / 'tail.mp4'
