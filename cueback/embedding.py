@@ -196,6 +196,8 @@ class _Encoder:
         self._fingerprint = fingerprint
         self._ffmpeg = ffmpeg
         self._ffprobe = ffprobe
+        # One verified track selection per encoder. The clip lock guards it.
+        self._stream_probe_cache: tuple[tuple[Path, str], tuple[int, int | None]] | None = None
         self._options = api.EmbeddingOptions(
             normalize=False, insert_special_tokens=True, output_size=_DIMENSION,
             input_overflow_strategy=api.InputOverflowStrategy.ERROR,
@@ -211,6 +213,7 @@ class _Encoder:
             if self._native is not None:
                 self._native.close()
                 self._native = None
+            self._stream_probe_cache = None
 
     def _engine(self) -> litert_lm.EmbeddingEngine:
         if self._native is None:
@@ -267,8 +270,14 @@ class _Encoder:
             try:
                 with pin_source(clip) as (pinned, process_options):
                     source_signature = _pinned_signature(process_options)
-                    video, audio = _streams(
-                        self._ffprobe, pinned['path'], **process_options)
+                    if expected_file_sig is not None and source_signature != expected_file_sig:
+                        raise FileNotFoundError('素材版本已改变。')
+                    probe_key = path, source_signature
+                    cached = self._stream_probe_cache if expected_file_sig is not None else None
+                    if cached is not None and cached[0] == probe_key:
+                        video, audio = cached[1]
+                    else:
+                        video, audio = _streams(self._ffprobe, pinned['path'], **process_options)
                     decode_args = [
                         '-nostdin', '-hide_banner', '-nostats', '-xerror',
                         '-max_alloc', _MAX_ALLOC, '-filter_threads', '1',
@@ -294,8 +303,12 @@ class _Encoder:
                             parts.extend((timestamp, self._api.Content.ImageBytes(image)))
                         if wav is not None:
                             parts.append(self._api.Content.AudioBytes(wav))
-                        return self._encode(parts)
+                        vector = self._encode(parts)
+                if expected_file_sig is not None:
+                    self._stream_probe_cache = probe_key, (video, audio)
+                return vector
             except (FileNotFoundError, PermissionError) as exc:
+                self._stream_probe_cache = None
                 raise EmbeddingError(f'素材在解码期间发生变化。{exc}') from exc
 
 

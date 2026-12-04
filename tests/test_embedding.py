@@ -279,6 +279,126 @@ class EncoderTests(unittest.TestCase):
                     self.assertEqual(before[before.index('-protocol_whitelist') + 1], 'file')
                     self.assertNotIn('-fd', before)
 
+    def test_stream_probe_is_reused_for_verified_catalog_windows_only(self):
+        with TemporaryDirectory() as folder:
+            first = Path(folder).resolve() / 'first.mkv'
+            second = Path(folder).resolve() / 'second.mkv'
+            first.write_bytes(b'first revision')
+            second.write_bytes(b'second film')
+            first_sig, second_sig = (file_signature(inspect_path(path)) for path in (first, second))
+            selections = [(3, 7)] * 5 + [(0, None)]
+            with patch.object(embedding, '_streams', side_effect=selections) as streams, \
+                 patch.object(embedding, '_frames', return_value=[('00:00 ', b'frame')]) as frames, \
+                 patch.object(embedding, '_audio', return_value=b'wav') as audio:
+                def stored(path, signature):
+                    return self.encoder._encode_clip_for_catalog(path, 0, 1000, expected_file_sig=signature)
+
+                self.assertEqual(stored(first, first_sig), stored(first, first_sig))
+                self.assertEqual(streams.call_count, 1)
+                self.encoder.encode_clip(first, 0, 1000)
+                self.encoder.encode_clip(first, 0, 1000)
+                self.assertEqual(streams.call_count, 3)
+                stored(first, first_sig)
+                self.assertEqual(streams.call_count, 3)
+                stored(second, second_sig)
+                stored(first, first_sig)
+                self.assertEqual(streams.call_count, 5)
+                first.write_bytes(b'first replacement revision')
+                changed_sig = file_signature(inspect_path(first))
+                self.assertNotEqual(first_sig, changed_sig)
+                stored(first, changed_sig)
+                self.assertEqual(streams.call_count, 6)
+                self.assertEqual([call.args[1] for call in frames.call_args_list], [3] * 7 + [0])
+                self.assertEqual([call.args[1] for call in audio.call_args_list], [7] * 7)
+                before = self.native.compute_embedding.call_count
+                with self.assertRaisesRegex(embedding.EmbeddingError, '解码期间发生变化'):
+                    stored(first, first_sig)
+                self.assertEqual(self.native.compute_embedding.call_count, before)
+                self.encoder.close()
+                self.assertIsNone(self.encoder._stream_probe_cache)
+
+    def test_probe_cache_never_commits_failed_or_inflight_revisions(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder).resolve() / 'changing.mkv'
+            path.write_bytes(b'original')
+            sig = file_signature(inspect_path(path))
+            with patch.object(embedding, '_streams', side_effect=[embedding.EmbeddingError('probe failed'), (0, None)]) as streams, \
+                 patch.object(embedding, '_frames', return_value=[('00:00 ', b'frame')]):
+                with self.assertRaisesRegex(embedding.EmbeddingError, 'probe failed'):
+                    self.encoder._encode_clip_for_catalog(path, 0, 1000, expected_file_sig=sig)
+                self.assertIsNone(self.encoder._stream_probe_cache)
+                self.encoder._encode_clip_for_catalog(path, 0, 1000, expected_file_sig=sig)
+                self.encoder._encode_clip_for_catalog(path, 0, 1000, expected_file_sig=sig)
+                self.assertEqual(streams.call_count, 2)
+
+            # A revision that changes during probing cannot seed a new entry.
+            path.write_bytes(b'new revision')
+            sig = file_signature(inspect_path(path))
+
+            def change_during_probe(*args, **kwargs):
+                path.write_bytes(b'changed while probing')
+                return 0, None
+
+            with patch.object(embedding, '_streams', side_effect=change_during_probe), \
+                 patch.object(embedding, '_frames', return_value=[('00:00 ', b'frame')]):
+                before = self.native.compute_embedding.call_count
+                with self.assertRaisesRegex(embedding.EmbeddingError, '解码期间发生变化'):
+                    self.encoder._encode_clip_for_catalog(path, 0, 1000, expected_file_sig=sig)
+                self.assertEqual(self.native.compute_embedding.call_count, before)
+                self.assertIsNone(self.encoder._stream_probe_cache)
+
+            sig = file_signature(inspect_path(path))
+
+            def change_during_inference(**kwargs):
+                path.write_bytes(b'changed after decoding and before final verification')
+                return SimpleNamespace(embedding=[1.0] * 768)
+
+            with patch.object(embedding, '_streams', return_value=(0, None)), \
+                 patch.object(embedding, '_frames', return_value=[('00:00 ', b'frame')]), \
+                 patch.object(self.native, 'compute_embedding', side_effect=change_during_inference):
+                with self.assertRaisesRegex(embedding.EmbeddingError, '解码期间发生变化'):
+                    self.encoder._encode_clip_for_catalog(path, 0, 1000, expected_file_sig=sig)
+                self.assertIsNone(self.encoder._stream_probe_cache)
+
+    def test_different_paths_with_identical_file_identity_never_share_probe(self):
+        with TemporaryDirectory() as folder:
+            first = Path(folder).resolve() / 'first.mkv'
+            second = Path(folder).resolve() / 'hardlink.mkv'
+            first.write_bytes(b'hardlinked')
+            try:
+                os.link(first, second)
+            except OSError as exc:
+                self.skipTest(f'hard links unavailable: {exc}')
+            self.assertEqual(file_signature(inspect_path(first)), file_signature(inspect_path(second)))
+            with patch.object(embedding, '_streams', return_value=(0, None)) as streams, \
+                 patch.object(embedding, '_frames', return_value=[('00:00 ', b'frame')]):
+                for path in (first, second, second, first):
+                    self.encoder._encode_clip_for_catalog(path, 0, 1000, expected_file_sig=file_signature(inspect_path(path)))
+                self.assertEqual(streams.call_count, 3)
+
+    def test_catalog_rejects_a_change_before_its_first_handle_signature(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder).resolve() / 'film.mkv'
+            path.write_bytes(b'catalog revision')
+            signature = file_signature(inspect_path(path))
+            inspect_pinned = embedding._pinned_signature
+            first_read = True
+
+            def change_before_read(options):
+                nonlocal first_read
+                if first_read:
+                    path.write_bytes(b'bytes changed after the initial pin check')
+                    first_read = False
+                return inspect_pinned(options)
+
+            with patch.object(embedding, '_pinned_signature', side_effect=change_before_read), \
+                 patch.object(embedding, '_streams', return_value=(0, None)) as probe, \
+                 patch.object(embedding, '_frames', return_value=[('00:00 ', b'frame')]):
+                with self.assertRaisesRegex(embedding.EmbeddingError, '解码期间发生变化'):
+                    self.encoder._encode_clip_for_catalog(path, 0, 1000, expected_file_sig=signature)
+                probe.assert_not_called()
+                self.native.compute_embedding.assert_not_called()
+
     def test_catalog_method_checks_the_expected_file_signature(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / 'video.mkv'
