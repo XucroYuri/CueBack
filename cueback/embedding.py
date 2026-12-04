@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import hashlib
 import io
 import json
@@ -75,9 +76,9 @@ def _run(command: list[str], action: str, output_limit: int,
 
             assert process.stdout is not None and process.stderr is not None
             diagnostic_limit = 256 * 1024
-            stdout = readers.submit(read, process.stdout, output_limit)
-            stderr = readers.submit(read, process.stderr, diagnostic_limit)
             try:
+                stdout = readers.submit(read, process.stdout, output_limit)
+                stderr = readers.submit(read, process.stderr, diagnostic_limit)
                 code = process.wait(timeout=_MEDIA_TIMEOUT_SECONDS)
             except BaseException:
                 process.kill()
@@ -141,6 +142,14 @@ def _streams(ffprobe: str, source: Path | str, **process_options) -> tuple[int, 
 def _seconds(ms: int) -> str:
     whole, remainder = divmod(ms, 1000)
     return f'{whole}.{remainder:03d}'
+
+
+def _decode_command(ffmpeg: str, path: str, start_ms: int, log_level: str) -> list[str]:
+    return [ffmpeg, '-v', log_level, '-nostdin', '-hide_banner', '-nostats', '-xerror',
+            '-max_alloc', _MAX_ALLOC, '-filter_threads', '1',
+            '-max_streams', _MAX_STREAMS, '-threads', '1',
+            '-max_pixels', _MAX_DECODE_PIXELS, '-err_detect', 'explode',
+            *_source_options(path), '-ss', _seconds(start_ms), '-i', path]
 
 
 def _frames(command: list[str], stream: int, duration_ms: int,
@@ -278,22 +287,20 @@ class _Encoder:
                         video, audio = cached[1]
                     else:
                         video, audio = _streams(self._ffprobe, pinned['path'], **process_options)
-                    decode_args = [
-                        '-nostdin', '-hide_banner', '-nostats', '-xerror',
-                        '-max_alloc', _MAX_ALLOC, '-filter_threads', '1',
-                        '-max_streams', _MAX_STREAMS, '-threads', '1',
-                        '-max_pixels', _MAX_DECODE_PIXELS, '-err_detect', 'explode',
-                        *_source_options(pinned['path']), '-ss', _seconds(start_ms),
-                        '-i', str(pinned['path']),
-                    ]
-                    frames = _frames(
-                        [self._ffmpeg, '-v', 'info', *decode_args], video, duration_ms,
-                        **process_options)
-                    wav = None
-                    if audio is not None:
-                        wav = _audio(
-                            [self._ffmpeg, '-v', 'error', *decode_args], audio, duration_ms,
-                            **process_options)
+                    with ExitStack() as decoding:
+                        sound = None
+                        if audio is not None:
+                            # A second verified open gives the audio process its own seek position.
+                            audio_source, audio_options = decoding.enter_context(
+                                pin_source(dict(clip, file_sig=source_signature)))
+                            worker = decoding.enter_context(ThreadPoolExecutor(1))
+                            sound = worker.submit(
+                                _audio, _decode_command(self._ffmpeg, audio_source['path'], start_ms, 'error'),
+                                audio, duration_ms, **audio_options)
+                        frames = _frames(
+                            _decode_command(self._ffmpeg, pinned['path'], start_ms, 'info'),
+                            video, duration_ms, **process_options)
+                        wav = sound.result() if sound is not None else None
                     with self._inference_lock:
                         if (_pinned_signature(process_options) != source_signature
                                 or file_signature(inspect_path(path)) != source_signature):
