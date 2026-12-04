@@ -142,7 +142,9 @@ try {
   await waitFor("document.querySelector('.candidate .evidence')?.textContent.includes('等一趟列车')");
   await click('[data-view=libraries]');
   await click('#add-library');
+  await waitFor("document.querySelector('#library-dialog').open");
   await click('#path-mode');
+  await waitFor("!document.querySelector('#path-pane').hidden");
   await input('#library-path', manual);
   await waitFor("!document.querySelector('#library-submit').disabled");
   await click('#library-submit');
