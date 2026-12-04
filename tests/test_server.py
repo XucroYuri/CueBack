@@ -441,9 +441,40 @@ class TeamDirectoryTests(LocalServerTest):
             wait_status('error')
             with self.team_req('/api/libraries') as response:
                 self.assertNotIn('encoding_windows', json.load(response)['libraries'][0])
-        with self.team_req(f"/api/libraries/{library['id']}/scan", 'POST') as response:
+        route = f"/api/libraries/{library['id']}/scan"
+        with patch.object(self.app.executor, 'submit', side_effect=RuntimeError('executor rejected retry')):
+            self.forbidden(500, 'POST', route)
+        self.assertEqual(read_status(), 'error')
+        with self.team_req(route, 'POST') as response:
             self.assertEqual(response.status, 202)
         wait_status('ready')
+
+    def test_retry_does_not_run_a_task_whose_worker_failed_to_start(self):
+        library_id = self.app.catalog.add_library(str(self.child))['id']
+        route = f'/api/libraries/{library_id}/scan'
+        start = Thread.start
+        scan = self.app.catalog.scan
+        calls = []
+
+        def fail_indexer(thread):
+            if thread.name.startswith('cueback-index'):
+                raise RuntimeError('index worker could not start')
+            return start(thread)
+
+        def record_scan(scanned_library, **kwargs):
+            calls.append(scanned_library)
+            return scan(scanned_library, **kwargs)
+
+        with patch.object(self.app.catalog, 'scan', side_effect=record_scan):
+            with patch.object(Thread, 'start', fail_indexer):
+                self.forbidden(500, 'POST', route)
+            with self.team_req(route, 'POST') as response:
+                self.assertEqual(response.status, 202)
+            self.app.executor.submit(lambda: None).result(timeout=5)
+        self.assertEqual(calls, [library_id])
+        with self.team_req('/api/libraries') as response:
+            library, = json.load(response)['libraries']
+        self.assertEqual(library['status'], 'ready')
 
 
 class RangeTests(unittest.TestCase):
