@@ -742,65 +742,49 @@
     state.groups = [...groups.values()];
     state.clips = clips;
   }
-  async function search(query) {
-    query = query.trim();
-    if (state.locked || !state.libraries.length) return;
+  function search(query) { return loadResults({ query: query.trim() }); }
+  function showFavorites() { return loadResults({ favorites: true }); }
+  async function loadResults({ favorites = false, query }) {
+    if (state.locked || (favorites ? !state.caps || !state.favorites : !state.libraries.length)) return;
     rememberView();
     const previous = state.clip?.key;
     queryRequest?.abort();
     const controller = new AbortController();
     queryRequest = controller;
+    const { signal } = controller;
     const ticket = session;
-    state.favoritesView = false;
-    state.query = query;
-    renderLibraries();
-    state.stage = 'loading';
-    state.problem = '';
-    clearResults();
-    renderWorkspace();
-    const libraryIds = state.libraries.filter((lib) => !state.scope.size || state.scope.has(String(lib.id))).map((lib) => lib.id);
-    try {
-      const data = await api('/api/search', { method: 'POST', body: { query, library_ids: libraryIds, limit: 60 }, signal: controller.signal });
-      if (queryRequest !== controller || controller.signal.aborted || ticket !== session) return;
-      if (!Array.isArray(data?.results)) throw new Error('服务没有返回有效的检索结果。');
-      groupResults(data.results);
-      state.stage = 'results';
-      displayResults(previous, true);
-    } catch (error) {
-      if (controller.signal.aborted || ticket !== session) return;
-      state.stage = 'error';
-      state.problem = message(error);
-      renderWorkspace();
+    const current = () => queryRequest === controller && !signal.aborted && ticket === session;
+    state.favoritesView = favorites;
+    if (favorites) state.onlySaved = false;
+    else {
+      state.query = query;
+      renderLibraries();
     }
-  }
-  async function showFavorites() {
-    if (state.locked || !state.caps || !state.favorites) return;
-    rememberView();
-    const previous = state.clip?.key;
-    queryRequest?.abort();
-    const controller = new AbortController();
-    queryRequest = controller;
-    const ticket = session;
-    state.favoritesView = true;
-    state.onlySaved = false;
     state.stage = 'loading';
     state.problem = '';
     clearResults();
-    renderLibraries();
+    if (favorites) renderLibraries();
     renderWorkspace();
+
+    const options = { signal };
+    if (!favorites) {
+      const libraryIds = state.libraries.filter((lib) => !state.scope.size || state.scope.has(String(lib.id))).map((lib) => lib.id);
+      options.method = 'POST';
+      options.body = { query, library_ids: libraryIds, limit: 60 };
+    }
     try {
-      const data = await api('/api/favorites/clips', { signal: controller.signal });
-      if (queryRequest !== controller || controller.signal.aborted || ticket !== session) return;
-      if (!Array.isArray(data?.results) || !Number.isSafeInteger(data?.unavailable) || data.unavailable < 0) {
-        throw new Error('服务没有返回有效的收藏列表。');
+      const data = await api(favorites ? '/api/favorites/clips' : '/api/search', options);
+      if (!current()) return;
+      if (!Array.isArray(data?.results) || (favorites && (!Number.isSafeInteger(data.unavailable) || data.unavailable < 0))) {
+        throw new Error(favorites ? '服务没有返回有效的收藏列表。' : '服务没有返回有效的检索结果。');
       }
-      state.unavailableFavorites = data.unavailable;
+      if (favorites) state.unavailableFavorites = data.unavailable;
       groupResults(data.results);
       state.stage = 'results';
       displayResults(previous, true);
-      if (narrow.matches) goPanel('results');
+      if (favorites && narrow.matches) goPanel('results');
     } catch (error) {
-      if (controller.signal.aborted || ticket !== session) return;
+      if (!current()) return;
       state.stage = 'error';
       state.problem = message(error);
       renderWorkspace();

@@ -75,6 +75,24 @@ async function click(selector) {
   await call('Input.dispatchMouseEvent',{type:'mousePressed',x,y,button:'left',clickCount:1});
   await call('Input.dispatchMouseEvent',{type:'mouseReleased',x,y,button:'left',clickCount:1});
 }
+async function holdResultRequest(path) {
+  await js(`(() => {
+    const fetch = window.fetch;
+    window.fetch = (url, options) => {
+      if (url !== ${JSON.stringify(path)}) return fetch(url, options);
+      window.fetch = fetch;
+      return new Promise(resolve => { window.heldResult = {resolve, signal: options.signal}; });
+    };
+  })()`);
+}
+async function deliverSupersededResult(status, body) {
+  assert.ok(await js('window.heldResult.signal.aborted'));
+  await js(`(() => {
+    window.heldResult.resolve(new Response(JSON.stringify(${JSON.stringify(body)}), {status: ${status}}));
+    delete window.heldResult;
+    return new Promise(resolve => setTimeout(resolve, 0));
+  })()`);
+}
 async function shutdown(process) {
   if (!process || process.exitCode!==null || process.signalCode!==null) return;
   const done = new Promise(resolve => process.once('exit', resolve));
@@ -205,6 +223,27 @@ try {
   await waitFor("document.querySelectorAll('.candidate').length === 1 && document.querySelector('#hit-list [aria-current=true]')");
   assert.equal(await js("document.querySelector('#hit-list [aria-current=true]').dataset.clip"), manualId);
   assert.equal(await js("document.getElementById('clock').textContent"), manualStart);
+
+  const browse = "document.getElementById('query').value='';document.getElementById('search-form').requestSubmit()";
+  const openFavorites = "document.getElementById('all-favorites').click()";
+  await holdResultRequest('/api/search');
+  await js(browse);
+  await waitFor('Boolean(window.heldResult)');
+  await js(openFavorites);
+  await waitFor("document.querySelector('#hit-list [aria-current=true]')");
+  await deliverSupersededResult(200, {results: []});
+  assert.equal(await js("document.querySelector('#hit-list [aria-current=true]')?.dataset.clip"), manualId);
+  assert.equal(await js("document.getElementById('all-favorites').getAttribute('aria-pressed')"), 'true');
+
+  await holdResultRequest('/api/favorites/clips');
+  await js(openFavorites);
+  await waitFor('Boolean(window.heldResult)');
+  await js(browse);
+  await waitFor(`document.querySelectorAll('.candidate').length === ${count}`);
+  await deliverSupersededResult(401, {error: 'expired response from the previous request'});
+  assert.equal(await js("document.querySelectorAll('.candidate').length"), count);
+  assert.equal(await js("document.getElementById('all-favorites').getAttribute('aria-pressed')"), 'false');
+
   await call('Emulation.setDeviceMetricsOverride',{width:375,height:820,deviceScaleFactor:1,mobile:true});
   assert.ok(await js('document.documentElement.scrollWidth <= 375'));
   // Only mutate the generated fixture inside this test's private temporary root.
@@ -217,7 +256,7 @@ try {
     try { await call('Browser.close'); } catch {}
     await shutdown(chrome);
     // Chrome can leave child processes briefly writing into its private profile.
-    if (process.platform !== 'win32' && Number.isInteger(chrome.pid) && chrome.pid > 1) {
+    if (process.platform === 'linux' && Number.isInteger(chrome.pid) && chrome.pid > 1) {
       try { process.kill(-chrome.pid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
     }
   }
