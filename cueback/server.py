@@ -484,7 +484,8 @@ class Handler(BaseHTTPRequestHandler):
         return user
 
     def allowed_libraries(self, user, *, details=False):
-        libraries = [row for row in self.app.catalog.libraries(details=details) if user.allows(row['id'])]
+        allows = None if user.fixed('*') else user.allows
+        libraries = self.app.catalog.libraries(details=details, allows=allows)
         if self.app.access.config:
             directories = self.app.directories
             roots = directories.roots()

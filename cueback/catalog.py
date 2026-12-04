@@ -1020,13 +1020,18 @@ class Catalog:
                        (library_id, str(root), root.name or str(root), _root_key(info)))
             return dict(db.execute(_LIBRARY + " WHERE l.id=?", (library_id,)).fetchone())
 
-    def libraries(self, *, details=True) -> list[dict]:
+    def libraries(self, *, details=True, allows=None) -> list[dict]:
+        """List registered libraries, applying an optional ID predicate before counts."""
+        query = _LIBRARY if details else 'SELECT l.id,l.path FROM libraries l'
         with closing(self._connect()) as db:
-            if not details:
-                # Authorization only needs the registered scope. Search and resolve
-                # each verify the selected library and files in their own snapshot.
-                return [dict(row) for row in db.execute('SELECT id,path FROM libraries')]
-            rows = [dict(row) for row in db.execute(_LIBRARY + " ORDER BY l.name,l.path")]
+            if allows is not None:
+                db.create_function('allowed_library', 1, allows, deterministic=True)
+                query += ' WHERE allowed_library(l.id)'
+            if details:
+                query += ' ORDER BY l.name,l.path'
+            rows = [dict(row) for row in db.execute(query)]
+        if not details:
+            return rows
         for row in rows:
             if _root_info(Path(row["path"])) is None:
                 row["status"] = "offline"

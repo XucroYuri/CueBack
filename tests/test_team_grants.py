@@ -13,6 +13,7 @@ from threading import Barrier, Thread
 import unittest
 from unittest.mock import patch
 
+from cueback import catalog
 from cueback.access import Access, digest
 from cueback.server import Application, Server
 
@@ -131,6 +132,50 @@ class TeamGrantsTests(unittest.TestCase):
         self.assertEqual(self.visible(actor='maintainer'), {self.library, self.other})
         self.assertEqual(self.visible(actor='fixed'), {self.library})
         self.assertEqual((self.config.read_bytes(), self.config.stat().st_mtime_ns), before)
+
+    def test_library_listing_counts_and_inspects_only_granted_ids(self):
+        for library, folder, duration in ((self.library, self.first, 1_000), (self.other, self.second, 24_000)):
+            (folder / 'movie.mp4').write_bytes(b'indexed media')
+            with patch.object(catalog, '_duration_ms', return_value=duration):
+                self.app.catalog.scan(library)
+        self.save(['viewer', 'maintainer'])
+        first = {'id': self.library, 'name': 'first', 'status': 'ready', 'asset_count': 1, 'clip_count': 1}
+        second = {'id': self.other, 'name': 'second', 'status': 'ready', 'asset_count': 1, 'clip_count': 2}
+        paths = {self.library: self.first, self.other: self.second}
+
+        for actor, expected in (('fixed', [first]), ('viewer', [first]), ('maintainer', [first, second]),
+                                ('legacy', []), ('wildcard', [first, second])):
+            with self.subTest(actor=actor), patch.object(catalog, '_root_info', wraps=catalog._root_info) as inspected:
+                self.assertEqual(self.api('/api/libraries', actor=actor), {'libraries': expected})
+                self.assertEqual([call.args[0] for call in inspected.call_args_list],
+                                 [paths[row['id']] for row in expected])
+
+        connect = self.app.catalog._connect
+
+        def viewer_progress_ticks():
+            steps = 0
+
+            def progress():
+                nonlocal steps
+                steps += 1
+                return 0
+
+            def counted_connection():
+                db = connect()
+                db.set_progress_handler(progress, 32)
+                return db
+
+            with patch.object(self.app.catalog, '_connect', side_effect=counted_connection):
+                self.assertEqual(self.api('/api/libraries', actor='viewer'), {'libraries': [first]})
+            return steps
+
+        before = viewer_progress_ticks()
+        self.assertGreater(before, 0)
+        (self.second / 'more.mp4').write_bytes(b'additional private media')
+        with patch.object(catalog, '_duration_ms', return_value=2_400_000):
+            self.app.catalog.scan(self.other)
+        # Allow one sampling interval for B-tree and planner bookkeeping.
+        self.assertLessEqual(viewer_progress_ticks(), before + 1)
 
     def test_malformed_updates_reject_whole_batch(self):
         page = self.save(['viewer'])
