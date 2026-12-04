@@ -1,11 +1,16 @@
 """Generated contracts for release packaging, media identity, and scan intervals."""
+from http.cookiejar import CookieJar
 import hashlib
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from urllib.parse import urlencode
+from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 try:
     from hypothesis import example, given, settings, strategies as st
@@ -15,8 +20,9 @@ except ImportError as exc:
     raise unittest.SkipTest('install requirements-properties.txt to run the property suite') from exc
 
 from cueback import catalog, embedding
+from cueback.catalog import Catalog
 from cueback.media import file_signature, inspect_handle, inspect_path, pin_source
-from cueback.server import byte_range
+from cueback.server import Application, Server, byte_range
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -167,3 +173,62 @@ class RankingContracts(unittest.TestCase):
         self.assertTrue(catalog._overlaps(5, 15, ((0, 10),)))
         self.assertTrue(catalog._overlaps(10, 20, ((5, 15),)))
         self.assertFalse(catalog._overlaps(10, 20, ((0, 10),)))
+
+    def test_preview_preroll_is_at_most_three_seconds(self):
+        start = z3.Int('start')
+        play = z3.If(start >= 3000, start - 3000, 0)
+        bounds = z3.Solver()
+        bounds.add(start >= 0, z3.Or(play < 0, play > start, start - play > 3000))
+        self.assertEqual(bounds.check(), z3.unsat)
+        shorter = z3.Solver()
+        shorter.add(start >= 0, start - play < 3000)
+        self.assertEqual(shorter.check(), z3.sat)
+        row = {'kind': 'window', 'start_ms': 1000, 'end_ms': 2000, 'duration_ms': 5000,
+               'id': 'clip', 'library_id': 'library', 'asset_id': 'asset',
+               'revision': 'revision', 'title': 'title', 'evidence': 'window'}
+        self.assertEqual(catalog._result(row)['play_start_ms'], 0)
+
+
+class SearchScopeContracts(unittest.TestCase):
+    def test_catalog_does_not_encode_before_any_vector_exists(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            media = root / 'media'
+            media.mkdir()
+            (media / 'scene.mp4').write_bytes(b'not a decoded movie')
+            library = Catalog(root / 'data')
+            library_id = library.add_library(str(media))['id']
+            with patch('cueback.catalog._duration_ms', return_value=1000):
+                self.assertEqual(library.scan(library_id)['asset_count'], 1)
+            encoder = Mock(fingerprint='no-vectors')
+            hits = library.search('scene', [library_id], 5, encoder)
+            encoder.encode_query.assert_not_called()
+            self.assertTrue(hits)
+
+    def test_empty_library_list_means_none_in_catalog_and_all_over_http(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            media = root / 'media'
+            media.mkdir()
+            app = Application(root / 'data')
+            library_id = app.catalog.add_library(str(media))['id']
+            server = Server(('127.0.0.1', 0), app)
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                client = build_opener(HTTPCookieProcessor(CookieJar()))
+                client.open(server.public_url + '/launch?' + urlencode({'ticket': app.access.ticket}))
+                with patch.object(app.catalog, 'search', return_value=[]) as search:
+                    request = Request(server.public_url + '/api/search',
+                                      data=json.dumps({'query': '蓝色', 'library_ids': []}).encode(),
+                                      headers={'Content-Type': 'application/json'})
+                    self.assertEqual(client.open(request, timeout=5).status, 200)
+                self.assertEqual(search.call_args.args[1], [library_id])
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
+                app.close()
+            encoder = Mock(fingerprint='unused')
+            self.assertEqual(Catalog(root / 'data').search('蓝色', [], 5, encoder), [])
+            encoder.encode_query.assert_not_called()
