@@ -2,7 +2,9 @@
 from http.cookiejar import CookieJar
 import hashlib
 import json
+import math
 import os
+import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -273,3 +275,55 @@ class LexicalScoreContracts(unittest.TestCase):
             hits = library.search('   ', [library_id], 5, encoder)
             encoder.encode_query.assert_not_called()
             self.assertEqual([hit['kind'] for hit in hits], ['window'])
+
+
+def _candidate(**values):
+    values.setdefault('library_id', 'library')
+    values.setdefault('revision', 'revision')
+    values.setdefault('title', 'title')
+    values.setdefault('duration_ms', 60_000)
+    values.setdefault('evidence', 'window')
+    values.setdefault('kind', 'window')
+    values.setdefault('lex', 0)
+    values.setdefault('similarity', 1)
+    return values
+
+
+class ResultBoundContracts(unittest.TestCase):
+    def test_clamped_cosine_stays_inside_the_unit_interval(self):
+        dot = z3.Real('dot')
+        clamped = z3.If(dot > 1, z3.RealVal(1), z3.If(dot < -1, z3.RealVal(-1), dot))
+        outside = z3.Solver()
+        outside.add(z3.Or(clamped < -1, clamped > 1))
+        self.assertEqual(outside.check(), z3.unsat)
+
+    def test_float32_rounding_can_exceed_one_before_clamping(self):
+        value = 1 / 20_000
+        stored = struct.unpack('<2f', struct.pack('<2f', value, math.sqrt(1 - value * value)))
+        raw = math.fsum(item * item for item in stored)
+        self.assertGreater(raw, 1.0)
+        self.assertEqual(min(1.0, max(-1.0, raw)), 1.0)
+
+    def test_overlap_removal_keeps_a_later_lower_ranked_window(self):
+        rows = [
+            _candidate(id='high', asset_id='film', start_ms=0, end_ms=10_000),
+            _candidate(id='middle', asset_id='film', start_ms=5_000, end_ms=15_000),
+            _candidate(id='later', asset_id='film', start_ms=20_000, end_ms=30_000),
+        ]
+        with patch('cueback.catalog._current_path', return_value=Path('scene.mp4')):
+            selected = catalog._select_results(rows, '', 2)
+        self.assertEqual([row['id'] for row in selected], ['high', 'later'])
+
+    @given(limit=st.integers(1, 5),
+           starts=st.lists(st.integers(0, 40_000), min_size=1, max_size=8),
+           widths=st.lists(st.integers(1, 16_000), min_size=1, max_size=8))
+    def test_selected_count_and_remaining_windows_obey_the_overlap_rule(self, limit, starts, widths):
+        count = min(len(starts), len(widths))
+        rows = [_candidate(id=f'clip-{index}', asset_id='film', start_ms=starts[index],
+                           end_ms=starts[index] + widths[index]) for index in range(count)]
+        with patch('cueback.catalog._current_path', return_value=Path('scene.mp4')):
+            selected = catalog._select_results(rows, '', limit)
+        self.assertLessEqual(len(selected), limit)
+        ranges = [(row['start_ms'], row['end_ms']) for row in selected]
+        for index, (start, end) in enumerate(ranges):
+            self.assertFalse(catalog._overlaps(start, end, ranges[:index]))
