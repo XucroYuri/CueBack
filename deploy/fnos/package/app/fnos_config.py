@@ -213,6 +213,12 @@ class GrantRequired(ValueError):
     pass
 
 
+def path_error(message, error):
+    if isinstance(error, PermissionError) or getattr(error, 'errno', None) == errno.EROFS:
+        return GrantRequired(message)
+    return ValueError(message)
+
+
 def checked_path(path, label, var, check_files):
     # Deferred installation checks path syntax and overlap without following the path.
     lexical = Path(os.path.normpath(path))
@@ -223,15 +229,14 @@ def checked_path(path, label, var, check_files):
     package_var = os.environ.get('TRIM_PKGVAR', '')
     if package_var.startswith('/'):
         grants.append(Path(package_var))  # fnOS also exposes the package directory through a symlink.
-    resolved_grants = [grant.resolve() for grant in grants]
-    if any(lexical.is_relative_to(grant) for grant in (*grants, *resolved_grants)):
+    if any(lexical.is_relative_to(grant) or lexical.is_relative_to(grant.resolve()) for grant in grants):
         resolved = path.resolve()
-        if any(resolved.is_relative_to(grant) for grant in resolved_grants):
+        if any(resolved.is_relative_to(grant.resolve()) for grant in grants):
             return resolved
     raise GrantRequired(f'{label}未获授权。请在应用设置 → 授权目录添加对应目录，再检查配置。')
 
 
-def settings_args(etc, var, *, stage=None, check_files=True, probe=False):
+def settings_args(etc, var, *, stage=None, check_files=True, probe=False, extra_root=''):
     def config(name):
         return stage / name if stage and (stage / name).is_file() else etc / name
 
@@ -246,6 +251,8 @@ def settings_args(etc, var, *, stage=None, check_files=True, probe=False):
     fresh = stage is not None and all((stage / name).is_file() for name in CONFIGS)
     team = config('team.json')
     roots = Access(team).settings().get('roots', [])
+    if extra_root and extra_root not in roots:
+        roots.append(extra_root)
     data = absolute_path(settings['data_dir'], '数据目录') if settings['data_dir'] else var / 'data'
     data = checked_path(data, '数据目录', var, check_files)
     if fresh:
@@ -264,7 +271,7 @@ def settings_args(etc, var, *, stage=None, check_files=True, probe=False):
                     if not os.access(root, os.X_OK):
                         raise PermissionError()
             except OSError as exc:
-                raise ValueError(f'媒体根目录不可用：{root}。请检查挂载、符号链接及 cueback_team 的读取和遍历权限。') from exc
+                raise path_error(f'媒体根目录不可用：{root}。请检查挂载、符号链接及 cueback_team 的读取和遍历权限。', exc) from exc
     if check_files:
         try:
             # The service creates its private default on first start. Installation
@@ -275,7 +282,7 @@ def settings_args(etc, var, *, stage=None, check_files=True, probe=False):
             if fresh and any(os.path.lexists(data / name) for name in SERVICE_DATA):
                 raise ValueError('数据目录已有 CueBack 数据。请恢复原配置、升级已有应用，或选择新的数据目录。')
         except OSError as exc:
-            raise ValueError(f'数据目录不可写：{data}。请先创建目录，并授予 cueback_team 读写权限。') from exc
+            raise path_error(f'数据目录不可写：{data}。请先创建目录，并授予 cueback_team 读写权限。', exc) from exc
     args = ['serve', '--team-config', str(team), '--data-dir', str(data), '--host', str(host), '--port', str(port)]
     if settings['public_url']:
         args += ['--public-url', settings['public_url']]
@@ -286,14 +293,14 @@ def settings_args(etc, var, *, stage=None, check_files=True, probe=False):
         if model.suffix.lower() != '.litertlm':
             raise ValueError('模型应指向可读取的 EmbeddingGemma 2 .litertlm 普通文件。')
         if check_files:
-            checked_path(model, '模型目录', var, True)
+            model = checked_path(model, '模型目录', var, True)
             try:
                 if not model.is_file():
                     raise FileNotFoundError()
                 with model.open('rb'):
                     pass
             except OSError as exc:
-                raise ValueError(f'模型文件不可读：{model}。请检查模型路径并授权其所在目录。') from exc
+                raise path_error(f'模型文件不可读：{model}。请检查模型路径并授权其所在目录。', exc) from exc
             if fresh:
                 check_model(model, var)
         args += ['--model', str(model)]
@@ -305,14 +312,14 @@ def settings_args(etc, var, *, stage=None, check_files=True, probe=False):
         cert = absolute_path(settings['tls_cert'], 'TLS 证书')
         key = absolute_path(settings['tls_key'], 'TLS 私钥')
         if check_files:
-            checked_path(cert, '证书目录', var, True)
-            checked_path(key, '私钥目录', var, True)
+            cert = checked_path(cert, '证书目录', var, True)
+            key = checked_path(key, '私钥目录', var, True)
             try:
                 if not (cert.is_file() and key.is_file()):
                     raise FileNotFoundError()
                 ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key, password='')
             except (OSError, ValueError) as exc:
-                raise ValueError('TLS 证书或私钥不可用，请检查授权及 PEM 格式，并使用匹配的无口令私钥。') from exc
+                raise path_error('TLS 证书或私钥不可用，请检查授权及 PEM 格式，并使用匹配的无口令私钥。', exc) from exc
         args += ['--cert', str(cert), '--key', str(key)]
     if probe:
         probe_listener(host, port, local_only=fresh and settings['allow_insecure_lan'])
@@ -372,10 +379,10 @@ def publish(etc, stage):
     stage.rmdir()
 
 
-def finish_pending(etc, var):
+def finish_pending(etc, var, *, extra_root=''):
     stage = pending_stage(etc)
     if stage is not None:
-        _, entry = settings_args(etc, var, stage=stage, probe=True)
+        _, entry = settings_args(etc, var, stage=stage, probe=True, extra_root=extra_root)
         publish(etc, stage)
         print(f'配置已生效。服务启动后的入口为 {entry}')
         return entry
@@ -387,14 +394,10 @@ def add_media_root(etc, var, value):
     team = etc / 'team.json'
     config = json.loads(team.read_text(encoding='utf-8'))
     roots = config.setdefault('roots', [])
-    if root in roots:
-        return
-    roots.append(root)
-    with tempfile.TemporaryDirectory(dir=etc) as folder:
-        stage = Path(folder)
-        json_write(stage / 'team.json', config)
-        settings_args(etc, var, stage=stage)
-        (stage / 'team.json').replace(team)
+    if root not in roots:
+        settings_args(etc, var, extra_root=root)
+        roots.append(root)
+        json_write(team, config)
 
 
 def wizard_admin():

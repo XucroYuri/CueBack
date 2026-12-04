@@ -1,5 +1,6 @@
 """Lifecycle adapter for the native CueBack team package on fnOS."""
 
+from contextlib import chdir
 import fcntl
 import json
 import os
@@ -33,7 +34,7 @@ def wait_for_grant(state):
             with client:
                 try:
                     client.sendall(WAITING.encode())
-                except BrokenPipeError:
+                except (BrokenPipeError, ConnectionResetError):
                     pass
 
 
@@ -75,38 +76,40 @@ class Service:
         try:
             command = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
             if process_birth(pid) == birth and command[:len(self.prefix)] == list(map(os.fsencode, self.prefix)):
-                if ready is True:
-                    return fd, 'waiting' if command[len(self.prefix)] == b'wait-grant' else 'serving'
-                return fd, None
+                if ready == 'waiting' and command[len(self.prefix)] == b'wait-grant':
+                    return fd, 'waiting'
+                return fd, 'serving' if ready is True and command[len(self.prefix)] == b'serve' else None
         except (FileNotFoundError, ProcessLookupError, PermissionError):
             pass
         os.close(fd)
         return None, False
 
     def mode(self):
-        fd, ready = self.instance()
+        fd, mode = self.instance()
         if fd is None:
             return None
         try:
             poll = select.poll()
             poll.register(fd, select.POLLIN)
-            return ready if not poll.poll(0) else None
+            if poll.poll(0):
+                return None
+            if mode == 'waiting':
+                with chdir(self.state), socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(2)
+                    client.connect(WAIT_SOCKET)
+                    with client.makefile('rb') as reply:
+                        expected = WAITING.encode()
+                        if reply.read(len(expected) + 1) != expected:
+                            return None
+            return mode
+        except OSError:
+            return None
         finally:
             os.close(fd)
 
     def status(self):
         mode = self.mode()
         if mode == 'waiting':
-            try:
-                os.chdir(self.state)
-                with socket.socket(socket.AF_UNIX) as client:
-                    client.settimeout(2)
-                    client.connect(WAIT_SOCKET)
-                    with client.makefile('rb') as reply:
-                        if reply.read(len(WAITING.encode()) + 1) != WAITING.encode():
-                            return 3
-            except OSError:
-                return 3
             print(WAITING)
         return 0 if mode else 3
 
@@ -140,13 +143,14 @@ class Service:
             birth = process_birth(child.pid)
             json_write(self.record, [child.pid, birth, False])
             deadline = time.monotonic() + 55
+            waiting = args[0] == 'wait-grant'
             with self.log.open('rb') as log:
                 while time.monotonic() < deadline and child.poll() is None:
                     line = log.readline()
-                    ready = (line == (WAITING + '\n').encode() if args[0] == 'wait-grant'
+                    ready = (line == (WAITING + '\n').encode() if waiting
                              else line.startswith(b'{"url":') and line.endswith(b'\n'))
                     if ready:
-                        json_write(self.record, [child.pid, birth, True])
+                        json_write(self.record, [child.pid, birth, 'waiting' if waiting else True])
                         return
                     if not line:
                         time.sleep(0.1)
@@ -165,8 +169,9 @@ class Service:
 
 def check_or_start(command, service, etc, var):
     mode = service.mode()
+    root = os.environ.get('wizard_add_media_root', '') if command == 'check' else ''
     try:
-        finish_pending(etc, var)
+        entry = finish_pending(etc, var, extra_root=root)
     except GrantRequired as error:
         stage = pending_stage(etc)
         if command != 'start' or stage is None or not (stage / 'deferred').is_file():
@@ -177,13 +182,15 @@ def check_or_start(command, service, etc, var):
         return
 
     start = mode == 'waiting' or (command == 'start' and mode != 'serving')
+    if entry is not None and not start and not root:
+        return
     try:
         args, entry = settings_args(etc, var, probe=start)
     except GrantRequired:
         if mode == 'serving':
             service.stop()
         raise
-    if command == 'check' and (root := os.environ.get('wizard_add_media_root')):
+    if root:
         add_media_root(etc, var, root)
     if start:
         service.start(args)

@@ -6,7 +6,7 @@
 
 ## 从团队试用到商店版本
 
-建议首发 x86_64 原生 FPK，沿用包名 `cueback-team` 和现有数据布局。Docker 继续用于其他部署环境。小版本可以直接申报，关键在于提交内容、签名和真机验收。官方允许只提交一个平台。`0.1.3` 是当前飞牛安装包版本，服务端仍报告 `0.1.2`。锁定拟发布的源码提交后，测试与提交使用同一份最终签名包及其 SHA-256。[上架流程](https://developer.fnnas.com/docs/quick-started/publish-application/) · [飞牛原生包](fnos.md)
+建议首发 x86_64 原生 FPK，沿用包名 `cueback-team` 和现有数据布局。Docker 继续用于其他部署环境。小版本可以直接申报，关键在于提交内容、签名和真机验收。官方允许只提交一个平台。`0.1.4` 是当前飞牛安装包版本，服务端仍报告 `0.1.2`。锁定拟发布的源码提交后，测试与提交使用同一份最终签名包及其 SHA-256。[上架流程](https://developer.fnnas.com/docs/quick-started/publish-application/) · [飞牛原生包](fnos.md)
 
 1. **开发者身份与签名。** 提交平台账号申请并完成激活。维护者在受控环境生成私钥和 CSR，只把 CSR 上传开发者中心，下载开发者证书。由本人的有效证书签名。现有构建脚本支持 `--sign` 使用已导入证书，也支持 `--key` 和 `--cert` 指定文件。正式包与本地调试包分目录归档，记录对应提交、架构、包版本与校验和。[官方签名流程](https://developer.fnnas.com/docs/quick-started/app-signing/) · [构建脚本](../scripts/build-fnos.py)
 2. **测试最终签名包。** 在拟支持的硬件和 fnOS 版本上，从应用中心验收全新安装、无目录授权时的自动启动、授权后第一次登录、索引和预览、撤权、升级保留账号和数据、卸载。单独测模型缺失、错误及内存不足。当前无签名包的回调测试只能作为开发验证。用原创或已获授权的小样片记录完整流程，保留测试系统版本、硬件、截图、问题与结果。[官方测试要求](https://developer.fnnas.com/docs/quick-started/publish-application/)

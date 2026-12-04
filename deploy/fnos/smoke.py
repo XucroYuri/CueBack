@@ -232,12 +232,18 @@ def container_check():
         assert '等待目录授权' in run('main', 'start')
         assert '团队服务尚未启动' in run('main', 'status')
         record = var / 'control/service.json'
-        waiter = json.loads(record.read_bytes())[0]
+        waiter, _, mode = json.loads(record.read_bytes())
+        assert mode == 'waiting'
         assert b'wait-grant' in Path(f'/proc/{waiter}/cmdline').read_bytes().split(b'\0')
         assert '等待目录授权' in run('main', 'start') and json.loads(record.read_bytes())[0] == waiter
         with socket.socket() as probe:
             assert probe.connect_ex((connect_host, port)) != 0
         assert not (etc / 'team.json').exists() and not (var / 'data').exists()
+        # A PID on its own cannot attest to a working wait process. Retry repairs a lost socket.
+        (var / 'control/waiting.sock').unlink()
+        run('main', 'status', status=3)
+        run('main', 'start')
+        assert '团队服务尚未启动' in run('main', 'status') and json.loads(record.read_bytes())[0] != waiter
         run('main', 'stop')
         run('main', 'status', status=3)
         assert (staged / 'team.json').read_bytes() == saved_team
@@ -246,7 +252,10 @@ def container_check():
         env['TRIM_DATA_ACCESSIBLE_PATHS'] = str(root)
         run('main', 'start', status=1, message='媒体根目录不可用')
         assert '等待目录授权' in run('main', 'status')
-        root.mkdir()
+        root.mkdir(mode=0)
+        assert '等待目录授权' in run('main', 'start')
+        run('config_callback', status=1, message='读取和遍历权限')
+        root.chmod(0o700)
         run('main', 'start')
         assert (etc / 'team.json').read_bytes() == saved_team and not staged.exists()
         _, session = login(login_fields)
@@ -413,6 +422,8 @@ def container_check():
             assert probe.connect_ex((connect_host, port)) != 0
         assert not server.exists() and not team_path.exists() and not list(data.iterdir())
         env['TRIM_DATA_ACCESSIBLE_PATHS'] = authorized
+        run('config_callback', wizard_add_media_root='/work/not-granted', status=1, message='未获授权')
+        assert staged.is_dir() and not server.exists() and not team_path.exists()
         # A concurrently restored server file must survive publication of the pair.
         server.write_bytes(b'preserve my restored configuration')
         # Simulate interruption after the first link. A failing publication cleans up only its own link.
