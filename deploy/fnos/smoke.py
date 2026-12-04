@@ -162,7 +162,7 @@ def container_check():
         run('install_init')
         run('install_callback', wizard_network_mode='unrecognized')
         assert (partial / 'team.json').read_bytes() == team_bytes
-        assert json.loads((partial / 'server.json').read_bytes()) == config
+        assert json.loads((partial / 'server.json').read_bytes()) == config | {'separate_query_model': False}
         partial, _ = app_dirs('restore-server')
         server_bytes = b'\n' + original[server]
         (partial / 'server.json').write_bytes(server_bytes)
@@ -362,9 +362,18 @@ def container_check():
         run('main', 'stop')
         run('main', 'status', status=3)
         assert (data / 'catalog.sqlite3').is_file()
+        write(server, direct | {'separate_query_model': True})
+        if not model.is_file():
+            run('config_callback', status=1, message='独立查询模型需要配置 model')
+            write(server, direct)
         run('main', 'start')
         assert request('/api/libraries')[1]['libraries'][0]['id'] == library_id
-        assert request('/api/capabilities')[1]['model_fingerprint'] == caps['model_fingerprint']
+        updated_caps = request('/api/capabilities')[1]
+        assert updated_caps['model_fingerprint'] == caps['model_fingerprint']
+        assert updated_caps['query_model_mode'] == ('separate' if model.is_file() else 'none')
+        if model.is_file():
+            restart_results = request('/api/search', {'query': query, 'library_ids': [library_id]})[1]['results']
+            assert restart_results[0]['id'] == result['id']
         assert request('/api/libraries', headers=reader)[1]['libraries'][0]['id'] == library_id
         current = request(members_url)[1]
         request(members_url, {'revision': current['revision'], 'granted': []})

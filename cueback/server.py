@@ -16,14 +16,14 @@ import mimetypes
 from pathlib import Path
 import re
 import sqlite3
-from threading import BoundedSemaphore, Lock
+from threading import BoundedSemaphore, Condition, Lock
 import sys
 import time
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 from .access import Access, digest
-from .catalog import Catalog, _id, _LIBRARY, _root_key
+from .catalog import Catalog, ModelError, _fingerprint, _id, _LIBRARY, _root_key
 from .grants import StaleGrants
 from .media import (PreviewCache, _kernel32, _windows_final_path, _windows_handle_metadata, _windows_open, _windows_path,
                     file_signature, inspect_handle, inspect_path, open_continuation)
@@ -267,32 +267,87 @@ class TeamDirectories:
         return library
 
 
+@contextmanager
+def _encoders(encoder, query_encoder, model_path, separate_query_model):
+    """Own both instances from acquisition through the last in-flight operation."""
+    try:
+        if model_path is not None:
+            if encoder is not None or query_encoder is not None:
+                raise ValueError('模型路径和已加载的编码器只能选择一种。')
+            from .embedding import make_encoder
+            try:
+                weights = Path(model_path).expanduser().resolve(strict=True)
+                encoder = make_encoder(weights)
+                if separate_query_model:
+                    query_encoder = make_encoder(weights)
+            except Exception:
+                # Native loader errors may contain the private weights path.
+                role = '建库' if encoder is None else '独立查询'
+                raise RuntimeError(f'{role}模型加载失败。请检查本机权重、运行时和可用内存。') from None
+        if separate_query_model and (query_encoder is None or query_encoder is encoder):
+            raise ValueError('独立查询模式需要建库和查询各有一个模型实例。')
+        if query_encoder is not None and query_encoder is not encoder:
+            if encoder is None:
+                raise ValueError('独立查询模型需要同时提供建库模型。')
+            if _fingerprint(query_encoder) != _fingerprint(encoder):
+                raise ValueError('建库模型与独立查询模型的指纹不一致。')
+        yield encoder, encoder if query_encoder is None else query_encoder
+    finally:
+        with ExitStack() as cleanup:
+            instances = (encoder,) if query_encoder is encoder else (encoder, query_encoder)
+            for instance in instances:
+                close = getattr(instance, 'close', None)
+                if callable(close):
+                    cleanup.callback(_close_encoder, close)
+
+
+def _close_encoder(close):
+    try:
+        close()
+    except Exception:
+        raise RuntimeError('模型关闭失败。') from None
+
+
 class Application:
-    def __init__(self, data_dir: Path, team_config=None, encoder=None, *, vector_index=False):
-        data_dir.mkdir(parents=True, exist_ok=True)
-        self.data_dir = data_dir.resolve()
-        self.access = Access(team_config, self.data_dir / 'grants.sqlite3')
-        self.directories = TeamDirectories(self.access)
-        self.catalog = Catalog(data_dir)
-        self.previews = PreviewCache(data_dir)
-        self.encoder = encoder
-        self.candidate_index = None
-        if vector_index and encoder is not None:
-            from .vector_index import LiveCandidates
-            self.candidate_index = LiveCandidates(self.data_dir / 'catalog.sqlite3')
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='cueback-index')
-        self.lock = Lock()
-        self.queued = set()
-        self.failed_scans = set()
-        self.streams = BoundedSemaphore(4)
-        self.login_slots = BoundedSemaphore(4)
-        self.favorites = data_dir / 'favorites.sqlite3'
-        db = self.favorite_db()
-        try:
-            db.execute('CREATE TABLE IF NOT EXISTS favorite (owner TEXT, clip TEXT, library TEXT, PRIMARY KEY(owner,clip))')
-            db.commit()
-        finally:
-            db.close()
+    def __init__(self, data_dir: Path, team_config=None, encoder=None, *, query_encoder=None,
+                 vector_index=False, model_path=None, separate_query_model=False):
+        with ExitStack() as resources:
+            self.encoder, self.query_encoder = resources.enter_context(
+                _encoders(encoder, query_encoder, model_path, separate_query_model))
+            data_dir.mkdir(parents=True, exist_ok=True)
+            self.data_dir = data_dir.resolve()
+            self.access = Access(team_config, self.data_dir / 'grants.sqlite3')
+            self.directories = TeamDirectories(self.access)
+            resources.callback(self.directories.close)
+            self.catalog = Catalog(data_dir)
+            self.previews = PreviewCache(data_dir)
+            resources.callback(self.previews.close)
+            self.candidate_index = None
+            if vector_index and self.encoder is not None:
+                from .vector_index import LiveCandidates
+                self.candidate_index = LiveCandidates(self.data_dir / 'catalog.sqlite3')
+                resources.callback(self.candidate_index.close)
+            self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='cueback-index')
+            resources.callback(self.executor.shutdown, wait=True, cancel_futures=True)
+            self.lock = Lock()
+            self._idle = Condition(self.lock)
+            self._close_lock = Lock()
+            self._closing = False
+            self._active_searches = 0
+            self.queued = set()
+            self.failed_scans = set()
+            self.streams = BoundedSemaphore(4)
+            self.login_slots = BoundedSemaphore(4)
+            self.favorites = data_dir / 'favorites.sqlite3'
+            with closing(self.favorite_db()) as db, db:
+                db.execute('CREATE TABLE IF NOT EXISTS favorite (owner TEXT, clip TEXT, library TEXT, PRIMARY KEY(owner,clip))')
+            self._resources = resources.pop_all()
+
+    @property
+    def query_model_mode(self):
+        if self.encoder is None:
+            return 'none'
+        return 'shared' if self.query_encoder is self.encoder else 'separate'
 
     def favorite_db(self):
         return sqlite3.connect(self.favorites, timeout=10)
@@ -310,34 +365,52 @@ class Application:
                 self.catalog.scan(library_id, encoder=self.encoder)
             except Exception as exc:
                 failed = True
-                print(f'索引任务失败 {library_id}: {exc}', file=sys.stderr, flush=True)
+                detail = '视频模型编码失败。' if isinstance(exc, ModelError) else str(exc)
+                print(f'索引任务失败 {library_id}: {detail}', file=sys.stderr, flush=True)
             finally:
                 with self.lock:
                     self.queued.discard(library_id)
                     if failed:
                         self.failed_scans.add(library_id)
         with self.lock:
+            if self._closing:
+                raise APIError(503, '服务正在关闭。')
             if library_id not in self.queued:
                 self.failed_scans.discard(library_id)
-                self.queued.add(library_id)
                 self.executor.submit(run)
+                self.queued.add(library_id)
+
+    def search(self, query, library_ids, limit):
+        with self._idle:
+            if self._closing:
+                raise APIError(503, '服务正在关闭。')
+            self._active_searches += 1
+        try:
+            return self.catalog.search(query, library_ids, limit, encoder=self.query_encoder,
+                                       candidate_index=self.candidate_index)
+        finally:
+            with self._idle:
+                self._active_searches -= 1
+                if not self._active_searches:
+                    self._idle.notify_all()
 
     def close(self):
-        self.executor.shutdown(wait=True, cancel_futures=True)
-        self.directories.close()
-        self.previews.close()
-        if self.candidate_index is not None:
-            self.candidate_index.close()
-        if self.encoder and callable(getattr(self.encoder, 'close', None)):
-            self.encoder.close()
+        # HTTP request threads are daemons. Drain admitted searches before releasing
+        # their index/encoder. The executor is drained first by the resource stack.
+        with self._close_lock:
+            with self._idle:
+                self._closing = True
+                self._idle.wait_for(lambda: self._active_searches == 0)
+            self._resources.close()
 
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, app, public_url=None):
+    def __init__(self, address, app, public_url=None, *, stop_requested=None):
         self.app = app
+        self.stop_requested = stop_requested
         if ':' in address[0]:
             self.address_family = socket.AF_INET6
         super().__init__(address, Handler)
@@ -348,6 +421,11 @@ class Server(ThreadingHTTPServer):
         self.hosts = {self.origin.netloc.lower(), bound_address.lower()}
         if host in ('127.0.0.1', 'localhost'):
             self.hosts.add(f'localhost:{port}')
+
+    def service_actions(self):
+        # Check at a safe point in serve_forever, outside request dispatch.
+        if self.stop_requested is not None and self.stop_requested():
+            raise KeyboardInterrupt
 
 
 def byte_range(value, size):
@@ -594,6 +672,7 @@ class Handler(BaseHTTPRequestHandler):
         if route == '/api/capabilities' and read:
             return self.reply(200, {'version':__version__, 'protocol':1, 'mode':'team' if self.app.access.config else 'personal',
                                    'model_enabled':self.app.encoder is not None, 'can_manage':full_manager(user),
+                                   'query_model_mode':self.app.query_model_mode,
                                    'can_scan':user.manage, 'model_fingerprint':getattr(self.app.encoder, 'fingerprint', None),
                                    'team_url':self.server.public_url if self.app.access.config else None})
         if route == '/api/library-folders':
@@ -669,10 +748,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(query,str) or len(query)>2048 or not isinstance(ids,list) or not all(isinstance(k,str) for k in ids) or type(limit) is not int or limit<1:
                 raise ValueError('查询参数无效。')
             allowed = [r['id'] for r in self.allowed_libraries(user) if not ids or r['id'] in ids]
-            options = {'encoder': self.app.encoder}
-            if self.app.candidate_index is not None:
-                options['candidate_index'] = self.app.candidate_index
-            hits = self.app.catalog.search(query, allowed, min(limit, 200), **options) if allowed else []
+            hits = self.app.search(query, allowed, min(limit, 200)) if allowed else []
             return self.reply(200, {'results':[self.result(c) for c in hits]})
         if route == '/api/favorites/clips' and read:
             allowed = {row['id'] for row in self.allowed_libraries(user)}
@@ -786,7 +862,8 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, TypeError):
             self.reply(400,{'error':'请求参数无效。'})
         except Exception as exc:
-            print(f'请求处理失败: {type(exc).__name__}: {exc}', file=sys.stderr,flush=True)
+            detail = '语义查询模型编码失败。' if isinstance(exc, ModelError) else str(exc)
+            print(f'请求处理失败: {type(exc).__name__}: {detail}', file=sys.stderr,flush=True)
             self.reply(500,{'error':'操作失败，请检查服务日志。'})
 
     do_GET = run_request

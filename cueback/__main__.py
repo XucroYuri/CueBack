@@ -10,6 +10,7 @@ import secrets
 import signal
 import ssl
 import sys
+from threading import current_thread, main_thread
 from urllib.parse import urlsplit
 
 from . import __version__
@@ -45,21 +46,36 @@ def serve(args):
         raise ValueError('启用 TLS 时请传入 --public-url https://主机:端口。')
     if not args.team_config and url:
         raise ValueError('个人助手通过本机随机地址启动，不接受外部入口。')
+    env_mode = os.environ.get('CUEBACK_SEPARATE_QUERY_MODEL', '0')
+    if env_mode not in ('0', '1'):
+        raise ValueError('CUEBACK_SEPARATE_QUERY_MODEL 仅接受 0 或 1。')
+    separate_query_model = args.separate_query_model or env_mode == '1'
+    model_path = args.model or os.environ.get('CUEBACK_MODEL')
+    if separate_query_model and not model_path:
+        raise ValueError('独立查询模式需要通过 --model 或 CUEBACK_MODEL 指定本机权重。')
     # A packaged helper can keep media tools next to its executable or inside the bundle.
     bundled = [Path(sys.executable).parent, Path(getattr(sys, '_MEIPASS', sys.executable))]
     os.environ['PATH'] = os.pathsep.join([*(str(p) for p in bundled if p.is_dir()), os.environ.get('PATH', '')])
     for tool in ('ffmpeg', 'ffprobe'):
         executable(tool)
-    encoder = None
-    model_path = args.model or os.environ.get('CUEBACK_MODEL')
-    if model_path:
-        from .embedding import make_encoder
-        encoder = make_encoder(Path(model_path).expanduser().resolve(strict=True))
+    stopping = False
+
+    def request_stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
     with ExitStack() as stack:
-        app = Application(args.data_dir.expanduser().resolve(), args.team_config, encoder,
+        if current_thread() is main_thread():
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                previous = signal.signal(sig, request_stop)
+                stack.callback(signal.signal, sig, previous)
+        app = Application(args.data_dir.expanduser().resolve(), args.team_config,
+                          model_path=model_path or None, separate_query_model=separate_query_model,
                           vector_index=args.vector_index == 'usearch')
         stack.callback(app.close)
-        server = Server((host, args.port), app, args.public_url)
+        if stopping:
+            return
+        server = Server((host, args.port), app, args.public_url, stop_requested=lambda: stopping)
         stack.callback(server.server_close)
         if args.cert:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -83,6 +99,8 @@ def main():
     cmd.add_argument('--host', default='127.0.0.1')
     cmd.add_argument('--port', default=0, type=int)
     cmd.add_argument('--model', help='本机 EmbeddingGemma 2 模型路径')
+    cmd.add_argument('--separate-query-model', action='store_true',
+                     help='额外加载同权重的独立查询模型，允许建库和查询并行。默认共享一个模型。')
     cmd.add_argument('--vector-index', choices=('exact', 'usearch'), default='exact',
                      help='语义候选检索方式，默认精确搜索。USearch 可选，失败时回退。')
     cmd.add_argument('--team-config', type=Path)

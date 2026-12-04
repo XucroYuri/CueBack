@@ -1120,7 +1120,9 @@
       : '同事可以在浏览器打开此网址，或将它填入 CueBack Team 启动器。');
     $('connection-cli').hidden = !cliSupported;
     $('connection-command').value = cliSupported ? `cueback login --url '${endpoint.origin}'${endpoint.protocol === 'http:' && !isLoopback ? ' --allow-insecure-lan' : ''}` : '';
-    text('connection-state', state.caps.model_enabled ? '服务已加载语义模型。' : '当前提供片名和字幕检索，管理员可在服务器配置语义模型。');
+    const modelStatus = state.caps.query_model_mode === 'separate' ? '服务已加载语义模型。查询与建库使用独立的模型实例。'
+      : state.caps.model_enabled ? '服务已加载语义模型。' : '当前提供片名和字幕检索，管理员可在服务器配置语义模型。';
+    text('connection-state', modelStatus);
     dialogOpen($('connection-dialog'));
   }
   function renderWorkspace() {

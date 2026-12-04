@@ -20,7 +20,7 @@ from cueback.media import inspect_path
 
 DEFAULTS = {
     'host': '127.0.0.1', 'port': 8312, 'public_url': '', 'allow_insecure_lan': False,
-    'model': '', 'data_dir': '', 'tls_cert': '', 'tls_key': '',
+    'model': '', 'data_dir': '', 'tls_cert': '', 'tls_key': '', 'separate_query_model': False,
 }
 CONFIGS = ('team.json', 'server.json')
 PENDING = '.first-install'
@@ -286,6 +286,10 @@ def settings_args(etc, var, *, stage=None, check_files=True, probe=False):
             if fresh:
                 check_model(model, var)
         args += ['--model', str(model)]
+    if settings['separate_query_model']:
+        if not settings['model']:
+            raise ValueError('独立查询模型需要配置 model。')
+        args.append('--separate-query-model')
     if settings['tls_cert']:
         cert = absolute_path(settings['tls_cert'], 'TLS 证书')
         key = absolute_path(settings['tls_key'], 'TLS 私钥')

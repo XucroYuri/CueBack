@@ -61,6 +61,10 @@
 }
 ```
 
+## 独立查询模型
+
+默认由一个模型同时服务索引和交互查询。内存充足时可在 `server.json` 增加 `"separate_query_model": true`，保留原有的 `model` 配置，提交「检查配置」后重启。两个实例使用同一权重和指纹，已有向量可以继续使用。「连接信息」显示实际运行方式。关闭该设置并重启即可恢复单模型。[查询调度与内存实测](dual-query-model.md)
+
 ## 从当前源码构建
 
 构建机为 Linux x86_64，需 Python 3.11+、`curl`、`tar`、`xz`。在 Debian 12 构建需 `gcc`、`make`、`pkg-config`、`dpkg-deb`。脚本先验证锁定依赖的 SHA-256，再复制当前工作区的 CueBack 源码和 Web 资源，编译 FFmpeg/FFprobe，并调用官方 `fnpack build`。FPK 版本取自包的 [manifest](../deploy/fnos/package/manifest)。FFmpeg 仅提供本地媒体处理，关闭了网络协议、采集设备及使用外部库的可选组件，libx264 随包静态链接。[依赖锁](../deploy/fnos/sources.json) · [官方 fnpack](https://developer.fnnas.com/docs/cli/fnpack/)

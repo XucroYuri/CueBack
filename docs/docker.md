@@ -39,6 +39,10 @@ docker compose run --rm --no-deps -T preflight
 
 将助手显示的团队浏览器网址分别交给同事。首次管理员和普通成员的令牌分别保存在 `credentials/admin.json` 与 `credentials/member.json`，文件模式为 `0600`，只通过安全渠道交给相应本人。浏览器打开网址后输入各自文件里的 `token`。登录材料保存在宿主机，服务通过认证配置中的 SHA-256 摘要校验令牌。认证目录只读绑定到 `/etc/cueback`，持久目录中的 `storage/` 由容器用户创建并以 `0700` 保存。管理员按需登记 `/media` 下的小目录，再用「成员访问」为普通成员授予具体片库。普通成员可在首次启动后登录，获得授权后即可访问所分配的库。[团队权限说明](team.md)
 
+## 独立查询模型
+
+默认用单个模型实例索引和查询。服务器有足够的内存余量时，可在生成的 `compose.yaml` 的 `server` 服务 `command` 列表末尾追加 `--separate-query-model`，然后运行 `docker compose up -d --wait`。容器读取同一份外置权重并建立独立的查询实例。可从工作台「连接信息」核对，移除选项并重启即可恢复单实例。[查询调度与内存实测](dual-query-model.md)
+
 ## 准备离线发布包
 
 在发布机使用实际发布 tag。将以下三个文件放入同一目录，再写入一行本地镜像的 tag 作为交互默认值，并导出同一镜像。HTTPS 代理示例可按需一起分发。完整权重作为经校验的外置文件交付，模型文件可放在包旁边。部署资料中只放通用模板与镜像，不放现场生成的实例目录、数据和登录材料。[Compose 模板](../deploy/docker/compose.lan.yaml.in) · [预检脚本](../deploy/docker/lan_preflight.py) · [模型校验](model.md)
