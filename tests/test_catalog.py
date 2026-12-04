@@ -761,6 +761,46 @@ print(json.dumps(catalog.generation(sys.argv[2], sys.argv[3]), ensure_ascii=True
         self.assertGreater(updated["generation"], restored["generation"])
         self.assertEqual(updated["missing_vectors"], 0)
 
+    def test_missing_counts_match_each_library_and_model_after_deletes_and_rollback(self):
+        other = self.base / 'second-root'
+        other.mkdir()
+        libraries = [self.lid, self.catalog.add_library(str(other))['id']]
+        models = ('first-model', 'second-model')
+        encoder = TestEncoder()
+        with patch('cueback.catalog._duration_ms', return_value=24_000):
+            for library, root in zip(libraries, (self.root, other)):
+                (root / 'movie.mp4').write_bytes(b'film')
+                (root / 'movie.srt').write_text('1\n00:00:01,000 --> 00:00:02,000\nsubtitle\n', encoding='utf-8')
+                for fingerprint in models:
+                    encoder.fingerprint = fingerprint
+                    self.catalog.scan(library, encoder)
+
+        with closing(self.connect()) as db:
+            def counts():
+                return {(lib, fp): count for lib, fp, count in db.execute(
+                    'SELECT library_id, fingerprint, missing_vectors FROM vector_generations')}
+
+            keys = db.execute('''SELECT a.library_id, v.fingerprint, v.clip_id FROM vectors v
+                                 JOIN clips c ON c.id=v.clip_id JOIN assets a ON a.id=c.asset_id
+                                 ORDER BY a.library_id, v.fingerprint, v.clip_id''').fetchall()
+            self.assertEqual(len(keys), 8)
+            complete = {(lib, fp): 0 for lib in libraries for fp in models}
+            for mask in range(1 << len(keys)):
+                with self.subTest(mask=mask):
+                    missing = complete.copy()
+                    db.execute('BEGIN')
+                    for i, (lib, fp, clip) in enumerate(keys):
+                        if mask & (1 << i):
+                            db.execute('DELETE FROM vectors WHERE clip_id=? AND fingerprint=?', (clip, fp))
+                            missing[lib, fp] += 1
+                    self.assertEqual(counts(), missing)
+                    db.execute('DELETE FROM assets WHERE library_id=?', (self.lid,))
+                    for fp in models:
+                        missing[self.lid, fp] = 0
+                    self.assertEqual(counts(), missing)
+                db.rollback()
+                self.assertEqual(counts(), complete)
+
     def test_asset_delete_removes_missing_windows_and_changes_index_revision(self):
         self.movie('indexed.mp4')
         self.scan(TestEncoder())

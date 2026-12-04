@@ -31,7 +31,46 @@ _MANUAL_KIND = "manual"
 _MANUAL_EVIDENCE = "手动选择"
 _MANUAL_MAX_MS = 120_000
 _CATALOG_CLIP_PROTOCOL = 1
-_SCHEMA = """
+
+
+def _missing_windows_sql(library, fingerprint):
+    """Count windows without a vector. The operands are SQL expressions or bind placeholders."""
+    return f"""(SELECT count(*) FROM clips c2 JOIN assets a2 ON a2.id=c2.asset_id
+                WHERE a2.library_id={library} AND c2.kind='window'
+                  AND NOT EXISTS (SELECT 1 FROM vectors v2
+                                  WHERE v2.clip_id=c2.id AND v2.fingerprint={fingerprint}))"""
+
+
+def _vector_write_body(*, inserting):
+    library = """(SELECT a.library_id FROM clips c JOIN assets a ON a.id=c.asset_id
+                  WHERE c.id=NEW.clip_id)"""
+    missing = _missing_windows_sql("a.library_id", "NEW.fingerprint")
+    decrement = ""
+    if inserting:
+        # The AFTER trigger sees the new vector. Seed the pre-insert count before decrementing it.
+        missing = "1 + " + missing
+        decrement = """, missing_vectors=missing_vectors - (
+            CASE WHEN EXISTS (SELECT 1 FROM clips c WHERE c.id=NEW.clip_id AND c.kind='window')
+                 THEN 1 ELSE 0 END)"""
+    return f"""UPDATE library_generations SET generation=generation + 1 WHERE library_id={library};
+    INSERT INTO vector_generations(library_id, fingerprint, generation, missing_vectors)
+    SELECT a.library_id, NEW.fingerprint, 0, {missing}
+    FROM clips c JOIN assets a ON a.id=c.asset_id
+    WHERE c.id=NEW.clip_id AND c.kind='window'
+      AND NOT EXISTS (SELECT 1 FROM vector_generations g
+                      WHERE g.library_id=a.library_id AND g.fingerprint=NEW.fingerprint);
+    UPDATE vector_generations SET generation=generation + 1{decrement}
+    WHERE library_id={library} AND fingerprint=NEW.fingerprint;"""
+
+
+# A cascading delete can reach the vector trigger after the clip row has disappeared.
+_DELETED_VECTOR_LIBRARY = """(SELECT library_id FROM clip_delete_guard WHERE clip_id=OLD.clip_id
+                             UNION ALL
+                             SELECT a.library_id FROM clips c JOIN assets a ON a.id=c.asset_id
+                             WHERE c.id=OLD.clip_id)"""
+_DELETED_VECTOR_KIND = """coalesce((SELECT kind FROM clips WHERE id=OLD.clip_id),
+                                  (SELECT kind FROM clip_delete_guard WHERE clip_id=OLD.clip_id))"""
+_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS libraries (
     id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'new', scan_token TEXT, root_key TEXT
@@ -226,73 +265,25 @@ END;
 
 CREATE TRIGGER IF NOT EXISTS vector_generation_insert AFTER INSERT ON vectors
 BEGIN
-    UPDATE library_generations SET generation=generation + 1
-    WHERE library_id=(SELECT a.library_id FROM clips c JOIN assets a ON a.id=c.asset_id
-                      WHERE c.id=NEW.clip_id);
-    INSERT INTO vector_generations(library_id, fingerprint, generation, missing_vectors)
-    SELECT a.library_id, NEW.fingerprint, 0,
-           1 + (SELECT count(*) FROM clips c2 JOIN assets a2 ON a2.id=c2.asset_id
-            WHERE a2.library_id=a.library_id AND c2.kind='window'
-              AND NOT EXISTS (SELECT 1 FROM vectors v2
-                              WHERE v2.clip_id=c2.id AND v2.fingerprint=NEW.fingerprint))
-    FROM clips c JOIN assets a ON a.id=c.asset_id
-    WHERE c.id=NEW.clip_id AND c.kind='window'
-      AND NOT EXISTS (SELECT 1 FROM vector_generations g
-                      WHERE g.library_id=a.library_id
-                        AND g.fingerprint=NEW.fingerprint);
-    UPDATE vector_generations SET generation=generation + 1,
-        missing_vectors=missing_vectors - (
-            CASE WHEN EXISTS (SELECT 1 FROM clips c
-                              WHERE c.id=NEW.clip_id AND c.kind='window')
-                 THEN 1 ELSE 0 END)
-    WHERE library_id=(SELECT a.library_id FROM clips c JOIN assets a ON a.id=c.asset_id
-                      WHERE c.id=NEW.clip_id)
-      AND fingerprint=NEW.fingerprint;
+    {_vector_write_body(inserting=True)}
 END;
 
 CREATE TRIGGER IF NOT EXISTS vector_generation_delete AFTER DELETE ON vectors
 BEGIN
     UPDATE library_generations SET generation=generation + 1
-    WHERE library_id=(
-        SELECT library_id FROM clip_delete_guard WHERE clip_id=OLD.clip_id
-        UNION ALL
-        SELECT a.library_id FROM clips c JOIN assets a ON a.id=c.asset_id
-        WHERE c.id=OLD.clip_id
-    );
+    WHERE library_id={_DELETED_VECTOR_LIBRARY};
     INSERT INTO vector_generations(library_id, fingerprint, generation, missing_vectors)
     SELECT loc.library_id, OLD.fingerprint, 0,
-           (SELECT count(*) FROM clips c2 JOIN assets a2 ON a2.id=c2.asset_id
-            WHERE a2.library_id=loc.library_id AND c2.kind='window'
-              AND NOT EXISTS (SELECT 1 FROM vectors v2
-                              WHERE v2.clip_id=c2.id AND v2.fingerprint=OLD.fingerprint))
+           {_missing_windows_sql("loc.library_id", "OLD.fingerprint")}
            - (CASE WHEN EXISTS (SELECT 1 FROM clip_delete_guard
                                 WHERE clip_id=OLD.clip_id) THEN 0 ELSE 1 END)
-    FROM (
-        SELECT library_id FROM clip_delete_guard WHERE clip_id=OLD.clip_id
-        UNION ALL
-        SELECT a.library_id FROM clips c JOIN assets a ON a.id=c.asset_id
-        WHERE c.id=OLD.clip_id
-    ) loc
-    WHERE coalesce(
-        (SELECT kind FROM clips WHERE id=OLD.clip_id),
-        (SELECT kind FROM clip_delete_guard WHERE clip_id=OLD.clip_id)
-    ) = 'window'
+    FROM {_DELETED_VECTOR_LIBRARY} loc
+    WHERE {_DELETED_VECTOR_KIND} = 'window'
       AND NOT EXISTS (SELECT 1 FROM vector_generations g
-                      WHERE g.library_id=loc.library_id
-                        AND g.fingerprint=OLD.fingerprint);
+                      WHERE g.library_id=loc.library_id AND g.fingerprint=OLD.fingerprint);
     UPDATE vector_generations SET generation=generation + 1,
-        missing_vectors=missing_vectors + (
-            CASE WHEN coalesce(
-                (SELECT kind FROM clips WHERE id=OLD.clip_id),
-                (SELECT kind FROM clip_delete_guard WHERE clip_id=OLD.clip_id)
-            ) = 'window' THEN 1 ELSE 0 END)
-    WHERE library_id=(
-        SELECT library_id FROM clip_delete_guard WHERE clip_id=OLD.clip_id
-        UNION ALL
-        SELECT a.library_id FROM clips c JOIN assets a ON a.id=c.asset_id
-        WHERE c.id=OLD.clip_id
-    )
-      AND fingerprint=OLD.fingerprint;
+        missing_vectors=missing_vectors + (CASE WHEN {_DELETED_VECTOR_KIND} = 'window' THEN 1 ELSE 0 END)
+    WHERE library_id={_DELETED_VECTOR_LIBRARY} AND fingerprint=OLD.fingerprint;
 END;
 
 CREATE TRIGGER IF NOT EXISTS vector_identity_guard
@@ -305,24 +296,7 @@ END;
 CREATE TRIGGER IF NOT EXISTS vector_generation_update AFTER UPDATE OF embedding ON vectors
 WHEN OLD.embedding IS NOT NEW.embedding
 BEGIN
-    UPDATE library_generations SET generation=generation + 1
-    WHERE library_id=(SELECT a.library_id FROM clips c JOIN assets a ON a.id=c.asset_id
-                      WHERE c.id=NEW.clip_id);
-    INSERT INTO vector_generations(library_id, fingerprint, generation, missing_vectors)
-    SELECT a.library_id, NEW.fingerprint, 0,
-           (SELECT count(*) FROM clips c2 JOIN assets a2 ON a2.id=c2.asset_id
-            WHERE a2.library_id=a.library_id AND c2.kind='window'
-              AND NOT EXISTS (SELECT 1 FROM vectors v2
-                              WHERE v2.clip_id=c2.id AND v2.fingerprint=NEW.fingerprint))
-    FROM clips c JOIN assets a ON a.id=c.asset_id
-    WHERE c.id=NEW.clip_id AND c.kind='window'
-      AND NOT EXISTS (SELECT 1 FROM vector_generations g
-                      WHERE g.library_id=a.library_id
-                        AND g.fingerprint=NEW.fingerprint);
-    UPDATE vector_generations SET generation=generation + 1
-    WHERE library_id=(SELECT a.library_id FROM clips c JOIN assets a ON a.id=c.asset_id
-                      WHERE c.id=NEW.clip_id)
-      AND fingerprint=NEW.fingerprint;
+    {_vector_write_body(inserting=False)}
 END;
 """
 _GENERATION_TRIGGER_NAMES = (
@@ -670,15 +644,10 @@ def _migrate_generations(db):
         _execute_script(db, _SCHEMA)
         db.execute("""INSERT OR IGNORE INTO library_generations(library_id, generation)
                       SELECT id, 1 FROM libraries""")
-        db.execute("""INSERT OR IGNORE INTO vector_generations(
+        missing = _missing_windows_sql("a.library_id", "v.fingerprint")
+        db.execute(f"""INSERT OR IGNORE INTO vector_generations(
                           library_id, fingerprint, generation, missing_vectors)
-                      SELECT a.library_id, v.fingerprint, 1,
-                             (SELECT count(*)
-                              FROM clips c2 JOIN assets a2 ON a2.id=c2.asset_id
-                              WHERE a2.library_id=a.library_id AND c2.kind='window'
-                                AND NOT EXISTS (SELECT 1 FROM vectors v2
-                                                WHERE v2.clip_id=c2.id
-                                                  AND v2.fingerprint=v.fingerprint))
+                      SELECT a.library_id, v.fingerprint, 1, {missing}
                       FROM vectors v
                       JOIN clips c ON c.id=v.clip_id
                       JOIN assets a ON a.id=c.asset_id
@@ -686,19 +655,8 @@ def _migrate_generations(db):
                       GROUP BY a.library_id, v.fingerprint""")
         # Version 1 kept incremental counters that an INSERT OR REPLACE could
         # under-count. Reconstruct every known lane from the actual rows.
-        db.execute("""
-            UPDATE vector_generations
-            SET missing_vectors=(
-                SELECT count(*)
-                FROM clips c JOIN assets a ON a.id=c.asset_id
-                WHERE a.library_id=vector_generations.library_id
-                  AND c.kind='window'
-                  AND NOT EXISTS (
-                      SELECT 1 FROM vectors v
-                      WHERE v.clip_id=c.id
-                        AND v.fingerprint=vector_generations.fingerprint
-                  )
-            )""")
+        missing = _missing_windows_sql("vector_generations.library_id", "vector_generations.fingerprint")
+        db.execute(f"UPDATE vector_generations SET missing_vectors={missing}")
         # A restored snapshot retains its revision. Any new write generates a
         # fresh revision, even when it produces the same numerical generation.
         db.execute("""INSERT OR IGNORE INTO library_index_revisions(library_id, revision)
@@ -714,15 +672,9 @@ def _ensure_vector_generation(db, library_id, fingerprint):
     if row is not None:
         return
     with db:
-        db.execute("""INSERT OR IGNORE INTO vector_generations(
+        db.execute(f"""INSERT OR IGNORE INTO vector_generations(
                           library_id, fingerprint, generation, missing_vectors)
-                      SELECT ?, ?, 0,
-                             (SELECT count(*)
-                              FROM clips c JOIN assets a ON a.id=c.asset_id
-                              WHERE a.library_id=? AND c.kind='window'
-                                AND NOT EXISTS (SELECT 1 FROM vectors v
-                                                WHERE v.clip_id=c.id
-                                                  AND v.fingerprint=?))""",
+                      SELECT ?, ?, 0, {_missing_windows_sql('?', '?')}""",
                    (library_id, fingerprint, library_id, fingerprint))
 
 
