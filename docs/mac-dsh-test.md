@@ -1,6 +1,6 @@
 # 在 Mac 终端用 DSH 验证 CueBack CLI
 
-在 Finder 挂载 `Download`，打开 Mac 自带的“终端”。先核对服务地址、网络和测试令牌的授权范围。下面这条命令适用于现场可信局域网的 `cinema-sample`。它会在 **CueBack token** 隐藏提示处等待输入 Agent 密钥，然后由 DSH 执行检查。密钥可从工作台的「我的账号」签发。不要把令牌粘贴到 DSH 或 shell 命令中。
+在 Finder 挂载 `Download`，打开 Mac 自带的“终端”。确认工作台已给你的账号分配测试片库。下面这条命令适用于现场可信局域网的 `cinema-sample`。它会在 **CueBack token** 隐藏提示处等待输入 Agent 密钥，然后由 DSH 执行检查。密钥可从工作台的「我的账号」签发。在提示出现后输入密钥。
 
 ```sh
 /bin/sh '/Volumes/Download/CueBack/团队测试/账号与建库试用版/macos-test/run.sh' --server 'http://192.168.1.10:18319' --allow-insecure-lan --library 'cinema-sample' --query '电影镜头'
@@ -35,7 +35,7 @@
 
 ## 认证、结果与失败
 
-默认每次用测试令牌登录到 `/tmp` 下独立的私有目录。若希望复用已有 Mac CLI 登录，加 `--reuse-login`。启动器只读取权限合规的个人配置，先核对服务源，再用私有副本运行。默认与复用模式都在认证后运行真实 `status` 并核对 URL、团队模式和协议，再启动 DSH。个人登录配置和 shell 启动文件保持原状。
+默认每次输入 Agent 密钥，登录状态写入 `/tmp` 下独立的私有目录。若希望复用已有 Mac CLI 登录，加 `--reuse-login`。启动器只读取权限合规的个人配置，先核对服务源，再用私有副本运行。默认与复用模式都在认证后运行真实 `status` 并核对 URL、团队模式和协议，再启动 DSH。个人登录配置和 shell 启动文件保持原状。
 
 DSH 执行 `status → libraries → search → clip → prepare --wait → preview`，搜索只带从授权列表选出的库 ID。成功要求搜索与详情的片段、素材、库、修订号、原片时间一致，满足 `0 ≤ play_start_ms ≤ start_ms < end_ms ≤ duration_ms`。命中相对预览起点为 `start_ms - play_start_ms`。下载后的字节数与 SHA-256 必须和 CLI 回执一致。本机有 `ffprobe` 时还测量 MP4 时长，和 `end_ms - play_start_ms` 的允差为 250 毫秒。缺少 `ffprobe` 时，报告标记 `ffprobe_unavailable`，原片时间和下载回执仍会校验。
 
