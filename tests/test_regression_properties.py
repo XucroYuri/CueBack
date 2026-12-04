@@ -26,7 +26,7 @@ from cueback import catalog, embedding
 from cueback.access import Principal
 from cueback.catalog import Catalog
 from cueback.media import file_signature, inspect_handle, inspect_path, pin_source
-from cueback.server import Application, Server, byte_range, full_manager
+from cueback.server import Application, Server, byte_range, full_manager, valid_directory_path
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -477,3 +477,19 @@ class SubtitleAttachmentContracts(unittest.TestCase):
             (nested / 'film.srt').write_bytes(b'fixture')
             self.assertEqual(_attachments(root)['film.mp4'], [])
             self.assertEqual(_attachments(root), {'film.mp4': []})
+
+
+class PathBoundaryContracts(unittest.TestCase):
+    def test_parent_segments_are_rejected_before_normalization(self):
+        parent = Path('/films/../private')
+        self.assertFalse(valid_directory_path(parent))
+        self.assertEqual(parent.resolve(), Path('/private').resolve())
+        with self.assertRaises(FileNotFoundError):
+            catalog._current_path({'relpath': '../private.mp4', 'root': '/films',
+                                   'file_sig': 'unused'})
+
+    def test_a_name_containing_dots_is_not_a_parent_segment(self):
+        accepted = Path('/films/episode..1')
+        self.assertTrue(valid_directory_path(accepted))
+        self.assertNotIn('..', accepted.parts)
+        self.assertFalse(valid_directory_path(Path('films/episode..1')))
