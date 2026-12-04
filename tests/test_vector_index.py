@@ -510,6 +510,44 @@ class VectorIndexTests(unittest.TestCase):
         self.assertTrue(outcome.exact)
         self.assertEqual(outcome.catalog_results, ({"id": "safe-exact"},))
 
+    def test_hot_search_checks_only_the_selected_manifest_record(self):
+        clip, *_ = self.add_vectors(self.add_asset(), [[1, 0, 0, 0], [0, 1, 0, 0], [-1, 0, 0, 0]])
+        scope = [self.library_id]
+        index = vector_index.VectorIndex(self.catalog._database, self.cache, exact_search=lambda *args: [])
+        manifest_for = vector_index._manifest_for
+        visited = []
+
+        class Records(list):
+            def __getitem__(self, key):
+                visited.append(key)
+                return super().__getitem__(key)
+
+            def __iter__(self):
+                visited.append('full scan')
+                return super().__iter__()
+
+        def observe(*args):
+            cached = manifest_for(*args)
+            records = cached.manifest['records']
+            if changed:
+                records[0]['vector_sha256'] = records[1]['vector_sha256']
+            cached.manifest['records'] = Records(records)
+            return cached
+
+        with patch.object(vector_index, '_load_backend', return_value=(_backend(), None)):
+            index.refresh(scope, self.encoder, allowed_library_ids=scope)
+            with patch.object(vector_index, '_manifest_for', side_effect=observe):
+                for changed in (False, True):
+                    with self.subTest(changed=changed):
+                        visited.clear()
+                        result = index.search('query', scope, 1, self.encoder, allowed_library_ids=scope)
+                        self.assertEqual(visited, [0])
+                        if changed:
+                            self.assertTrue(result.exact)
+                            self.assertIn('候选片段版本已变化', result.fallback_reason)
+                        else:
+                            self.assertEqual([item.clip_id for item in result.candidates], [clip])
+
     def test_refresh_retries_after_a_commit_against_its_read_snapshot(self):
         asset = self.add_asset()
         clip, = self.add_vectors(asset, [[1, 0, 0, 0]])

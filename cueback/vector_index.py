@@ -843,10 +843,9 @@ class VectorIndex:
                     self._refresh_one(library_id, fingerprint, backend, False)
                 continue
 
-            by_library: dict[str, list[VectorCandidate]] = {}
+            ranked = []
             for library_id, cached_index in cached.items():
                 if cached_index is None:
-                    by_library[library_id] = []
                     continue
                 if len(unit) != int(cached_index.manifest["dimensions"]):
                     raise VectorIndexError("查询向量与索引维数不同")
@@ -856,50 +855,42 @@ class VectorIndex:
                 with loaded.lock:
                     matches = loaded.index.search(query, count=count, threads=0)
                 records = cached_index.manifest["records"]
-                candidates = []
                 for key, distance in zip(matches.keys, matches.distances):
                     key = int(key)
                     if key < 0 or key >= len(records):
                         raise VectorIndexError("USearch 返回了未知键")
                     record = records[key]
-                    similarity = max(-1.0, min(1.0, 1.0 - float(distance)))
-                    candidates.append(VectorCandidate(
+                    candidate = VectorCandidate(
                         clip_id=record["clip_id"],
                         library_id=library_id,
                         asset_id=record["asset_id"],
                         revision=record["revision"],
                         start_ms=int(record["start_ms"]),
                         end_ms=int(record["end_ms"]),
-                        similarity=similarity,
-                    ))
-                by_library[library_id] = candidates
-
-            merged = sorted(
-                (candidate for candidates in by_library.values() for candidate in candidates),
-                key=lambda candidate: (-candidate.similarity, candidate.library_id, candidate.clip_id),
-            )[:limit]
+                        similarity=max(-1.0, min(1.0, 1.0 - float(distance))),
+                    )
+                    # Preserve the key's record for the digest check in the new read snapshot.
+                    ranked.append((candidate, record))
+            ranked.sort(key=lambda match: (-match[0].similarity, match[0].library_id, match[0].clip_id))
             if _source_signature(self._database) != signature:
                 raise VectorIndexError("查询期间片库数据发生变化")
             with _read_snapshot(self._database) as db:
-                return self._validate_candidates(db, merged, cached, fingerprint)
+                return self._validate_candidates(db, ranked[:limit], fingerprint)
         raise VectorIndexError("索引在建好前持续失效")
 
-    def _validate_candidates(self, db: sqlite3.Connection, candidates: list[VectorCandidate],
-                             cached: dict[str, _CachedIndex | None],
+    def _validate_candidates(self, db: sqlite3.Connection,
+                             matches: list[tuple[VectorCandidate, dict[str, Any]]],
                              fingerprint: str) -> tuple[VectorCandidate, ...]:
-        by_library: dict[str, list[VectorCandidate]] = {}
-        for candidate in candidates:
-            by_library.setdefault(candidate.library_id, []).append(candidate)
-        valid_files: dict[tuple[str, str], bool] = {}
+        by_library = {}
+        for match in matches:
+            candidate, _ = match
+            by_library.setdefault(candidate.library_id, []).append(match)
         accepted = []
         for library_id, items in by_library.items():
-            cached_index = cached[library_id]
-            if cached_index is None:
-                raise VectorIndexError("候选来自未加载索引")
-            records = {record["clip_id"]: record for record in cached_index.manifest["records"]}
+            valid_files = set()
             placeholders = ",".join("?" for _ in items)
             rows = db.execute(
-                f"""SELECT c.id AS clip_id, c.start_ms, c.end_ms, c.kind,
+                f"""SELECT c.id AS clip_id, c.start_ms, c.end_ms,
                            a.id AS asset_id, a.revision, a.file_sig, a.relpath, l.path AS root,
                            v.embedding
                     FROM libraries l
@@ -908,25 +899,23 @@ class VectorIndex:
                     JOIN vectors v ON v.clip_id=c.id
                     WHERE a.library_id=? AND v.fingerprint=? AND c.kind='window'
                       AND c.id IN ({placeholders})""",
-                (library_id, fingerprint, *(item.clip_id for item in items)),
+                (library_id, fingerprint, *(candidate.clip_id for candidate, _ in items)),
             )
             current = {row["clip_id"]: row for row in rows}
-            for item in items:
+            for item, manifest_record in items:
                 row = current.get(item.clip_id)
-                manifest_record = records.get(item.clip_id)
-                if row is None or manifest_record is None:
+                if row is None:
                     raise VectorIndexError("候选片段已删除或不属于当前指纹")
                 if (row["asset_id"] != item.asset_id or row["revision"] != item.revision
                         or int(row["start_ms"]) != item.start_ms or int(row["end_ms"]) != item.end_ms
                         or hashlib.sha256(bytes(row["embedding"])).hexdigest() != manifest_record["vector_sha256"]):
                     raise VectorIndexError("候选片段版本已变化")
-                file_key = (library_id, row["asset_id"])
-                if file_key not in valid_files:
+                if item.asset_id not in valid_files:
                     try:
                         _current_path(row)
                     except FileNotFoundError as exc:
                         raise VectorIndexError("候选素材已不可用") from exc
-                    valid_files[file_key] = True
+                    valid_files.add(item.asset_id)
                 accepted.append(item)
         return tuple(accepted)
 
