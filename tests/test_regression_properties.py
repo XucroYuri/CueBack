@@ -660,6 +660,43 @@ class TokenContracts(unittest.TestCase):
                 thread.join()
                 app.close()
 
+    def test_cross_site_writes_are_rejected_before_login(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            token = 'origin-token'
+            config = root / 'team.json'
+            config.write_text(json.dumps({'roots': [], 'users': [
+                {'name': 'admin', 'token_sha256': digest(token), 'libraries': ['*'], 'manage': True},
+            ]}), encoding='utf-8')
+            app = Application(root / 'data', config)
+            server = Server(('127.0.0.1', 0), app)
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            connection = http.client.HTTPConnection('127.0.0.1', server.server_address[1], timeout=5)
+            body = json.dumps({'token': token}).encode()
+            try:
+                def post(headers):
+                    connection.request('POST', '/api/session', body=body,
+                                       headers={'Content-Type': 'application/json', **headers})
+                    response = connection.getresponse()
+                    response.read()
+                    return response.status
+
+                self.assertEqual(post({'Origin': 'http://evil.example'}), 403)
+                self.assertEqual(post({'Origin': server.public_url, 'Sec-Fetch-Site': 'cross-site'}), 403)
+                self.assertEqual(app.access.sessions, {})
+                self.assertEqual(post({'Origin': server.public_url, 'Sec-Fetch-Site': 'same-origin'}), 200)
+                connection.request('GET', '/api/capabilities', headers={'Origin': 'http://evil.example'})
+                read = connection.getresponse()
+                read.read()
+                self.assertEqual(read.status, 401)
+            finally:
+                connection.close()
+                server.shutdown()
+                server.server_close()
+                thread.join()
+                app.close()
+
     def test_a_session_lasts_exactly_twenty_four_hours(self):
         with TemporaryDirectory() as temp:
             root = Path(temp).resolve()
