@@ -495,6 +495,39 @@ class PathBoundaryContracts(unittest.TestCase):
         self.assertFalse(valid_directory_path(Path('films/episode..1')))
 
 
+class ClipIdentityContracts(unittest.TestCase):
+    def test_clip_identity_changes_when_any_component_changes(self):
+        base = catalog._id('asset', 'revision', 'window', 0, 16_000)
+        self.assertEqual(base, catalog._id('asset', 'revision', 'window', 0, 16_000))
+        for parts in (('other', 'revision', 'window', 0, 16_000),
+                      ('asset', 'next', 'window', 0, 16_000),
+                      ('asset', 'revision', 'subtitle', 0, 16_000),
+                      ('asset', 'revision', 'window', 1, 16_000),
+                      ('asset', 'revision', 'window', 0, 16_001)):
+            self.assertNotEqual(base, catalog._id(*parts))
+
+    def test_rewriting_a_file_retires_the_previous_clip_id(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            media = root / 'films'
+            media.mkdir()
+            source = media / 'scene.mp4'
+            source.write_bytes(b'first-bytes')
+            library = Catalog(root / 'data')
+            library_id = library.add_library(str(media))['id']
+            with patch('cueback.catalog._duration_ms', return_value=1000):
+                library.scan(library_id)
+                old = library.search('', [library_id], 1)[0]['id']
+                source.write_bytes(b'replaced-bytes')
+                library.scan(library_id)
+                new = library.search('', [library_id], 1)[0]['id']
+            self.assertNotEqual(old, new)
+            with self.assertRaises(KeyError):
+                library.resolve(old)
+            self.assertEqual(library.resolve(new)['revision'],
+                             hashlib.sha256(b'replaced-bytes').hexdigest())
+
+
 class ByteRangeContracts(unittest.TestCase):
     def test_an_open_range_reads_through_the_last_byte(self):
         start, size = z3.Ints('start size')
