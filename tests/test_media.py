@@ -284,30 +284,36 @@ class MediaBoundaryTests(unittest.TestCase):
                 cache.close()
 
     def test_fast_seek_keeps_b_frame_and_audio_offset_alignment(self):
-        with TemporaryDirectory() as folder:
-            root = Path(folder); source = root / 'offset.mp4'
-            run(['ffmpeg','-nostdin','-v','error','-itsoffset','1',
-                 '-f','lavfi','-i','testsrc2=size=160x90:rate=24:duration=8',
-                 '-f','lavfi','-i',r"aevalsrc='if(eq(mod(t\,0.1)\,0),0.8,0)':s=48000:d=9",
-                 '-map','0:v:0','-map','1:a:0','-c:v','libx264','-threads','1','-preset','veryfast',
-                 '-bf','2','-g','120','-keyint_min','120','-sc_threshold','0','-pix_fmt','yuv420p',
-                 '-fps_mode','passthrough','-c:a','aac','-b:a','96k',str(source)],check=True)
-            probe=json.loads(check_output(['ffprobe','-v','error','-show_entries',
-                                            'stream=codec_type,start_time','-of','json',str(source)]))
-            starts={stream['codec_type']:float(stream['start_time']) for stream in probe['streams']}
-            self.assertEqual(starts['video'],1)
-            self.assertEqual(starts['audio'],0)
-            clip={'path':str(source),'id':'offset','revision':'1','play_start_ms':6000,'end_ms':8000}
-            cache=PreviewCache(root)
-            try:
-                state=wait_preview(cache,clip)
-                self.assertEqual(state['state'],'ready',state)
-                reference=root/'reference.mp4'; conservative_render(clip,reference)
-                movie=cache.paths(clip)[1]
-                self.assertEqual(video_bytes(movie),video_bytes(reference))
-                self.assertEqual(audio_bytes(movie),audio_bytes(reference))
-            finally:
-                cache.close()
+        for offset in (0.5, 1, 1.5):
+            with self.subTest(offset=offset), TemporaryDirectory() as folder:
+                root = Path(folder).resolve()
+                source = root / 'offset.mp4'
+                run(['ffmpeg', '-nostdin', '-v', 'error', '-itsoffset', str(offset),
+                     '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=24:duration=8',
+                     '-f', 'lavfi', '-i', r"aevalsrc='if(eq(mod(t\,0.1)\,0),0.8,0)':s=48000:d=9",
+                     '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'libx264', '-threads', '1',
+                     '-preset', 'veryfast', '-bf', '2', '-g', '120', '-keyint_min', '120',
+                     '-sc_threshold', '0', '-pix_fmt', 'yuv420p', '-fps_mode', 'passthrough',
+                     '-c:a', 'aac', '-b:a', '96k', str(source)], check=True)
+                probe = json.loads(check_output(['ffprobe', '-v', 'error', '-show_entries',
+                                                'stream=codec_type,start_time', '-of', 'json', str(source)]))
+                starts = {stream['codec_type']: float(stream['start_time']) for stream in probe['streams']}
+                self.assertEqual(starts, {'video': offset, 'audio': 0})
+                clip = {'path': str(source), 'id': 'offset', 'revision': '1',
+                        'play_start_ms': 6000, 'end_ms': 8000}
+                with pin_source(clip) as (pinned, options):
+                    self.assertEqual(_seek_preroll(pinned, options, clip['play_start_ms']), 1000)
+                cache = PreviewCache(root)
+                try:
+                    state = wait_preview(cache, clip)
+                    self.assertEqual(state['state'], 'ready', state)
+                    reference = root / 'reference.mp4'
+                    conservative_render(clip, reference)
+                    movie = cache.paths(clip)[1]
+                    self.assertEqual(video_bytes(movie), video_bytes(reference))
+                    self.assertEqual(audio_bytes(movie), audio_bytes(reference))
+                finally:
+                    cache.close()
 
     def test_nonzero_pts_and_complex_container_fall_back_to_scan(self):
         with TemporaryDirectory() as folder:

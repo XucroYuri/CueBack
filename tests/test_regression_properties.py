@@ -1,7 +1,9 @@
 """Generated contracts for release packaging, media identity, and scan intervals."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from decimal import Decimal
 from email.message import Message
+from fractions import Fraction
 from http.cookiejar import CookieJar
 from io import BytesIO
 from itertools import permutations
@@ -29,7 +31,7 @@ try:
 except ImportError as exc:
     raise unittest.SkipTest('install requirements-properties.txt to run the property suite') from exc
 
-from cueback import catalog, embedding
+from cueback import catalog, embedding, media
 from cueback.access import Access, Principal, digest
 from cueback.grants import _fingerprint as policy_fingerprint
 from cueback.catalog import Catalog
@@ -169,6 +171,116 @@ class IntervalContracts(unittest.TestCase):
             else:
                 with self.assertRaises(ValueError):
                     byte_range(header, size)
+
+
+_STREAM_TICKS = st.tuples(st.sampled_from((3, 7, 24, 1000, 48000, 90000)),
+                          st.integers(-100_000, 100_000), st.integers(1, 1_000_000))
+
+
+class StreamDurationContracts(unittest.TestCase):
+    def probe_duration(self, streams, start):
+        payload = {'streams': streams, 'format': {'start_time': start, 'format_name': 'mov'}}
+        with patch.object(catalog, 'executable', return_value='ffprobe'), \
+             patch.object(catalog.subprocess, 'run', return_value=SimpleNamespace(stdout=json.dumps(payload))):
+            return catalog._duration_ms(Path('fixture.mp4'))
+
+    @given(video=_STREAM_TICKS, audio=_STREAM_TICKS, report_origin=st.booleans())
+    @example(video=(3, 22, 12), audio=(48000, 352000, 192000), report_origin=True)
+    def test_exact_stream_origin_survives_container_rounding(self, video, audio, report_origin):
+        streams = [dict(codec_type=kind, time_base=f'1/{rate}', start_pts=pts, duration_ts=ticks)
+                   for kind, (rate, pts, ticks) in (('video', video), ('audio', audio))]
+        streams += [dict(codec_type='video', disposition={'attached_pic': 1}, time_base='1/1',
+                         start_pts=-500_000, duration_ts=1_000_000)]
+        starts = [Fraction(pts, rate) for rate, pts, _ in (video, audio)]
+        stops = [Fraction(pts + ticks, rate) for rate, pts, ticks in (video, audio)]
+        origin = min(starts)
+        ticks_at_microseconds = round(origin * 1_000_000)
+        rounded = format(Decimal(ticks_at_microseconds).scaleb(-6), 'f') if report_origin else None
+        self.assertEqual(self.probe_duration(streams, rounded), math.ceil(1000 * (max(stops) - origin)))
+
+    def test_rounded_origin_can_add_a_millisecond_before_the_pts_fix(self):
+        milliseconds = z3.Int('exact_milliseconds')
+        earlier_by_seconds = z3.Real('earlier_by_seconds')
+        rounded_length = z3.ToReal(milliseconds) + 1000 * earlier_by_seconds
+        solver = z3.Solver()
+        solver.add(milliseconds > 0, earlier_by_seconds > 0, earlier_by_seconds <= z3.Q(1, 1_000_000),
+                   -z3.ToInt(-rounded_length) != milliseconds + 1)
+        self.assertEqual(solver.check(), z3.unsat)
+
+        stream = dict(codec_type='video', time_base='1/3', start_pts=22, duration_ts=12)
+        rounded = '7.333333'
+        old_duration = math.ceil(1000 * (Fraction(34, 3) - Fraction(rounded)))
+        self.assertEqual(old_duration, 4001)
+        self.assertEqual(self.probe_duration([stream], rounded), 4000)
+
+    def test_container_origin_outside_one_microsecond_is_kept(self):
+        stream = dict(codec_type='video', time_base='1/1000000', start_pts=7_000_000, duration_ts=4_000_000)
+        self.assertEqual(self.probe_duration([stream], '6.999999'), 4000)
+        self.assertEqual(self.probe_duration([stream], '6.999998'), 4001)
+
+    @given(rate=st.sampled_from((4, 8, 10, 20, 25, 40)), frame_count=st.integers(4, 300),
+           omitted_tail_frames=st.integers(1, 3))
+    @example(rate=4, frame_count=44, omitted_tail_frames=2)
+    def test_vfr_metadata_ends_one_tick_after_the_last_presentation(self, rate, frame_count,
+                                                                  omitted_tail_frames):
+        # The supplied stream duration includes one tick for the last sparse presentation.
+        endpoint = 1000 * frame_count // rate
+
+        def duration(last_frame):
+            stream = dict(codec_type='video', time_base=f'1/{rate}', start_pts=0, duration_ts=last_frame + 1)
+            return self.probe_duration([stream], '0.000000')
+
+        self.assertEqual(duration(frame_count - 1), endpoint)
+        self.assertEqual(duration(frame_count - 1 - omitted_tail_frames),
+                         endpoint - (1000 // rate) * omitted_tail_frames)
+
+
+class FastSeekContracts(unittest.TestCase):
+    @given(first_ms=st.integers(min_value=0, max_value=100_000_000),
+           format_name=st.sampled_from(('mov,mp4,m4a', ' mj2 ', 'matroska,webm', 'mpegts')),
+           origin=st.sampled_from(('0.000000', '5.000000', '-0.041667', 'N/A')))
+    @example(first_ms=1999, format_name='mov,mp4,m4a', origin='0.000000')
+    @example(first_ms=2001, format_name='mov,mp4,m4a', origin='0.000000')
+    def test_fast_and_conservative_seek_arguments_reach_the_requested_time(self, first_ms, format_name, origin):
+        clip = {'path': 'fixture.mp4'}
+        info = {'format_name': format_name, 'start_time': origin}
+        with patch.object(media, '_probe_format', return_value=info) as probe:
+            preroll = media._seek_preroll(clip, {}, first_ms)
+        if first_ms < 2000:
+            probe.assert_not_called()
+        else:
+            probe.assert_called_once()
+        fast_path = (first_ms >= 2000 and format_name in ('mov,mp4,m4a', ' mj2 ') and origin == '0.000000')
+        self.assertEqual(preroll is not None, fast_path)
+        with patch.object(media, 'executable', return_value='ffmpeg'):
+            command = media.conversion(clip, first_ms, seek_preroll_ms=preroll)
+        offsets = [i for i, argument in enumerate(command) if argument == '-ss']
+        milliseconds = [1000 * Fraction(command[i + 1]) for i in offsets]
+        self.assertEqual(sum(milliseconds), first_ms)
+        input_position = command.index('-i')
+        if fast_path:
+            before, after = offsets
+            self.assertLess(before, input_position)
+            self.assertGreater(after, input_position)
+            self.assertGreaterEqual(milliseconds[0], 1000)
+            self.assertEqual(milliseconds[0] % 1000, 0, 'input seek must start on a whole second')
+            self.assertTrue(1000 <= milliseconds[1] < 2000)
+        else:
+            only, = offsets
+            self.assertGreater(only, input_position)
+
+    def test_whole_second_rebasing_preserves_the_24_fps_frame_grid(self):
+        milliseconds = z3.Int('seek_milliseconds')
+        on_grid = (24 * milliseconds) % 1000 == 0
+        solver = z3.Solver()
+        solver.add(milliseconds >= 0, on_grid != (milliseconds % 125 == 0))
+        self.assertEqual(solver.check(), z3.unsat)
+        solver = z3.Solver()
+        solver.add(milliseconds >= 0, milliseconds % 1000 == 0, z3.Not(on_grid))
+        self.assertEqual(solver.check(), z3.unsat)
+        # A fixed one-second preroll can preserve the sum while shifting the frame grid.
+        naive_seek = 2001 - 1000
+        self.assertNotEqual(Fraction(24 * naive_seek, 1000).denominator, 1)
 
 
 def _rank(lexical, similarity):
