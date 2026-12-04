@@ -111,6 +111,18 @@ class IntervalContracts(unittest.TestCase):
         solver.add(z3.Not(z3.And(*properties)))
         self.assertEqual(solver.check(), z3.unsat)
 
+    def test_the_last_window_is_not_padded_to_sixteen_seconds(self):
+        duration = z3.Int('duration')
+        last = z3.If(duration > 16_000, duration - 16_000, 0)
+        length = duration - last
+        solver = z3.Solver()
+        solver.add(duration > 0)
+        solver.add(z3.Not(z3.And(
+            length >= 1, length <= 16_000,
+            length == z3.If(duration < 16_000, duration, 16_000))))
+        self.assertEqual(solver.check(), z3.unsat)
+        self.assertEqual(list(catalog._windows(1_000)), [(0, 1_000)])
+
     @given(size=st.integers(1, 100_000), a=st.integers(0, 200_000), b=st.integers(0, 200_000))
     def test_http_ranges_match_python_half_open_intervals(self, size, a, b):
         for header, left, right in ((f'bytes={a}-{b}', a, min(size, b+1)),
