@@ -108,3 +108,33 @@ class IntervalContracts(unittest.TestCase):
             else:
                 with self.assertRaises(ValueError):
                     byte_range(header, size)
+
+
+def _rank(lexical, similarity):
+    """Same arithmetic as the SQL ORDER BY in catalog._ranked_rows."""
+    if lexical > 0:
+        return lexical + 0.9 * max(0.0, 0.0 if similarity is None else similarity)
+    return 0.9 * similarity
+
+
+class RankingContracts(unittest.TestCase):
+    def test_exact_phrase_outranks_every_visual_only_hit(self):
+        supported, visual = z3.Reals('supported visual')
+        exact = 1 + z3.Q(9, 10) * z3.If(supported > 0, supported, 0)
+        lone = z3.Q(9, 10) * visual
+        solver = z3.Solver()
+        solver.add(supported >= -1, supported <= 1, visual > 0, visual <= 1, exact <= lone)
+        self.assertEqual(solver.check(), z3.unsat)
+        scorer = catalog._lexical_scorer('窗边的两人')
+        self.assertEqual(scorer('窗边的两人靠近'), 1.0)
+
+    def test_partial_lexical_hit_can_rank_below_a_visual_match(self):
+        # The full phrase is absent, so one of two terms scores 0.375. A lone
+        # visual match of cosine 0.9 scores 0.81 and therefore ranks higher.
+        self.assertEqual(catalog._lexical_scorer('blue train')('blue platform'), 0.375)
+        self.assertLess(_rank(0.375, None), _rank(0.0, 0.9))
+
+    def test_retained_windows_need_not_be_pairwise_disjoint(self):
+        # Half-overlap suppression does not imply disjoint intervals.
+        self.assertFalse(catalog._overlaps(9_000, 19_000, ((0, 10_000),)))
+        self.assertTrue(catalog._overlaps(5_000, 15_000, ((0, 10_000),)))
