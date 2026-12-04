@@ -594,7 +594,8 @@ class Handler(BaseHTTPRequestHandler):
         if route == '/api/capabilities' and read:
             return self.reply(200, {'version':__version__, 'protocol':1, 'mode':'team' if self.app.access.config else 'personal',
                                    'model_enabled':self.app.encoder is not None, 'can_manage':full_manager(user),
-                                   'can_scan':user.manage, 'model_fingerprint':getattr(self.app.encoder, 'fingerprint', None)})
+                                   'can_scan':user.manage, 'model_fingerprint':getattr(self.app.encoder, 'fingerprint', None),
+                                   'team_url':self.server.public_url if self.app.access.config else None})
         if route == '/api/library-folders':
             if not self.app.access.config or not full_manager(user):
                 raise PermissionError()

@@ -1,37 +1,20 @@
 """Lifecycle adapter for the native CueBack team package on fnOS."""
 
 import fcntl
-import ipaddress
 import json
 import os
 from pathlib import Path
-import re
 import select
 import signal
-import ssl
 import subprocess
 import sys
-import tempfile
 import time
-from urllib.parse import urlsplit
 
 APP = Path(__file__).resolve().parent
 # -I excludes the current directory, PYTHONPATH and user-installed modules.
 sys.path.insert(0, str(APP))
 from cueback.__main__ import main as cueback_main
-from cueback.access import Access
-from cueback.media import inspect_path
-
-DEFAULTS = {
-    'host': '127.0.0.1',
-    'port': 8312,
-    'public_url': '',
-    'allow_insecure_lan': False,
-    'model': '',
-    'data_dir': '',
-    'tls_cert': '',
-    'tls_key': '',
-}
+from fnos_config import finish_pending, initialize, json_write, pending_stage, settings_args
 
 
 def package_user():
@@ -46,107 +29,6 @@ def app_path(name):
     if not value.is_absolute():
         raise RuntimeError(f'缺少飞牛应用目录 {name}。')
     return value.resolve()
-
-
-def json_write(path, value):
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode='w', encoding='utf-8') as stream:
-        name = Path(stream.name)
-        try:
-            json.dump(value, stream, ensure_ascii=False, indent=2)
-            stream.write('\n')
-            stream.close()
-            name.replace(path)
-        finally:
-            name.unlink(missing_ok=True)
-
-
-def initialize(etc):
-    team = etc / 'team.json'
-    if not team.exists():
-        digest = os.environ.get('wizard_admin_sha256', '')
-        if not re.fullmatch(r'[a-fA-F0-9]{64}', digest):
-            raise ValueError('请在安装向导中填写管理员 token_sha256（64 位十六进制）。')
-        json_write(team, {'roots': [], 'users': [
-            {'name': 'admin', 'token_sha256': digest.lower(), 'libraries': ['*'], 'manage': True},
-        ]})
-    server = etc / 'server.json'
-    if not server.exists():
-        json_write(server, DEFAULTS)
-
-
-def absolute_path(value, key):
-    path = Path(value)
-    if not path.is_absolute():
-        raise ValueError(f'{key} 需要绝对路径。')
-    return path
-
-
-def settings_args(etc, var):
-    server = json.loads((etc / 'server.json').read_text(encoding='utf-8'))
-    if not isinstance(server, dict) or server.keys() - DEFAULTS.keys():
-        raise ValueError('server.json 包含未知设置。')
-    settings = DEFAULTS | server
-    for key, value in settings.items():
-        if type(value) is not type(DEFAULTS[key]):
-            raise ValueError(f'server.json 的 {key} 类型不正确。')
-    host = ipaddress.ip_address(settings['host'])
-    port = settings['port']
-    if '%' in str(host) or not 1024 <= port <= 65535:
-        raise ValueError('监听地址应为 IPv4 或 IPv6，端口范围为 1024–65535。')
-    url = settings['public_url']
-    lan = settings['allow_insecure_lan']
-    tls = settings['tls_cert'], settings['tls_key']
-    if bool(tls[0]) != bool(tls[1]):
-        raise ValueError('TLS 证书和私钥需要同时设置。')
-    origin = urlsplit(url)
-    if url:
-        if (any(character.isspace() for character in url) or origin.scheme not in ('http', 'https')
-                or not origin.hostname or origin.username is not None or origin.password is not None
-                or origin.path not in ('', '/') or origin.query or origin.fragment or url.endswith(('?', '#'))):
-            raise ValueError('public_url 应设置为包含协议、主机和可选端口的站点根地址。')
-        if origin.port == 0:
-            raise ValueError('public_url 端口无效。')
-        if origin.scheme != 'https' and (not lan or tls[0]):
-            raise ValueError('团队入口需要 HTTPS。可信局域网测试可显式开启 HTTP。')
-    if (tls[0] or not host.is_loopback) and not url:
-        raise ValueError('外部监听或内置 TLS 需要 public_url。')
-    if not host.is_loopback and not tls[0] and (not lan or origin.scheme != 'http'):
-        raise ValueError('外部监听需内置 TLS，或显式配置局域网 HTTP 入口。')
-
-    team = etc / 'team.json'
-    roots = Access(team).settings().get('roots', [])
-    data = absolute_path(settings['data_dir'], 'data_dir') if settings['data_dir'] else var / 'data'
-    data = data.resolve()
-    for entry in roots:
-        root = inspect_path(Path(entry), directory=True).path
-        if data.is_relative_to(root) or root.is_relative_to(data):
-            raise ValueError('媒体根目录与持久数据目录须分开。')
-        # Open the directory using the actual package user before accepting it.
-        with os.scandir(root):
-            pass
-    if not settings['data_dir']:
-        data.mkdir(mode=0o700, exist_ok=True)
-    with tempfile.TemporaryFile(dir=data):
-        pass
-
-    args = ['serve', '--team-config', str(team), '--data-dir', str(data), '--host', str(host), '--port', str(port)]
-    if url:
-        args += ['--public-url', url]
-    if lan:
-        args.append('--allow-insecure-lan')
-    if settings['model']:
-        model = absolute_path(settings['model'], 'model')
-        if model.suffix.lower() != '.litertlm' or not model.is_file():
-            raise ValueError('model 应指向外置 .litertlm 普通文件。')
-        with model.open('rb'):
-            pass
-        args += ['--model', str(model)]
-    if tls[0]:
-        cert = absolute_path(tls[0], 'tls_cert')
-        key = absolute_path(tls[1], 'tls_key')
-        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key, password='')
-        args += ['--cert', str(cert), '--key', str(key)]
-    return args
 
 
 def process_birth(pid):
@@ -253,8 +135,12 @@ def main():
         return cueback_main()
     if command == 'team-token':
         return cueback_main()
-    if command not in ('init', 'check', 'start', 'stop', 'status'):
-        raise ValueError('用法：main start|stop|status|check|team-token')
+    if command == 'model-check':
+        from cueback.embedding import make_encoder
+        make_encoder(sys.argv[2]).close()
+        return 0
+    if command not in ('init', 'check', 'start', 'stop', 'status', 'entrypoint'):
+        raise ValueError('用法：main start|stop|status|check|entrypoint|team-token')
     var = app_path('TRIM_PKGVAR')
     state = var / 'control'
     service = Service(state)
@@ -270,11 +156,20 @@ def main():
         elif command != 'start' or service.status() != 0:
             etc = app_path('TRIM_PKGETC')
             if command == 'init':
-                initialize(etc)
-            if command == 'start':
-                service.start(settings_args(etc, var))
-            elif command == 'check':
-                settings_args(etc, var)
+                initialize(etc, var)
+            elif command == 'entrypoint':
+                pending = pending_stage(etc)
+                _, entry = settings_args(etc, var, stage=pending, check_files=False)
+                label = '待核验，服务启动后的入口' if pending is not None else '服务启动后的入口'
+                print(f'{label}为 {entry}')
+            else:
+                entry = finish_pending(etc, var)
+                if command == 'check' and entry is not None:
+                    return 0
+                args, entry = settings_args(etc, var, probe=command == 'start')
+                if command == 'start':
+                    service.start(args)
+                print(f'服务启动后的入口为 {entry}')
     return 0
 
 

@@ -2,7 +2,7 @@
 set -eu
 
 # A restored installation may already have its team configuration.
-if [ -n "${TRIM_PKGETC:-}" ] && [ -f "$TRIM_PKGETC/team.json" ]; then
+if [ -n "${TRIM_PKGETC:-}" ] && { [ -e "$TRIM_PKGETC/team.json" ] || [ -L "$TRIM_PKGETC/team.json" ]; }; then
     exit 0
 fi
 value=${wizard_admin_sha256:-}

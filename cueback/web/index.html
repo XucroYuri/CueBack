@@ -62,6 +62,7 @@
       <div class="sidebar-foot">
         <button class="outline-btn" id="add-library" type="button" hidden><svg aria-hidden="true"><use href="#i-plus"/></svg>添加片库</button>
         <button class="outline-btn" id="library-access" type="button" hidden><svg aria-hidden="true"><use href="#i-info"/></svg>片库权限</button>
+        <button class="plain-btn" id="connection-open" aria-haspopup="dialog" type="button" hidden>连接信息</button>
         <p class="model-note" id="model-note"></p>
       </div>
     </aside>
@@ -105,6 +106,13 @@
   <template id="candidate-template"><button type="button" class="candidate"><span class="thumb"><svg aria-hidden="true"><use href="#i-film"/></svg><img alt="" width="176" height="99" loading="lazy" decoding="async" hidden></span><span class="candidate-body"><strong class="candidate-title"></strong><span class="candidate-meta"></span><span class="evidence"></span><span class="candidate-state"></span></span></button></template>
   <template id="hit-template"><button type="button" class="hit"><span class="thumb"><svg aria-hidden="true"><use href="#i-play"/></svg><img alt="" width="112" height="63" loading="lazy" decoding="async" hidden></span><span class="hit-body"><strong class="hit-time timecode"></strong><span class="hit-evidence"></span><span class="hit-meta"></span></span></button></template>
   <dialog id="login-dialog" aria-labelledby="login-title"><form id="login-form"><div class="dialog-head"><h2 id="login-title">登录团队服务</h2><button class="icon-btn" type="button" data-close aria-label="关闭登录框"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div><p class="dialog-copy" id="login-copy">首次连接请使用管理员分配给你的访问令牌。个人工作区请从桌面助手重新打开。</p><label for="token">访问令牌</label><input id="token" type="password" required autocomplete="current-password" autofocus><p class="form-error" id="login-error" role="status"></p><div class="dialog-actions"><button type="submit" class="primary-btn">登录</button></div></form></dialog>
+  <dialog id="connection-dialog" aria-labelledby="connection-title">
+    <div class="dialog-head"><h2 id="connection-title">连接团队服务</h2><button class="icon-btn" type="button" data-close aria-label="关闭连接信息" autofocus><svg aria-hidden="true"><use href="#i-close"/></svg></button></div>
+    <label for="connection-url">工作台网址</label><input id="connection-url" type="text" readonly>
+    <p id="connection-hint" class="dialog-copy"></p>
+    <div id="connection-cli"><label for="connection-command">在本地终端登录</label><input id="connection-command" type="text" readonly><p class="dialog-copy">使用自己的成员令牌登录，再运行 <code>cueback skill install</code> 供本地 Agent 使用。</p></div>
+    <p id="connection-state" class="model-note"></p>
+  </dialog>
   <dialog id="access-dialog" aria-labelledby="access-title">
     <div class="dialog-head"><h2 id="access-title">片库权限</h2><button class="icon-btn" type="button" data-close aria-label="关闭片库权限" autofocus><svg aria-hidden="true"><use href="#i-close"/></svg></button></div>
     <p class="dialog-copy" id="access-role"></p>

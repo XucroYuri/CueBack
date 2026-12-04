@@ -211,6 +211,13 @@ try {
   assert.equal(memberRequests.length, 0);
   assert.ok(await js(page, `!document.body.textContent.includes(${JSON.stringify(admin)})`));
 
+  await click(page, '#connection-open');
+  await waitFor(page, "document.querySelector('#connection-dialog').open");
+  assert.equal(await js(page, "document.querySelector('#connection-url').value"), url);
+  assert.equal(await js(page, "document.querySelector('#connection-command').value"), `cueback login --url '${url}'`);
+  assert.ok(await js(page, "document.querySelector('#connection-hint').textContent.includes('仅在服务器本机')"));
+  await key(page, 'Escape');
+
   const apiPath = `/api/libraries/${main}/members`;
   const entry = mainEntry(main);
   await js(page, `document.querySelector(${JSON.stringify(entry)}).focus()`);

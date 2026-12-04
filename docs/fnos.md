@@ -1,18 +1,43 @@
 # 在 x86_64 飞牛 fnOS 安装 CueBack 团队服务
 
-[cueback-team-x86_64.fpk](../artifacts/fnos/cueback-team-x86_64.fpk) 使用飞牛官方 fnpack 1.3.4 生成。包内有 CueBack 团队服务与 Web 工作台、CPython 3.12.15、LiteRT-LM 0.20.0 和启用了 libx264 的 FFmpeg/FFprobe 5.1.9。运行时由 fnOS 以 `cueback_team` 包用户启动，无需 Docker、系统 Python、系统 FFmpeg 或联网安装依赖。EmbeddingGemma 2 权重单独准备。留空时提供已有目录、字幕检索和媒体功能。[模型说明](model.md) · [团队服务](team.md)
+[cueback-team-x86_64.fpk](../artifacts/fnos/cueback-team-x86_64.fpk) 的包版本为 `0.1.1`，由飞牛官方 fnpack 1.3.4 生成。包内含 CueBack `0.1.0` 团队服务与 Web 工作台、CPython 3.12.15、LiteRT-LM 0.20.0 和启用了 libx264 的 FFmpeg/FFprobe 5.1.9。fnOS 以 `cueback_team` 包用户运行服务，无需 Docker、系统 Python、系统 FFmpeg 或联网安装依赖。EmbeddingGemma 2 权重单独准备。模型留空时仍可索引片库、检索片名和字幕、预览和续播。[模型说明](model.md) · [团队服务](team.md)
 
-随仓库构建的成品为本地手动安装用的无签名包。支持签名校验的 fnOS 会显示相应安全提示，具体是否允许安装由设备版本和策略决定。上架包需要飞牛开发者证书。当前验证环境为 Debian 12 x86_64（glibc 2.36），运行控制使用 `/proc` 和 Linux 5.4 起提供的 pidfd。fnOS 应用中心真机安装、授权界面、升级与卸载保留行为待实机验收。[官方手动安装](https://developer.fnnas.com/docs/quick-started/test-application/) · [官方签名说明](https://developer.fnnas.com/docs/quick-started/app-signing/)
+成品为本地手动安装用的无签名包。设备版本和策略决定签名提示及是否允许安装。上架包需要飞牛开发者证书。当前版本在 Debian 12 x86_64（glibc 2.36）验证，服务控制依赖 Linux 5.4 起提供的 pidfd。应用中心的安装界面、授权及升级、卸载行为仍需在目标 fnOS 验证。[官方手动安装](https://developer.fnnas.com/docs/quick-started/test-application/) · [官方签名说明](https://developer.fnnas.com/docs/quick-started/app-signing/)
 
-## 安装与首次配置
+## 首次安装
 
-1. 在可信电脑的 CueBack 仓库运行 `python3 -m cueback team-token`。保留 `token` 供管理员登录，并将 `token_sha256` 填入安装向导。应用中心选择「手动安装」，打开 `.fpk`，选择安装卷，填写管理员摘要。
-2. 在「应用设置 → 授权目录」授权 `cueback_team` 实际需要读取的媒体、模型和证书。外置持久目录还需写权限。使用应用账户能访问的绝对路径，例如 `/vol1/团队媒体`。媒体库路径使用实际目录，应用会拒绝路径中的符号链接。挂载和 ACL 由 fnOS 管理。[官方应用权限](https://developer.fnnas.com/docs/core-concepts/privilege/)
-3. 由 NAS 管理员在受限配置目录编辑 `server.json` 和 `team.json`。文件写完后，在应用设置提交「检查当前配置」，然后在应用中心停止、启动。用浏览器或 CueBack 团队客户端打开配置的站点地址，输入 `token`。首次由全库管理员在工作台添加 `roots` 下的目录。
+1. 在可信电脑的 CueBack 仓库运行 `python3 -m cueback team-token`。保留 `token` 供管理员登录。在 fnOS 应用中心选择「手动安装」，打开安装包、选择安装卷，将 `token_sha256` 填入原生向导。
+2. 选择下表中的访问方式，填写监听 IP 和端口。端口范围为 1024–65535，默认 8312。使用同机 HTTPS 反代时，将代理的站点根路径转发至回环监听地址，并原样传递客户端的 `Host`。直接 HTTPS 使用与入口主机名匹配、客户端信任的证书链及无口令 PEM 私钥，URL 端口须与监听端口相同。
+3. 按需填写媒体根目录、`.litertlm` 文件与外置数据目录的 NAS 绝对路径。媒体根目录须为可读可遍历的实际目录，路径各级使用实体目录。外置持久目录须已存在、可写、与媒体及应用安装目录分开，并使用本地文件系统。数据位置留空使用应用自己的 `var/data`。
+4. 已授权的路径可在安装时核验。首次安装后才能授权时，在向导选择「安装后核验」。若安装界面提供立即启动选项，将它关闭。安装后在「应用设置 → 授权目录」给 `cueback_team` 授予媒体、模型和证书所在目录读取权限，给外置数据目录授予读写权限。提交「检查配置」并启动。授权或挂载修正后可重新检查。若待核验的路径本身填错，可卸载这次尚未启用的安装，再填写向导。恢复已有数据或升级时使用原配置。[官方用户向导](https://developer.fnnas.com/docs/core-concepts/wizard/) · [官方应用权限](https://developer.fnnas.com/docs/core-concepts/privilege/)
+5. 根据下表打开 Web 工作台或连接团队客户端，用 `token` 登录。全库管理员可从向导设定的媒体根目录下选择片库并启动索引。
 
-也可在设备端使用官方 `appcenter-cli install-fpk cueback-team-x86_64.fpk --env config.env`。环境文件只需一行 `wizard_admin_sha256=<管理员摘要>`，手动安装的信任提示以应用中心界面为准。[官方测试流程](https://developer.fnnas.com/docs/quick-started/test-application/)
+| 访问方式 | 向导设置 | 启动后的访问地址 |
+| --- | --- | --- |
+| 仅 NAS 本机（默认） | 回环 IP，如默认 `127.0.0.1` 或 `::1` | 从 NAS 本机打开 `http://127.0.0.1:8312` 或对应的回环地址和端口 |
+| 同机 HTTPS 反代 | 回环 IP，加上浏览器使用的 HTTPS 站点根地址 | 打开所填 HTTPS 地址，例如 `https://cueback.example.net` |
+| 直接 HTTPS | NAS 监听 IP、HTTPS 站点根地址、证书链与私钥路径 | 打开所填 HTTPS 地址，例如 `https://cueback.example.net:8312` |
+| 可信内网 HTTP | NAS 当前网卡的私有 IPv4、IPv4 链路本地或 IPv6 ULA 地址 | `http://所填IP:端口`，IPv6 URL 使用方括号。令牌随 HTTP 明文传输，仅用于可信网段，避免端口转发 |
 
-应用 ID 是 `cueback-team`。应用中心提供启动、停止与状态。以下路径是 fnOS 应用目录下稳定的入口，系统会指向所选卷。[官方应用框架](https://developer.fnnas.com/docs/core-concepts/framework/)
+包只绑定明文模式中所选的地址。向导的内网 HTTP 模式要求在当前网卡上实际配置该私有地址，并拒绝通配监听、公网地址与非本机地址。若网卡地址变化，可由管理员更新原配置并检查后重启。应用中心负责运行控制，工作台和客户端使用表中的地址。脚本命令 `main entrypoint` 在 fnOS 生命周期环境中显示当前配置的入口，待授权时也可查询。
+
+### 使用环境文件安装
+
+在设备端可通过官方 `appcenter-cli install-fpk cueback-team-x86_64.fpk --env config.env` 使用同一向导字段。原有仅包含 `wizard_admin_sha256=<管理员摘要>` 的文件仍可用，默认生成仅回环监听、空媒体根目录与默认持久目录的配置。[官方测试流程](https://developer.fnnas.com/docs/quick-started/test-application/)
+
+| 变量 | 值 |
+| --- | --- |
+| `wizard_admin_sha256` | `team-token` 生成的 64 位十六进制摘要 |
+| `wizard_network_mode` | `loopback`（默认）、`proxy`、`https` 或 `lan` |
+| `wizard_host`、`wizard_port` | 监听 IP 与端口，默认分别为 `127.0.0.1` 和 `8312` |
+| `wizard_public_url` | `proxy` 或 `https` 模式的 HTTPS 站点根地址，其余模式留空 |
+| `wizard_tls_cert`、`wizard_tls_key` | `https` 模式的证书与私钥绝对路径，其余模式留空 |
+| `wizard_media_root`、`wizard_model`、`wizard_data_dir` | 可选的媒体根目录、模型文件、持久目录绝对路径 |
+| `wizard_path_check` | `now`（默认）安装时核验，`after_grant` 保存输入并在授权后核验 |
+
+## 现有部署与配置管理
+
+应用 ID 保持 `cueback-team`。有现存配置的安装或升级会保留原文件与数据；恢复了其中一份配置时，安装回调沿用旧版默认值补齐缺失的文件。以下入口由 fnOS 指向所选卷。[官方应用框架](https://developer.fnnas.com/docs/core-concepts/framework/)
 
 | 路径 | 用途 |
 | --- | --- |
@@ -22,11 +47,9 @@
 | `/var/apps/cueback-team/var/data` | 默认 SQLite、索引、收藏、工作台成员授权及预览缓存 |
 | `/var/apps/cueback-team/var/control/service.log` | 当前运行日志，上一次启动记录为 `service.previous.log` |
 
-配置文件初始权限为 `0600`。修改配置时保持 `cueback_team` 可读，原子替换 `team.json`。应用在每次请求读取团队权限，令牌撤销和库级授权立即影响后续请求。网络、TLS、模型及数据设置在启动时读取。使用普通本地文件系统保存 SQLite，并在移动或备份持久目录前停止服务。卸载前备份 `etc` 和默认 `var/data`，也可选用已授权的外置持久目录保存数据。包脚本保留外置文件。
+新文件的权限为 `0600`。已有部署可继续使用 `server.json` 的 `host`、`port`、`public_url`、`allow_insecure_lan`、`model`、`data_dir`、`tls_cert` 和 `tls_key` 字段。在应用设置中提交「检查配置」，然后停止并启动以应用服务参数。团队权限按请求读取，修改时请保持 `cueback_team` 可读并原子替换 `team.json`。卸载前备份应用的配置和持久数据。包脚本保留外置文件。移动或备份数据前先停止服务。
 
-### 媒体路径与成员访问
-
-在 `team.json` 中给出媒体根目录。`token_sha256` 用各成员由 `team-token` 生成的实际摘要替换。`libraries` 为工作台中登记的库 ID，`["*"]` 用于全库管理员。团队成员的库级授权由 CueBack 执行，所有媒体读取都使用 fnOS 包用户的文件权限。[团队权限模型](team.md)
+添加其他媒体根目录或成员时，可按下列结构由部署管理员更新 `team.json`。`libraries` 为工作台中登记的库 ID，`["*"]` 用于全库管理员。团队成员的库级授权由 CueBack 执行，媒体读取使用 fnOS 包用户的文件权限。[团队权限模型](team.md)
 
 ```json
 {
@@ -38,51 +61,31 @@
 }
 ```
 
-### HTTPS 反向代理
-
-默认只监听 `127.0.0.1:8312`。在同一台 NAS 上运行具备可信证书的 HTTPS 反代，转发站点根路径至 `http://127.0.0.1:8312`，传递原始 HTTP `Host`（含非默认端口时保留端口），并填写客户端使用的 HTTPS 地址。浏览器和团队客户端统一使用该地址。
-
-```json
-{
-  "host": "127.0.0.1",
-  "port": 8312,
-  "public_url": "https://cueback.example.net",
-  "model": "/vol1/模型/embeddinggemma-2-740m.litertlm",
-  "data_dir": "/vol1/应用持久数据/CueBack"
-}
-```
-
-`model` 指向可读取的 `.litertlm` 文件。`data_dir` 指向已存在、包用户可写、与媒体根目录分开的目录。`model` 或 `data_dir` 可各自留空，分别采用无模型模式和默认 `var/data`。
-
-### 直接 HTTPS 或局域网测试
-
-直接 HTTPS 将 `host` 设为 NAS 网卡 IP 或 `0.0.0.0`，将 `public_url` 设为对应证书和端口的地址，例如 `https://cueback.example.net:8312`。额外设置绝对路径 `tls_cert`（PEM 证书链）与 `tls_key`（PEM 私钥，包用户可读，无口令）。端口可设为 1024–65535，绑定冲突会由启动脚本报出。服务通过 URL 的主机与端口检查 `Host`，客户端应统一使用配置的站点地址。
-
-仅在可信局域网临时测试明文 HTTP 时，将 `host` 设为实际网卡 IP 或 `0.0.0.0`、`public_url` 设为客户端使用的 `http://` 地址、显式加上 `"allow_insecure_lan": true`。明文连接会传输令牌。应用中心管理服务，Web 工作台通过上述地址打开。
-
 ## 从当前源码构建
 
-构建机为 Linux x86_64，需 Python 3.11+、`curl`、`tar`、`xz`。在 Debian 12 构建需 `gcc`、`make`、`pkg-config`、`dpkg-deb`。脚本先验证锁定依赖的 SHA-256，再从当前工作区复制 CueBack 服务源码和 Web 资源，编译 FFmpeg/FFprobe，并调用官方 `fnpack build`。Python 发布包与 LiteRT wheel 在构建时解开，运行时无需 pip 操作。FFmpeg 仅提供本地媒体处理，网络协议、采集设备和依赖外部库的可选组件已关掉，libx264 随包静态链接。[依赖锁](../deploy/fnos/sources.json) · [官方 fnpack](https://developer.fnnas.com/docs/cli/fnpack/)
+构建机为 Linux x86_64，需 Python 3.11+、`curl`、`tar`、`xz`。在 Debian 12 构建需 `gcc`、`make`、`pkg-config`、`dpkg-deb`。脚本先验证锁定依赖的 SHA-256，再复制当前工作区的 CueBack 源码和 Web 资源，编译 FFmpeg/FFprobe，并调用官方 `fnpack build`。FPK 版本取自包的 [manifest](../deploy/fnos/package/manifest)。FFmpeg 仅提供本地媒体处理，关闭了网络协议、采集设备及使用外部库的可选组件，libx264 随包静态链接。[依赖锁](../deploy/fnos/sources.json) · [官方 fnpack](https://developer.fnnas.com/docs/cli/fnpack/)
 
 ```sh
 python3 scripts/build-fnos.py
 ```
 
-在其他 Linux x86_64 主机上可以用已安装上述编译工具的 Debian 12 镜像来编译媒体工具。打包仍调用宿主上的官方 fnpack，运行时也直接由 fnOS 启动。此处用 `buildpack-deps:bookworm` 举例，复现时可填写自己的已固定镜像摘要。
+在其他 Linux x86_64 主机可用装有编译工具的 Debian 12 镜像。本次构建使用本机已有的 Debian 12 工具镜像。
 
 ```sh
-python3 scripts/build-fnos.py --media-builder-image buildpack-deps:bookworm
+python3 scripts/build-fnos.py --offline --media-builder-image node:20.20.2-bookworm
 ```
 
-`--offline` 使用 `artifacts/fnos/cache/` 中经校验的输入及本地编译镜像。默认使用 `--nosign` 生成调试包。正式构建时传入 `--sign` 使用 fnpack 中导入的证书，或传入 `--key /safe/developer.key --cert /safe/developer.crt`。输出包括 `.fpk`、`SHA256SUMS`、`PAYLOAD-SHA256SUMS` 和 `media-sources/` 中对应的 FFmpeg/x264 源码及编译脚本。发布二进制时应同时提供其对应源码。fnpack 会写入生成的应用归档元数据，依赖与 CueBack 内容可复核，外层包摘要不承诺跨次相同。[FFmpeg GPL 说明](https://ffmpeg.org/legal.html)
+`--offline` 使用 [构建缓存](../artifacts/fnos/cache/) 中经校验的输入及本地编译镜像。默认使用 `--nosign` 生成调试包。正式构建时传入 `--sign` 使用 fnpack 中导入的证书，或传入 `--key /safe/developer.key --cert /safe/developer.crt`。输出包括安装包、[总校验和](../artifacts/fnos/SHA256SUMS)、[内容校验和](../artifacts/fnos/PAYLOAD-SHA256SUMS)以及[对应的 FFmpeg/x264 源码及编译脚本](../artifacts/fnos/media-sources/)。发布二进制时应同时提供对应源码。fnpack 会写入生成的应用归档元数据，依赖与 CueBack 内容可复核。[FFmpeg GPL 说明](https://ffmpeg.org/legal.html)
 
-## 本地冒烟
+## 本地验证
 
-以下命令解开正式构建产物，使用 Debian 12 容器模拟 fnOS 的私有目录与生命周期变量。容器关闭外部网络，应用文件、权重和媒体以只读方式挂载。把 `--model` 指向已有权重，可复验真实推理、中文检索、预览与 Range。省略该参数可复验基础服务。
+[冒烟脚本](../deploy/fnos/smoke.py) 解开实际安装包，在无外部网络的 Debian 12 容器内临时配置测试网卡地址，并以非 root UID 执行 FPK 内的生命周期脚本。应用文件、权重及媒体为只读挂载。传入已有权重可复验真实模型加载、中文语义检索、预览与 Range。省略 `--model` 则验证无模型模式。
 
 ```sh
-python3 -B deploy/fnos/smoke.py \
-  --model /path/to/embeddinggemma-2-740m.litertlm
+python3 -B deploy/fnos/smoke.py
+python3 -B deploy/fnos/smoke.py --model /path/to/embeddinggemma-2-740m.litertlm
 ```
 
-实际成品为 85,137,544 字节，SHA-256 为 `7028ada432df49c649bf0c919004c79fa2a7f6b8c4c440ab195d352744ec2e59`。Debian 12 容器以 UID 1000 通过安装回调与重试、配置检查、启动与停止状态、端口占用、LAN、HTTPS、令牌与库级权限、预览和源片 Range、续播及外置目录重启恢复。外置 740M 权重模式通过真实模型加载及中文语义检索。解包对照了 CueBack 源文件哈希，权重文件数量为 0。[总校验和](../artifacts/fnos/SHA256SUMS) · [权重模式记录](../artifacts/fnos/smoke.log) · [无权重模式记录](../artifacts/fnos/smoke-no-model.log)
+成品为 **85,147,564 字节**，SHA-256 为 `b4f10a34ee3952356cfc71f362cfedc8f332224bf7522cafa33abe2fd550146f`。解包比对了 16 个内容校验和及 13 个向导、权限和生命周期文件，包内权重数为 0。[总校验和](../artifacts/fnos/SHA256SUMS) · [内容校验和](../artifacts/fnos/PAYLOAD-SHA256SUMS)
+
+同一成品以 UID 1000 通过回环、HTTPS 反代、内网 IPv4/IPv6 和直接 TLS 安装，覆盖端口冲突、路径与授权失败、发布回滚、重试、部分配置恢复及升级保留。两轮均验证了令牌与库级权限、预览和原片 Range、续播、外置目录重启恢复。真实 740M 模型模式下，中文「红色画面」的语义检索把红色合成片段排在首位。[无模型记录](../artifacts/fnos/smoke-no-model.log) · [模型记录](../artifacts/fnos/smoke.log)

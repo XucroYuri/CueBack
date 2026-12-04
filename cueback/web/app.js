@@ -174,6 +174,7 @@
     if ($('library-dialog').open) $('library-dialog').close();
     resetFolderBrowser();
     if ($('access-dialog').open) $('access-dialog').close();
+    if ($('connection-dialog').open) $('connection-dialog').close();
     if ($('keys-dialog').open) $('keys-dialog').close();
     applyView('results', false);
     writeHistory('replaceState', false);
@@ -1103,8 +1104,28 @@
     } else return false;
     return true;
   }
+  function openConnection() {
+    if (state.caps?.mode !== 'team') return;
+    const endpoint = new URL(state.caps.team_url || location.origin);
+    const host = endpoint.hostname;
+    const isLoopback = host === 'localhost' || host === '[::1]' || /^127(?:\.\d+){3}$/.test(host);
+    const isPrivate = /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|169\.254\.)/.test(host) && /^\d+(\.\d+){3}$/.test(host)
+      || /^\[(f[cd]|fe[89ab])/.test(host);
+    const wildcard = host === '0.0.0.0' || host === '[::]';
+    const cliSupported = !wildcard && /^[a-z0-9.:[\]-]+$/i.test(host) && (endpoint.protocol === 'https:' || isLoopback || isPrivate);
+    $('connection-url').value = endpoint.origin;
+    text('connection-hint', wildcard ? '请管理员将对外地址配置为同事可访问的 IP 或 HTTPS 域名。'
+      : isLoopback ? '此地址仅在服务器本机可用。团队成员需要服务器的局域网地址或 HTTPS 入口。'
+      : !cliSupported ? '浏览器可使用此网址。连接 CLI 时请向管理员获取受信的 HTTPS 地址或私网 IP 入口。'
+      : '同事可以在浏览器打开此网址，或将它填入 CueBack Team 启动器。');
+    $('connection-cli').hidden = !cliSupported;
+    $('connection-command').value = cliSupported ? `cueback login --url '${endpoint.origin}'${endpoint.protocol === 'http:' && !isLoopback ? ' --allow-insecure-lan' : ''}` : '';
+    text('connection-state', state.caps.model_enabled ? '服务已加载语义模型。' : '当前提供片名和字幕检索，管理员可在服务器配置语义模型。');
+    dialogOpen($('connection-dialog'));
+  }
   function renderWorkspace() {
     const caps = state.caps;
+    $('connection-open').hidden = caps?.mode !== 'team';
     const scope = state.libraries.filter((lib) => !state.scope.size || state.scope.has(String(lib.id)));
     text('results-heading', state.favoritesView ? '我的收藏' : '候选影片');
     text('service', state.locked ? '等待团队登录' : caps ? (caps.mode === 'personal' ? '个人工作区' : '团队工作区') : state.stage === 'offline' ? '服务不可用' : '连接服务中');
@@ -1528,6 +1549,8 @@
     });
   }
   $('add-library').addEventListener('click', openLibrary);
+  $('connection-open').addEventListener('click', openConnection);
+  for (const id of ['connection-url', 'connection-command']) $(id).addEventListener('focus', () => $(id).select());
   $('library-access').addEventListener('click', openAccess);
   $('switch-account').addEventListener('click', () => {
     $('access-dialog').close();

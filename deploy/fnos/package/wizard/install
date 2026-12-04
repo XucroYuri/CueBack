@@ -4,16 +4,103 @@
     "items": [
       {
         "type": "tips",
-        "helpText": "先在可信电脑上运行 python3 -m cueback team-token。保留 token 用于登录，在此仅填写 token_sha256。安装后在应用设置授权目录，再配置媒体、权重和访问地址。"
+        "helpText": "先在可信电脑上运行 python3 -m cueback team-token。保留 token 用于登录，在此仅填写 token_sha256。"
       },
       {
         "type": "password",
         "field": "wizard_admin_sha256",
-        "label": "初始管理员令牌的 SHA-256 摘要",
+        "label": "管理员令牌的 SHA-256 摘要",
         "rules": [
           {"required": true, "message": "请输入 token_sha256"},
           {"pattern": "^[a-fA-F0-9]{64}$", "message": "请输入 64 位十六进制 SHA-256 摘要"}
         ]
+      }
+    ]
+  },
+  {
+    "stepTitle": "选择服务入口",
+    "items": [
+      {
+        "type": "select",
+        "field": "wizard_network_mode",
+        "label": "访问方式",
+        "initValue": "loopback",
+        "options": [
+          {"label": "仅 NAS 本机（默认）", "value": "loopback"},
+          {"label": "同机 HTTPS 反向代理", "value": "proxy"},
+          {"label": "直接 HTTPS（提供证书和私钥）", "value": "https"},
+          {"label": "可信内网 HTTP（明文传输令牌）", "value": "lan"}
+        ]
+      },
+      {
+        "type": "tips",
+        "helpText": "本机和同机 HTTPS 反代使用回环 IP。可信内网 HTTP 填 NAS 当前的私有 IPv4 或 IPv6 ULA，避免端口转发。启动后打开 http://所填IP:端口，IPv6 地址在 URL 中加方括号。HTTPS 模式打开下方填写的完整站点地址。"
+      },
+      {
+        "type": "text",
+        "field": "wizard_host",
+        "label": "监听 IP",
+        "initValue": "127.0.0.1",
+        "rules": [{"required": true, "message": "请输入 NAS 的监听 IP"}]
+      },
+      {
+        "type": "text",
+        "field": "wizard_port",
+        "label": "服务端口",
+        "initValue": "8312",
+        "rules": [
+          {"required": true, "message": "请输入服务端口"},
+          {"pattern": "^[0-9]{1,5}$", "message": "请输入 1024–65535 之间的整数"}
+        ]
+      },
+      {
+        "type": "text",
+        "field": "wizard_public_url",
+        "label": "HTTPS 入口（本机和内网 HTTP 留空）"
+      },
+      {
+        "type": "text",
+        "field": "wizard_tls_cert",
+        "label": "PEM 证书链绝对路径（仅直接 HTTPS）"
+      },
+      {
+        "type": "text",
+        "field": "wizard_tls_key",
+        "label": "无口令 PEM 私钥绝对路径（仅直接 HTTPS）"
+      }
+    ]
+  },
+  {
+    "stepTitle": "选择媒体和数据位置",
+    "items": [
+      {
+        "type": "text",
+        "field": "wizard_media_root",
+        "label": "媒体根目录绝对路径（可留空）"
+      },
+      {
+        "type": "text",
+        "field": "wizard_model",
+        "label": "EmbeddingGemma 2 .litertlm 绝对路径（可留空）"
+      },
+      {
+        "type": "text",
+        "field": "wizard_data_dir",
+        "label": "持久数据目录绝对路径（留空使用应用数据目录）"
+      },
+      {
+        "type": "select",
+        "field": "wizard_path_check",
+        "label": "目录核验时机",
+        "initValue": "now",
+        "options": [
+          {"label": "安装时核验（已授权或全部留空）", "value": "now"},
+          {"label": "安装后核验（需要先到应用设置授权）", "value": "after_grant"}
+        ]
+      },
+      {
+        "type": "tips",
+        "helpText": "选安装后核验时，安装完成后到应用设置 → 授权目录，授予媒体、模型和证书所在目录读取权限，授予外置持久数据目录读写权限，再提交「检查配置」并启动。持久目录须已存在，并与媒体根目录分开。"
       }
     ]
   }

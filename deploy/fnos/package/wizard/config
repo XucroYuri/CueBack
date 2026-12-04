@@ -1,10 +1,14 @@
 [
   {
-    "stepTitle": "检查服务配置",
+    "stepTitle": "检查配置",
     "items": [
       {
         "type": "tips",
-        "helpText": "通过应用设置授权媒体、模型和外置数据目录。服务设置和团队权限保存在 /var/apps/cueback-team/etc 下的 server.json 和 team.json。更新文件后提交此向导可检查配置。服务参数需停止再启动，team.json 权限按请求即时读取。"
+        "helpText": "首次安装选择了安装后核验时，先在应用设置 → 授权目录授权媒体、模型和证书所在目录，外置数据目录需要读写权限。提交本页会核验并启用待安装配置。启动后，通过向导填写的 HTTPS 地址或可信内网 IP 和端口打开服务。本机模式使用 NAS 回环地址。"
+      },
+      {
+        "type": "tips",
+        "helpText": "已有部署可编辑应用配置目录中的 server.json 和 team.json，再提交本页检查。服务参数需停止再启动，团队权限按请求读取。"
       },
       {
         "type": "switch",

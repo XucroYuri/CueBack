@@ -1169,9 +1169,6 @@ class Catalog:
         if not limit or not library_ids:
             return []
         query = query.strip()
-        model_query = None
-        if query and encoder is not None:
-            model_query = _fingerprint(encoder), _encode(encoder, "encode_query", query)
         with closing(self._connect()) as db:
             # Hold one read snapshot across selecting scope, ranking and resolving candidate metadata.
             db.execute("BEGIN")
@@ -1189,6 +1186,19 @@ class Catalog:
                 rows = db.execute(_RESULT + """ WHERE a.library_id IN (SELECT id FROM scope)
                                   AND c.kind='window' AND c.start_ms=0 ORDER BY a.title,a.id""")
                 return _select_results(rows, query, limit)
+            model_query = None
+            if encoder is not None:
+                fingerprint = _fingerprint(encoder)
+                # Before the first film's vectors commit, lexical results are already available.
+                # Probe the authorized libraries in this snapshot before waiting for inference.
+                has_vector = db.execute('''SELECT 1 FROM scope s
+                        CROSS JOIN vector_generations g ON g.library_id=s.id AND g.fingerprint=?
+                        CROSS JOIN assets a ON a.library_id=s.id
+                        CROSS JOIN clips c ON c.asset_id=a.id AND c.kind='window'
+                        CROSS JOIN vectors v ON v.clip_id=c.id AND v.fingerprint=g.fingerprint
+                        LIMIT 1''', (fingerprint,)).fetchone()
+                if has_vector:
+                    model_query = fingerprint, _encode(encoder, 'encode_query', query)
             if model_query and candidate_index is not None:
                 # The provider oversamples within each library and validates rowids against
                 # this read snapshot before handing them to the exact ranker.

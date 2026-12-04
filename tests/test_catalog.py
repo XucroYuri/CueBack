@@ -483,6 +483,9 @@ class CatalogTests(unittest.TestCase):
                 current = {row["id"]: row["status"] for row in peer.libraries()}
                 self.assertEqual(current, {self.lid: "scanning", oid: "ready"})
                 self.assertEqual(len(peer.search("", [self.lid, oid], 5)), 2)
+                with patch.object(encoder, 'encode_query', side_effect=AssertionError('no publishable vectors')):
+                    self.assertEqual(peer.search('something else', [self.lid], 5, encoder), [])
+                    self.assertEqual([hit['kind'] for hit in peer.search('first', [self.lid], 5, encoder)], ['title'])
             finally:
                 release.set()
             self.assertEqual(first.result(timeout=5)["status"], "ready")

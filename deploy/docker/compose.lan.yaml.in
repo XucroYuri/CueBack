@@ -1,0 +1,73 @@
+# Generated values are quoted YAML scalars. Run from the new instance directory.
+name: $project
+
+x-runtime: &runtime
+  image: $image
+  pull_policy: never
+  user: $identity
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,noexec,mode=1777
+  # -c keeps the application's image working directory on Python's module path.
+  entrypoint: [python, -B, -c, "from runpy import run_path; run_path('/etc/cueback/lan_preflight.py', run_name='__main__')"]
+  environment:
+    HOME: /var/lib/cueback/storage
+    CUEBACK_INSTANCE: $project
+    CUEBACK_MEDIA_PROBE: $media_probe
+  volumes:
+    - type: bind
+      source: $media
+      target: /media
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: $model
+      target: /models/embeddinggemma-2-740m.litertlm
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: ./auth
+      target: /etc/cueback
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: $data
+      target: /var/lib/cueback
+      bind: {create_host_path: false}
+
+services:
+  server:
+    <<: *runtime
+    restart: unless-stopped
+    stop_grace_period: 1m
+    ports:
+      - target: 8312
+        published: $port
+        host_ip: $bind_ip
+        protocol: tcp
+    command: [serve, --data-dir, /var/lib/cueback/storage, --team-config, /etc/cueback/team.json,
+              --model, /models/embeddinggemma-2-740m.litertlm, --host, 0.0.0.0, --port, '8312',
+              --allow-insecure-lan, --public-url, $public_url]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          from http.client import HTTPConnection;
+          conn = HTTPConnection('127.0.0.1', 8312, timeout=3);
+          conn.request('HEAD', '/', headers={'Host': '0.0.0.0:8312'});
+          raise SystemExit(conn.getresponse().status != 200)
+      interval: 5s
+      timeout: 5s
+      start_period: 1m
+      retries: 6
+
+  preflight:
+    <<: *runtime
+    profiles: [tools]
+    network_mode: none
+    command: [check]

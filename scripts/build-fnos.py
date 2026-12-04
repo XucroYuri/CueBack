@@ -12,7 +12,6 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-import tomllib
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -70,11 +69,9 @@ def build_media(cache, output, image, jobs, offline):
         raise RuntimeError('Built FFmpeg must provide the libx264 encoder.')
 
 
-def package(stage, cache, media, version):
+def package(stage, cache, media):
     shutil.copytree(DEPLOY / 'package', stage, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
     app = stage / 'app'
-    root_manifest = stage / 'manifest'
-    root_manifest.write_text(re.sub(r'^version=.*$', f'version={version}', root_manifest.read_text(), flags=re.M))
     for command in (stage / 'cmd').iterdir():
         command.chmod(0o755)
     icons = ROOT / 'desktop' / 'src-tauri' / 'icons'
@@ -122,7 +119,6 @@ def main():
         parser.error('Build on Debian 12 (glibc 2.36) or specify --media-builder-image.')
     if not re.search(r'^litert-lm-api==0\.20\.0\s*$', (ROOT / 'requirements-model.txt').read_text(), re.M):
         raise RuntimeError('Update the fnOS lock and wheel selection for the current LiteRT requirement.')
-    version = tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']['version']
     lock = json.loads((DEPLOY / 'sources.json').read_text())
     cache = ARTIFACTS / 'cache'
     fnpack = download_inputs(cache, lock, args.offline)
@@ -131,7 +127,7 @@ def main():
         stage = work / 'package'
         media = work / 'media'
         build_media(cache, media, args.media_builder_image, args.jobs, args.offline)
-        app = package(stage, cache, media, version)
+        app = package(stage, cache, media)
         command = [fnpack, 'build', '--directory', stage]
         if args.key:
             command += ['--key', args.key.resolve(strict=True), '--cert', args.cert.resolve(strict=True)]
@@ -148,7 +144,7 @@ def main():
         digest = sha256(result)
         (ARTIFACTS / 'SHA256SUMS').write_text(f'{digest}  {FILENAME}\n')
         payload = sorted(p for p in (app / 'cueback').rglob('*') if p.is_file())
-        payload += [app / 'fnos.py', app / 'python/bin/ffmpeg', app / 'python/bin/ffprobe']
+        payload += sorted(app.glob('fnos*.py')) + [app / 'python/bin/ffmpeg', app / 'python/bin/ffprobe']
         (ARTIFACTS / 'PAYLOAD-SHA256SUMS').write_text(''.join(
             f'{sha256(path)}  {path.relative_to(app)}\n' for path in payload))
         print(f'{result}\n{result.stat().st_size} bytes\nSHA-256 {digest}')
