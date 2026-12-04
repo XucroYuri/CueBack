@@ -136,8 +136,10 @@ USearch 时脚本报告依赖不可用并以 2 退出；应用侧仍可使用 `V
   `library_id` 属于请求范围。
 - 单个库的构建、缓存复用和发布都在 `fcntl.flock`（POSIX）或
   `msvcrt.locking`（Windows）的文件锁内进行，并叠加进程内线程锁。
-- 新 generation 的索引、manifest 和文件摘要全部写完并 `fsync` 后，才用原子
-  `os.replace` 切换当前指针。失败时旧指针保持不变；搜索不会退回读取过期指针。
+- 新 generation 的索引、manifest 和文件摘要全部写完并 `fsync` 后，才切换当前指针。
+  仅当磁盘上的 `index.usearch` 与 manifest 中的 `index_sha256` 一致时才复用同名
+  generation；否则会整目录替换，避免同数据摘要保持损坏文件。失败时旧指针保持
+  不变；搜索不会退回读取过期指针。
 - 索引文件载入前校验 SHA-256；载入失败、构建失败或并发变化都走精确回退。
 
 本地缓存目录权限为仅当前用户可访问。默认位置在工作区外：

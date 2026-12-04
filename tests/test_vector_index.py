@@ -346,6 +346,30 @@ class VectorIndexTests(unittest.TestCase):
         self.assertEqual(outcome.catalog_results, ({"id": "catalog-exact"},))
         self.assertEqual(calls, [("query", [self.library_id])])
 
+    def test_force_rebuild_replaces_corrupt_index_with_same_data_digest(self):
+        asset_id = self.add_asset()
+        self.add_vectors(asset_id, [[1, 0, 0, 0], [0, 1, 0, 0]])
+        index = vector_index.VectorIndex(self.catalog._database, self.cache)
+        with patch.object(vector_index, '_load_backend', return_value=(_backend(), None)):
+            first = index.refresh(
+                [self.library_id], self.encoder, allowed_library_ids=[self.library_id],
+            )[0]
+            self.assertFalse(first.cache_hit)
+            index_file = next((self.cache / 'generations').glob('*/index.usearch'))
+            digest_before = vector_index._file_digest(index_file)
+            index_file.write_bytes(b'corrupted-bytes')
+            second = index.refresh(
+                [self.library_id], self.encoder, allowed_library_ids=[self.library_id], force=True,
+            )[0]
+            outcome = index.search(
+                'query', [self.library_id], 10, self.encoder,
+                allowed_library_ids=[self.library_id], fallback=False,
+            )
+        self.assertEqual(vector_index._file_digest(index_file), digest_before)
+        self.assertFalse(second.cache_hit)
+        self.assertEqual(outcome.backend, 'usearch')
+        self.assertEqual(len(outcome.candidates), 2)
+
     def test_corrupt_index_falls_back_to_exact(self):
         asset_id = self.add_asset()
         self.add_vectors(asset_id, [[1, 0, 0, 0], [0, 1, 0, 0]])

@@ -556,21 +556,40 @@ def _manifest_for(cache_dir: Path, key: str, library: _Library, fingerprint: str
         return None
 
 
+def _published_index(cache_dir: Path, key: str, library: _Library, fingerprint: str,
+                     manifest: dict[str, Any]) -> _CachedIndex | None:
+    """Return the current cache entry only when pointer, manifest and index bytes agree."""
+    cached = _manifest_for(
+        cache_dir, key, library, fingerprint, str(manifest["backend_version"]),
+    )
+    if cached is None:
+        return None
+    index_sha256 = manifest.get("index_sha256")
+    if (cached.manifest.get("data_digest") != manifest.get("data_digest")
+            or cached.manifest.get("index_sha256") != index_sha256
+            or cached.manifest.get("generation") != manifest.get("generation")):
+        return None
+    try:
+        if _file_digest(cached.index_path) != index_sha256:
+            return None
+    except OSError:
+        return None
+    return cached
+
+
 def _publish(cache_dir: Path, key: str, library: _Library, fingerprint: str,
              state: _LibraryState, manifest: dict[str, Any], temporary: Path) -> _CachedIndex:
     generation = str(manifest["generation"])
     destination = cache_dir / "generations" / generation
+    existing = _published_index(cache_dir, key, library, fingerprint, manifest)
+    if existing is not None:
+        _remove_tree(temporary)
+        return existing
     if destination.is_symlink():
         destination.unlink()
     if destination.exists():
-        existing = _manifest_for(cache_dir, key, library, fingerprint, str(manifest["backend_version"]))
-        if existing is not None and existing.manifest.get("data_digest") == manifest["data_digest"]:
-            _remove_tree(temporary)
-        else:
-            _remove_tree(destination)
-            os.rename(temporary, destination)
-    else:
-        os.rename(temporary, destination)
+        _remove_tree(destination)
+    os.rename(temporary, destination)
     _fsync_directory(destination.parent)
     manifest_path = destination / "manifest.json"
     _write_json_atomic(manifest_path, manifest)
