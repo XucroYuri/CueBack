@@ -451,3 +451,29 @@ class LibraryIdentityContracts(unittest.TestCase):
             second = library.add_library(str(root))
             self.assertEqual(first['id'], second['id'])
             self.assertEqual(library.libraries()[0]['id'], first['id'])
+
+
+def _attachments(root):
+    return {movie.name: [item.name for item in sidecars] for movie, sidecars in catalog._walk(root)}
+
+
+class SubtitleAttachmentContracts(unittest.TestCase):
+    def test_a_language_suffix_attaches_to_the_longest_existing_stem(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            for name in ('film.mp4', 'film.en.mp4', 'film.en.srt', 'film.srt', 'notes.srt'):
+                (root / name).write_bytes(b'fixture')
+            attached = _attachments(root)
+            self.assertEqual(attached['film.en.mp4'], ['film.en.srt'])
+            self.assertEqual(attached['film.mp4'], ['film.srt'])
+            self.assertNotIn('notes.srt', attached['film.mp4'] + attached['film.en.mp4'])
+
+    def test_a_sidecar_does_not_cross_directories_or_shorter_prefixes(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            (root / 'film.mp4').write_bytes(b'fixture')
+            nested = root / 'film'
+            nested.mkdir()
+            (nested / 'film.srt').write_bytes(b'fixture')
+            self.assertEqual(_attachments(root)['film.mp4'], [])
+            self.assertEqual(_attachments(root), {'film.mp4': []})
