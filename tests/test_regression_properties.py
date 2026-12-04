@@ -510,3 +510,38 @@ class ByteRangeContracts(unittest.TestCase):
         self.assertEqual((start, stop, partial), (0, 1, True))
         with self.assertRaises(ValueError):
             byte_range('bytes=100-100', 100)
+
+
+class _VectorEncoder:
+    def __init__(self, vector):
+        self.vector = vector
+
+    def encode_query(self, text):
+        return self.vector
+
+
+class VectorContracts(unittest.TestCase):
+    def test_nonzero_finite_vectors_normalize_to_unit_length(self):
+        values = [z3.Real(f'v{index}') for index in range(3)]
+        scale = z3.Real('scale')
+        norm = z3.Real('norm')
+        scaled = [value / scale for value in values]
+        solver = z3.Solver()
+        solver.add(*(z3.And(value > -100, value < 100) for value in values))
+        solver.add(z3.Or(*(value != 0 for value in values)))
+        largest = values[0]
+        for value in values[1:]:
+            largest = z3.If(z3.Abs(value) > z3.Abs(largest), value, largest)
+        solver.add(scale == z3.Abs(largest), scale > 0)
+        solver.add(norm > 0)
+        solver.add(norm * norm == z3.Sum(*(item * item for item in scaled)))
+        solver.add(z3.Not(z3.And(norm >= 1, norm <= z3.Sqrt(len(values)))))
+        self.assertEqual(solver.check(), z3.unsat)
+
+    def test_zero_nan_and_text_vectors_are_rejected(self):
+        for vector in ((), [0, 0], [float('nan'), 1], [float('inf'), 1], '12'):
+            with self.subTest(vector=vector):
+                with self.assertRaises(catalog.ModelError):
+                    catalog._encode(_VectorEncoder(vector), 'encode_query', '蓝色')
+        unit = catalog._encode(_VectorEncoder([3, 4]), 'encode_query', '蓝色')
+        self.assertAlmostEqual(math.hypot(*unit), 1.0)
