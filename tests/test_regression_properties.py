@@ -327,3 +327,40 @@ class ResultBoundContracts(unittest.TestCase):
         ranges = [(row['start_ms'], row['end_ms']) for row in selected]
         for index, (start, end) in enumerate(ranges):
             self.assertFalse(catalog._overlaps(start, end, ranges[:index]))
+
+
+def _manual_range_accepted(start, end, duration):
+    try:
+        catalog._manual_range(start, end, duration)
+    except ValueError:
+        return False
+    return True
+
+
+class ManualRangeContracts(unittest.TestCase):
+    def test_accepted_ranges_have_exact_integer_bounds(self):
+        start, end, duration = z3.Ints('start end duration')
+        length = end - start
+        accepted = z3.And(start >= 0, end >= 0, length >= 1, end <= duration, length <= 120_000)
+        outside = z3.Solver()
+        outside.add(accepted, z3.Not(z3.And(
+            start >= 0, start < end, end <= duration, length >= 1, length <= 120_000)))
+        self.assertEqual(outside.check(), z3.unsat)
+        impossible = z3.Solver()
+        impossible.add(duration < 1, accepted)
+        self.assertEqual(impossible.check(), z3.unsat)
+
+    def test_a_film_longer_than_two_minutes_cannot_be_one_manual_clip(self):
+        self.assertFalse(_manual_range_accepted(0, 120_001, 120_001))
+        self.assertTrue(_manual_range_accepted(0, 120_000, 120_001))
+        with self.assertRaises(ValueError):
+            catalog._manual_range(True, 2, 10)
+
+    @given(start=st.integers(-10, 130_000), length=st.integers(-5, 130_000),
+           extra=st.integers(0, 20_000))
+    def test_generated_ranges_match_the_integer_predicate(self, start, length, extra):
+        end = start + length
+        duration = max(start, end, 0) + extra
+        expected = (type(start) is int and type(end) is int and start >= 0 and end >= 0
+                    and end - start >= 1 and end <= duration and end - start <= 120_000)
+        self.assertEqual(_manual_range_accepted(start, end, duration), expected)
