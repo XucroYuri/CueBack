@@ -447,6 +447,24 @@ class AccessContracts(unittest.TestCase):
         self.assertFalse(delegated.allows(library + '-other'))
         self.assertFalse(full_manager(delegated))
 
+    def test_a_media_root_allows_descendants_but_not_siblings(self):
+        with TemporaryDirectory() as temp:
+            base = Path(temp).resolve()
+            allowed = base / 'allowed'
+            child = allowed / 'child'
+            sibling = base / 'sibling'
+            child.mkdir(parents=True)
+            sibling.mkdir()
+            config = base / 'team.json'
+            config.write_text(json.dumps({'roots': [str(allowed)], 'users': []}), encoding='utf-8')
+            access = Access(config, base / 'grants.sqlite3')
+            access.grant_root(child)
+            access.grant_root(allowed)
+            with self.assertRaises(PermissionError):
+                access.grant_root(sibling)
+            with self.assertRaises(PermissionError):
+                access.grant_root(base)
+
 
 class PolicyFingerprintContracts(unittest.TestCase):
     def test_dictionary_key_order_does_not_change_policy(self):
