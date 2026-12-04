@@ -1,9 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod service;
+#[path = "../../shared/windows.rs"]
+mod shared_windows;
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::ipc::CapabilityBuilder;
 use tauri::webview::NewWindowResponse;
@@ -20,27 +21,8 @@ fn next_label(prefix: &str) -> String {
     format!("{prefix}-{}", NEXT_WINDOW.fetch_add(1, Ordering::Relaxed))
 }
 
-fn launcher_page(url: &Url) -> bool {
-    let trusted = if cfg!(windows) {
-        url.scheme() == "http" && url.host_str() == Some("tauri.localhost")
-    } else {
-        url.scheme() == "tauri" && url.host_str() == Some("localhost")
-    };
-    trusted
-        && url.port().is_none()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.query().is_none()
-        && url.fragment().is_none()
-        && matches!(url.path(), "" | "/" | "/index.html")
-}
-
 fn require_launcher(window: &WebviewWindow) -> Result<(), String> {
-    if window.label() == "launcher" && launcher_page(&window.url().map_err(|e| e.to_string())?) {
-        Ok(())
-    } else {
-        Err("请从 CueBack 启动器打开媒体库。".into())
-    }
+    shared_windows::require_launcher(window, "请从 CueBack 启动器打开媒体库。")
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq)]
@@ -226,40 +208,6 @@ async fn choose_library(window: WebviewWindow, app: AppHandle) -> Result<Option<
         .transpose()
 }
 
-fn team_url(address: &str) -> Result<Url, String> {
-    use std::net::IpAddr;
-
-    let url = Url::parse(address.trim())
-        .map_err(|_| "请填写完整服务地址，例如 https://media.example.org。")?;
-    if !matches!(url.scheme(), "https" | "http")
-        || url.host().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err("请填写服务地址，并在团队窗口输入连接凭证。".into());
-    }
-    if url.scheme() == "http" {
-        let ip = url
-            .host_str()
-            .unwrap_or_default()
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>();
-        let local = match ip {
-            Ok(IpAddr::V4(ip)) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
-            Ok(IpAddr::V6(ip)) => {
-                ip.is_unique_local() || ip.is_loopback() || ip.is_unicast_link_local()
-            }
-            Err(_) => url.host_str() == Some("localhost"),
-        };
-        if !local {
-            return Err("请使用 HTTPS。局域网测试可以使用服务的内网 IP 地址。".into());
-        }
-    }
-    Ok(url)
-}
-
 #[tauri::command]
 async fn connect_team(
     window: WebviewWindow,
@@ -267,21 +215,8 @@ async fn connect_team(
     address: String,
 ) -> Result<(), String> {
     require_launcher(&window)?;
-    let url = team_url(&address)?;
-    let origin = url.origin();
-    // Team content has its own cookie store and no local or remote capability.
-    WebviewWindowBuilder::new(&app, next_label("team"), WebviewUrl::External(url))
-        .title(format!("CueBack · {}", origin.ascii_serialization()))
-        .inner_size(1280.0, 800.0)
-        .min_inner_size(620.0, 440.0)
-        .incognito(true)
-        .on_navigation(move |target| {
-            matches!(target.scheme(), "http" | "https")
-                && target.origin() == origin
-                && target.username().is_empty()
-                && target.password().is_none()
-        })
-        .on_new_window(|_, _| NewWindowResponse::Deny)
+    let url = shared_windows::team_url(&address)?;
+    shared_windows::team_window(&app, next_label("team"), url)
         .build()
         .map_err(|e| format!("无法打开团队媒体库。{e}"))?;
     Ok(())
@@ -297,17 +232,7 @@ fn main() {
             choose_library
         ])
         .setup(|app| {
-            WebviewWindowBuilder::new(
-                app,
-                "launcher",
-                WebviewUrl::App(PathBuf::from("index.html")),
-            )
-            .title("CueBack 闪回")
-            .inner_size(660.0, 720.0)
-            .min_inner_size(360.0, 540.0)
-            .on_navigation(launcher_page)
-            .on_new_window(|_, _| NewWindowResponse::Deny)
-            .build()?;
+            shared_windows::open_launcher(app, "CueBack 闪回", 720.0, 540.0)?;
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -335,24 +260,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn team_address_keeps_credentials_out_of_urls() {
-        assert!(team_url("https://media.example/team/").is_ok());
-        assert!(team_url("http://192.168.1.8:8080").is_ok());
-        for address in [
-            "file:///etc",
-            "javascript:void(0)",
-            "tauri://localhost",
-            "http://media.example",
-            "http://1.1.1.1",
-            "https://user:p@media.example",
-            "https://media.example?token=x",
-            "https://media.example/#x",
-        ] {
-            assert!(team_url(address).is_err());
-        }
-    }
-
-    #[test]
     fn launcher_actions_are_fixed_and_cannot_carry_paths() {
         for (source, expected) in [
             ("\"start\"", LauncherAction::Start),
@@ -372,29 +279,6 @@ mod tests {
             "null",
         ] {
             assert!(serde_json::from_str::<LauncherAction>(source).is_err());
-        }
-    }
-
-    #[test]
-    fn only_the_bundled_launcher_entry_is_trusted() {
-        let (entry, other_page, with_query, with_port) = if cfg!(windows) {
-            (
-                "http://tauri.localhost/index.html",
-                "http://tauri.localhost/other.html",
-                "http://tauri.localhost/index.html?next=1",
-                "http://tauri.localhost:9000/index.html",
-            )
-        } else {
-            (
-                "tauri://localhost/index.html",
-                "tauri://localhost/other.html",
-                "tauri://localhost/index.html?next=1",
-                "tauri://localhost:9000/index.html",
-            )
-        };
-        assert!(launcher_page(&Url::parse(entry).unwrap()));
-        for address in [other_page, with_query, with_port] {
-            assert!(!launcher_page(&Url::parse(address).unwrap()));
         }
     }
 }
