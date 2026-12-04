@@ -240,6 +240,41 @@ class SearchScopeContracts(unittest.TestCase):
             self.assertEqual(Catalog(root / 'data').search('蓝色', [], 5, encoder), [])
             encoder.encode_query.assert_not_called()
 
+    def test_duplicate_ids_search_once_but_unknown_ids_differ_by_api(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            media = root / 'films'
+            media.mkdir()
+            (media / 'scene.mp4').write_bytes(b'scope-fixture')
+            token = 'scope-token'
+            config = root / 'team.json'
+            config.write_text(json.dumps({'roots': [str(media)], 'users': [
+                {'name': 'owner', 'token_sha256': digest(token), 'libraries': ['*'], 'manage': True},
+                {'name': 'none', 'token_sha256': digest('no-library-token'), 'libraries': []},
+            ]}), encoding='utf-8')
+            app = Application(root / 'data', config)
+            library_id = app.catalog.add_library(str(media))['id']
+            with patch('cueback.catalog._duration_ms', return_value=1000):
+                app.catalog.scan(library_id)
+            self.assertEqual(len(app.catalog.search('', [library_id, library_id], 5)), 1)
+            with self.assertRaises(KeyError):
+                app.catalog.search('', ['missing-library'], 5)
+            server = Server(('127.0.0.1', 0), app)
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                request = Request(server.public_url + '/api/search',
+                                  data=json.dumps({'query': '', 'library_ids': [library_id]}).encode(),
+                                  headers={'Authorization': 'Bearer no-library-token',
+                                           'Content-Type': 'application/json'})
+                with build_opener().open(request, timeout=5) as response:
+                    self.assertEqual(json.load(response)['results'], [])
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
+                app.close()
+
 
 class LexicalScoreContracts(unittest.TestCase):
     def test_nonempty_scores_stay_between_zero_and_one(self):
