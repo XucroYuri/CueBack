@@ -571,6 +571,54 @@ class TokenContracts(unittest.TestCase):
                 thread.join()
                 app.close()
 
+    def test_logout_removes_only_the_cookie_session(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            config = root / 'team.json'
+            token = 'logout-token'
+            config.write_text(json.dumps({'roots': [], 'users': [
+                {'name': 'admin', 'token_sha256': digest(token), 'libraries': ['*'], 'manage': True},
+            ]}), encoding='utf-8')
+            app = Application(root / 'data', config)
+            server = Server(('127.0.0.1', 0), app)
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def login():
+                    request = Request(server.public_url + '/api/session',
+                                      data=json.dumps({'token': token}).encode(),
+                                      headers={'Content-Type': 'application/json'})
+                    with build_opener().open(request, timeout=5) as response:
+                        return response.headers['Set-Cookie'].split(';', 1)[0]
+
+                def capabilities(cookie=None, bearer=None):
+                    headers = {}
+                    if cookie:
+                        headers['Cookie'] = cookie
+                    if bearer:
+                        headers['Authorization'] = 'Bearer ' + bearer
+                    request = Request(server.public_url + '/api/capabilities', headers=headers)
+                    try:
+                        with build_opener().open(request, timeout=5) as response:
+                            return response.status
+                    except HTTPError as error:
+                        return error.code
+
+                first, second = login(), login()
+                logout = Request(server.public_url + '/api/logout', data=b'{}',
+                                 headers={'Content-Type': 'application/json', 'Cookie': first})
+                with build_opener().open(logout, timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertIsNone(response.headers.get('Set-Cookie'))
+                self.assertEqual(capabilities(cookie=first), 401)
+                self.assertEqual(capabilities(cookie=second), 200)
+                self.assertEqual(capabilities(bearer=token), 200)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
+                app.close()
+
     def test_a_session_lasts_exactly_twenty_four_hours(self):
         with TemporaryDirectory() as temp:
             root = Path(temp).resolve()
