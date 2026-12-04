@@ -19,14 +19,15 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from secrets import token_hex
-from typing import Any, Callable, Iterable
+from typing import Any, BinaryIO, Callable, Iterable
 
 from .catalog import _current_path, _encode, _fingerprint, _root_info, _root_key
+from .media import file_signature
 
 
 __all__ = [
@@ -53,6 +54,7 @@ _VECTOR_BATCH = 256
 _MAX_POINTER_BYTES = 64 * 1024
 _MAX_MANIFEST_BYTES = 128 * 1024 * 1024
 _MAX_REUSED_MANIFEST_BYTES = 16 * 1024 * 1024
+_BUFFERED_GRAPH_BYTES = 32 * 1024 * 1024
 _CACHE_DIR_ENV = "CUEBACK_VECTOR_INDEX_DIR"
 _LOCKS: dict[str, threading.Lock] = {}
 _LOCKS_GUARD = threading.Lock()
@@ -169,7 +171,7 @@ class _CachedIndex:
 class _LoadedIndex:
     index: Any
     lock: threading.Lock
-    identity: tuple[Path, str, str, str]
+    identity: tuple[Path, str, str, str, str]
 
 
 def default_cache_dir() -> Path:
@@ -197,11 +199,13 @@ def _digest(payload: Any) -> str:
     return hashlib.sha256(_canonical(payload)).hexdigest()
 
 
-def _file_digest(path: Path) -> str:
+def _file_digest(path: Path, *, copy_to: BinaryIO | None = None) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
+            if copy_to is not None:
+                copy_to.write(chunk)
     return digest.hexdigest()
 
 
@@ -661,22 +665,43 @@ def _write_index(database: Path, cache_dir: Path, fingerprint: str,
 
 def _load_index(cached: _CachedIndex, backend: _Backend) -> _LoadedIndex:
     manifest = cached.manifest
-    slot = (cached.index_path.parent.parent, manifest["library_id"], manifest["model_fingerprint"])
-    identity = (cached.index_path, manifest["index_sha256"], backend.version, _digest(_index_parameters()))
+    path = cached.index_path
+    slot = (path.parent.parent, manifest["library_id"], manifest["model_fingerprint"])
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise VectorIndexError("USearch 索引文件无效")
+    signature = file_signature(info)
+    expected = manifest["index_sha256"]
+    identity = (path, expected, backend.version, _digest(_index_parameters()), signature)
     with _LOADED_GUARD:
         loaded = _LOADED.get(slot)
         if loaded is not None and loaded.identity == identity:
             return loaded
-    if _file_digest(cached.index_path) != manifest["index_sha256"]:
-        raise VectorIndexError("USearch 索引完整性校验失败")
-    index = backend.Index.restore(
-        cached.index_path,
-        view=False,
-        expansion_add=_EXPANSION_ADD,
-        expansion_search=_EXPANSION_SEARCH,
-    )
+    with ExitStack() as snapshot:
+        # Restore only the bytes hashed here. A private file bounds the Python buffer for large graphs.
+        if info.st_size <= _BUFFERED_GRAPH_BYTES:
+            with path.open("rb") as stream:
+                source: bytes | Path = stream.read(info.st_size + 1)
+            if len(source) != info.st_size:
+                raise VectorIndexError("USearch 索引文件在载入期间已变化")
+            digest = hashlib.sha256(source).hexdigest()
+        else:
+            directory = snapshot.enter_context(tempfile.TemporaryDirectory(prefix="cueback-graph-"))
+            source = Path(directory) / "index.usearch"
+            with source.open("xb") as copy:
+                digest = _file_digest(path, copy_to=copy)
+        if digest != expected:
+            raise VectorIndexError("USearch 索引完整性校验失败")
+        index = backend.Index.restore(
+            source,
+            view=False,
+            expansion_add=_EXPANSION_ADD,
+            expansion_search=_EXPANSION_SEARCH,
+        )
     if index is None or len(index) != int(manifest["count"]):
         raise VectorIndexError("USearch 索引载入失败")
+    if file_signature(path.lstat()) != signature:
+        raise VectorIndexError("USearch 索引文件在载入期间已变化")
     with _LOADED_GUARD:
         loaded = _LOADED.get(slot)
         if loaded is None or loaded.identity != identity:

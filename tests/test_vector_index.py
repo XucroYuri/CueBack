@@ -68,8 +68,9 @@ class FakeIndex:
         Path(path).write_bytes(pickle.dumps((self.ndim, self.vectors)))
 
     @classmethod
-    def restore(cls, path, view=False, **kwargs):
-        ndim, vectors = pickle.loads(Path(path).read_bytes())
+    def restore(cls, source, view=False, **kwargs):
+        data = source if isinstance(source, bytes) else Path(source).read_bytes()
+        ndim, vectors = pickle.loads(data)
         index = cls(ndim=ndim)
         index.vectors = vectors
         return index
@@ -553,16 +554,70 @@ class VectorIndexTests(unittest.TestCase):
             self.catalog._database, self.cache,
             exact_search=lambda *args: [{"id": "safe-exact"}],
         )
-        with patch.object(vector_index, "_load_backend", return_value=(_backend(), None)):
-            index.refresh([self.library_id], self.encoder, allowed_library_ids=[self.library_id])
-            index_file = next((self.cache / "generations").glob("*/index.usearch"))
-            index_file.write_bytes(b"corrupt")
-            outcome = index.search(
-                "query", [self.library_id], 10, self.encoder,
-                allowed_library_ids=[self.library_id],
-            )
-        self.assertTrue(outcome.exact)
-        self.assertEqual(outcome.catalog_results, ({"id": "safe-exact"},))
+        scope = [self.library_id]
+
+        def search():
+            return index.search('query', scope, 10, self.encoder, allowed_library_ids=scope)
+
+        self.addCleanup(vector_index.clear_process_cache)
+        with patch.object(vector_index, '_load_backend', return_value=(_backend(), None)):
+            index.refresh(scope, self.encoder, allowed_library_ids=scope)
+            graph = self.current_generation() / 'index.usearch'
+            original = graph.read_bytes()
+            expected = search()
+            self.assertEqual(expected.backend, 'usearch')
+            for damage in (b'', b'corrupt', original + b'extra bytes'):
+                with self.subTest(damage_length=len(damage)):
+                    graph.write_bytes(damage)
+                    warmed = search()
+                    vector_index.clear_process_cache()
+                    self.assertEqual(search(), warmed)
+                    self.assertTrue(warmed.exact)
+                    self.assertEqual(warmed.catalog_results, ({'id': 'safe-exact'},))
+                    graph.write_bytes(original)
+                    self.assertEqual(search(), expected)
+
+    def test_graph_restore_uses_the_checked_snapshot(self):
+        clip, = self.add_vectors(self.add_asset(), [[1, 0, 0, 0]])
+        scope = [self.library_id]
+        index = vector_index.VectorIndex(self.catalog._database, self.cache, exact_search=lambda *args: [])
+        self.addCleanup(vector_index.clear_process_cache)
+        with patch.object(vector_index, '_load_backend', return_value=(_backend(), None)):
+            index.refresh(scope, self.encoder, allowed_library_ids=scope)
+            graph = self.current_generation() / 'index.usearch'
+            original = graph.read_bytes()
+            restore = FakeIndex.restore
+            for buffered, scenario in product((False, True), ('stable', 'changed', 'restore failed')):
+                with self.subTest(buffered=buffered, scenario=scenario):
+                    vector_index.clear_process_cache()
+                    graph.write_bytes(original)
+                    snapshots = []
+
+                    def read_snapshot(source, **options):
+                        snapshots.append(source)
+                        if scenario == 'changed':
+                            graph.write_bytes(b'fixture graph changed during restore')
+                        self.assertIsInstance(source, bytes if buffered else Path)
+                        data = source if buffered else source.read_bytes()
+                        self.assertEqual(data, original)
+                        if scenario == 'restore failed':
+                            raise RuntimeError('fixture restore failure')
+                        return restore(source, **options)
+
+                    limit = len(original) if buffered else len(original) - 1
+                    with patch.object(vector_index, '_BUFFERED_GRAPH_BYTES', limit), \
+                         patch.object(FakeIndex, 'restore', side_effect=read_snapshot):
+                        result = index.search('query', scope, 1, self.encoder, allowed_library_ids=scope)
+                    self.assertEqual(len(snapshots), 1)
+                    if not buffered:
+                        self.assertFalse(snapshots[0].parent.exists())
+                    if scenario == 'stable':
+                        self.assertEqual([candidate.clip_id for candidate in result.candidates], [clip])
+                    else:
+                        self.assertTrue(result.exact)
+                        reason = ('索引文件在载入期间已变化' if scenario == 'changed' else 'fixture restore failure')
+                        self.assertIn(reason, result.fallback_reason)
+                        self.assertFalse(vector_index._LOADED)
 
     def test_hot_search_checks_only_the_selected_manifest_record(self):
         clip, *_ = self.add_vectors(self.add_asset(), [[1, 0, 0, 0], [0, 1, 0, 0], [-1, 0, 0, 0]])
