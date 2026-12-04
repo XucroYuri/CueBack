@@ -17,6 +17,7 @@ import uuid
 import weakref
 from contextlib import closing, contextmanager
 from fractions import Fraction
+from functools import lru_cache
 from operator import mul
 from pathlib import Path
 
@@ -887,8 +888,10 @@ def _add_semantic_hits(db, fingerprint, unit, candidates=None):
         return  # No indexed asset for this generation; lexical hits still have their own evidence.
     if len(unit) != model[0]:
         raise ModelError("查询向量与同指纹的片库向量维数不同")
-    unpack = struct.Struct(f"<{len(unit)}f").unpack
-
+    vector = struct.Struct(f"<{len(unit)}f")
+    unpack = vector.unpack
+    # Keep at most 3 MiB of packed vector keys within this scoring pass.
+    @lru_cache(maxsize=min(1024, 3 * 1024**2 // max(1, vector.size)))
     def cosine(blob):
         # Preserve per-product rounding so tied scores still use the catalog's tie-breakers.
         dot = math.fsum(map(mul, unit, unpack(blob)))

@@ -402,7 +402,7 @@ class CatalogTests(unittest.TestCase):
                     before = db.total_changes
                     with patch.object(catalog.math, 'fsum', wraps=math.fsum) as sum_scores:
                         add_hits(db, *args, **options)
-                        self.assertEqual(sum_scores.call_count, 4)
+                        self.assertEqual(sum_scores.call_count, len({1, -1, title_score, window_score}))
                     scores = {(kind, start): similarity for kind, start, similarity in db.execute(
                         'SELECT kind, start_ms, similarity FROM hits')}
                     observed.append((scores, db.total_changes - before))
