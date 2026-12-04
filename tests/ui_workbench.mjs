@@ -1,3 +1,4 @@
+import {startChrome, shutdown} from './chrome.mjs';
 // Real browser smoke test, no npm dependencies. Requires Chrome, FFmpeg and Python.
 import assert from 'node:assert/strict';
 import {spawn, spawnSync} from 'node:child_process';
@@ -48,39 +49,15 @@ function makeFixtures() {
     '-threads', '1', '-pix_fmt', 'yuv420p', join(media, 'asset-c.mp4')]);
 }
 const python = process.env.CUEBACK_PYTHON || 'python3';
-const chromePath = process.env.CUEBACK_CHROME || 'google-chrome';
 let service;
-let chrome, stderr = '', buffer = Buffer.alloc(0), nextId = 0, session;
-const pending = new Map();
-function call(method, params={}, sessionId=session) {
-  const id = ++nextId;
-  return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => { pending.delete(id); reject(Error(`CDP ${method} timed out`)); }, 12000);
-    pending.set(id, {resolve, reject, timeout});
-    chrome.stdio[3].write(JSON.stringify({id,method,params,sessionId})+'\0');
-  });
-}
-async function js(expression) {
-  const response = await call('Runtime.evaluate', {expression, returnByValue:true, awaitPromise:true, userGesture:true});
-  if (response.exceptionDetails) throw Error(response.exceptionDetails.exception?.description || response.exceptionDetails.text);
-  return response.result.value;
-}
+let chrome, session, stderr = '';
+const call = (method, params) => chrome.call(method, params, session);
+const js = expression => chrome.evaluate(session, expression);
+const click = selector => chrome.click(session, selector);
 async function waitFor(expression, milliseconds=15000) {
   const end=Date.now()+milliseconds;
   while(Date.now()<end) { if(await js(expression)) return; await delay(100); }
   throw Error(`Timed out waiting for ${expression}`);
-}
-async function click(selector) {
-  const {x,y}=await js(`(()=>{const e=document.querySelector(${JSON.stringify(selector)}); if(!e)throw Error('missing element'); e.scrollIntoView({block:'center'}); const r=e.getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
-  await call('Input.dispatchMouseEvent',{type:'mousePressed',x,y,button:'left',clickCount:1});
-  await call('Input.dispatchMouseEvent',{type:'mouseReleased',x,y,button:'left',clickCount:1});
-}
-async function shutdown(process) {
-  if (!process || process.exitCode!==null || process.signalCode!==null) return;
-  const done = new Promise(resolve => process.once('exit', resolve));
-  process.kill('SIGTERM');
-  await Promise.race([done, delay(3000)]);
-  if (process.exitCode===null && process.signalCode===null) { process.kill('SIGKILL'); await done; }
 }
 try {
   makeFixtures();
@@ -97,24 +74,7 @@ try {
   ]);
   const launch = JSON.parse(start).url;
   assert.equal(new URL(launch).hostname,'127.0.0.1');
-  const flags=['--headless','--remote-debugging-pipe',`--user-data-dir=${join(root,'profile')}`,
-    '--disable-background-networking','--disable-extensions','--no-first-run','--mute-audio',
-    '--no-proxy-server','--password-store=basic','--disable-gpu','about:blank'];
-  if (process.getuid?.()===0) flags.unshift('--no-sandbox');
-  chrome=spawn(chromePath,flags,{stdio:['ignore','ignore','pipe','pipe','pipe'], detached:process.platform!=='win32'});
-  chrome.once('exit', () => {
-    for (const p of pending.values()) { clearTimeout(p.timeout); p.reject(Error('Chrome exited')); }
-    pending.clear();
-  });
-  chrome.stdio[4].on('data',chunk=>{
-    buffer=Buffer.concat([buffer,chunk]);
-    for(let n;(n=buffer.indexOf(0))!==-1;){
-      const message=JSON.parse(buffer.subarray(0,n).toString()); buffer=buffer.subarray(n+1);
-      if(!pending.has(message.id))continue;
-      const p=pending.get(message.id);pending.delete(message.id);clearTimeout(p.timeout);
-      if(message.error)p.reject(Error(message.error.message));else p.resolve(message.result);
-    }
-  });
+  chrome = startChrome(root, {timeout: 12000});
   const targets=await call('Target.getTargets');
   const target=targets.targetInfos.find(item=>item.type==='page'); assert.ok(target);
   session=(await call('Target.attachToTarget',{targetId:target.targetId,flatten:true})).sessionId;
@@ -213,15 +173,7 @@ try {
   await waitFor("document.getElementById('empty-detail').textContent.includes('1 段收藏的原片或版本暂不可用')");
   console.log(`Workbench passed: library import, browsing, ${model ? 'real-model semantic search' : 'subtitle search'}, preview, out-point pause, same-file continuation, persisted favorites and stale-source feedback.`);
 } finally {
-  if (chrome) {
-    try { await call('Browser.close'); } catch {}
-    await shutdown(chrome);
-    // Chrome can leave child processes briefly writing into its private profile.
-    if (process.platform === 'linux' && Number.isInteger(chrome.pid) && chrome.pid > 1) {
-      try { process.kill(-chrome.pid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
-    }
-  }
-  await shutdown(service);
+  try { await chrome?.close(); } finally { await shutdown(service); }
   // Only remove the exact directory this process created under the system temp root.
   assert.equal(dirname(realpathSync(root)),tempRoot);
   assert.ok(basename(root).startsWith('cueback-ui-smoke-'));
