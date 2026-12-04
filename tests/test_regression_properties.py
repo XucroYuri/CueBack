@@ -493,3 +493,20 @@ class PathBoundaryContracts(unittest.TestCase):
         self.assertTrue(valid_directory_path(accepted))
         self.assertNotIn('..', accepted.parts)
         self.assertFalse(valid_directory_path(Path('films/episode..1')))
+
+
+class ByteRangeContracts(unittest.TestCase):
+    def test_an_open_range_reads_through_the_last_byte(self):
+        start, size = z3.Ints('start size')
+        accepted = z3.And(size >= 1, start >= 0, start < size)
+        outside = z3.Solver()
+        outside.add(accepted, z3.Not(z3.And(start >= 0, start < size, size - start >= 1)))
+        self.assertEqual(outside.check(), z3.unsat)
+        first, stop, partial = byte_range('bytes=0-', 100)
+        self.assertEqual((first, stop, partial), (0, 100, True))
+
+    def test_http_end_is_inclusive_but_python_stop_is_exclusive(self):
+        start, stop, partial = byte_range('bytes=0-0', 100)
+        self.assertEqual((start, stop, partial), (0, 1, True))
+        with self.assertRaises(ValueError):
+            byte_range('bytes=100-100', 100)
