@@ -44,8 +44,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
-      - name: Install optional vector-index test dependencies
-        run: python -m pip install -r requirements-accelerator.txt
+      - name: Install vector-index and property-test dependencies
+        run: python -m pip install -r requirements-accelerator.txt -r requirements-properties.txt
       - name: Run media, catalog, API and model adapter tests
         env:
           CUEBACK_TEST_USEARCH: '1'
@@ -85,6 +85,10 @@ jobs:
           if ((Get-FileHash $archive -Algorithm SHA256).Hash -ine $expected) { throw 'Unexpected FFmpeg archive digest' }
           Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP -Force
           (Join-Path $env:RUNNER_TEMP "$name/bin") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Check file identities and historical regression properties on Windows
+        run: |
+          python -m pip install -r requirements-properties.txt
+          python -m unittest discover -s tests -p test_regression_properties.py -v
       - name: Test native Windows catalog and paths
         run: python -W error::ResourceWarning -m unittest discover -s tests -p test_catalog.py -v
       - name: Test native Windows media boundaries

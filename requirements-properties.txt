@@ -1,0 +1,4 @@
+# Test-only dependencies for generated examples, workflow parsing and arithmetic proofs.
+hypothesis==6.170.28
+PyYAML==6.0.4
+z3-solver==5.4.2.0
