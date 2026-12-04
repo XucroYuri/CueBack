@@ -138,3 +138,32 @@ class RankingContracts(unittest.TestCase):
         # Half-overlap suppression does not imply disjoint intervals.
         self.assertFalse(catalog._overlaps(9_000, 19_000, ((0, 10_000),)))
         self.assertTrue(catalog._overlaps(5_000, 15_000, ((0, 10_000),)))
+
+    def test_overlap_rule_is_symmetric_and_keeps_nested_intervals(self):
+        a0, a1, b0, b1 = z3.Ints('a0 a1 b0 b1')
+
+        def overlaps(x0, x1, y0, y1):
+            overlap = z3.If(x1 < y1, x1, y1) - z3.If(x0 > y0, x0, y0)
+            shorter = z3.If(x1 - x0 < y1 - y0, x1 - x0, y1 - y0)
+            return 2 * overlap >= shorter
+
+        solver = z3.Solver()
+        solver.add(a0 < a1, b0 < b1, overlaps(a0, a1, b0, b1) != overlaps(b0, b1, a0, a1))
+        self.assertEqual(solver.check(), z3.unsat)
+        nested = z3.Solver()
+        nested.add(a0 <= b0, b1 <= a1, b0 < b1, z3.Not(overlaps(a0, a1, b0, b1)))
+        self.assertEqual(nested.check(), z3.unsat)
+
+    @given(a=st.integers(0, 50_000), b=st.integers(1, 50_000),
+           c=st.integers(0, 50_000), d=st.integers(1, 50_000))
+    def test_overlap_implementation_matches_the_integer_rule(self, a, b, c, d):
+        start, end = a, a + b
+        left, right = c, c + d
+        overlap = min(end, right) - max(start, left)
+        expected = overlap > 0 and 2 * overlap >= min(end - start, right - left)
+        self.assertEqual(catalog._overlaps(start, end, ((left, right),)), expected)
+
+    def test_overlap_relation_is_not_transitive(self):
+        self.assertTrue(catalog._overlaps(5, 15, ((0, 10),)))
+        self.assertTrue(catalog._overlaps(10, 20, ((5, 15),)))
+        self.assertFalse(catalog._overlaps(10, 20, ((0, 10),)))
