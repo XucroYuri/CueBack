@@ -47,6 +47,7 @@ _DTYPE = "f32"
 _CONNECTIVITY = 64
 _EXPANSION_ADD = 512
 _EXPANSION_SEARCH = 512
+_VECTOR_BATCH = 256
 _MAX_POINTER_BYTES = 64 * 1024
 _MAX_MANIFEST_BYTES = 128 * 1024 * 1024
 _CACHE_DIR_ENV = "CUEBACK_VECTOR_INDEX_DIR"
@@ -143,9 +144,8 @@ class _SourceRecord:
     start_ms: int
     end_ms: int
     evidence: str
-    byte_length: int
-    vector_sha256: str | None = None
-    blob: bytes | None = None
+    vector_sha256: str
+    blob: bytes
 
 
 @dataclass(frozen=True)
@@ -409,7 +409,7 @@ def _record_shape(record: _SourceRecord) -> list[Any]:
         record.start_ms,
         record.end_ms,
         record.evidence,
-        record.byte_length,
+        len(record.blob),
     ]
 
 
@@ -425,8 +425,15 @@ def _shape_digest(library: _Library, fingerprint: str, dimensions: int | None,
     })
 
 
-def _read_library_state(db: sqlite3.Connection, library: _Library, fingerprint: str,
-                        *, with_vectors: bool) -> _LibraryState:
+_LIBRARY_WINDOW_VECTORS = """
+    FROM assets a
+    JOIN clips c ON c.asset_id=a.id
+    JOIN vectors v ON v.clip_id=c.id
+    WHERE a.library_id=? AND v.fingerprint=? AND c.kind='window'
+"""
+
+
+def _read_library_state(db: sqlite3.Connection, library: _Library, fingerprint: str) -> _LibraryState:
     if not library.eligible:
         return _LibraryState(library, None, (), _shape_digest(library, fingerprint, None, ()))
 
@@ -435,31 +442,24 @@ def _read_library_state(db: sqlite3.Connection, library: _Library, fingerprint: 
         (fingerprint,),
     ).fetchone()
     dimensions = int(model["dimensions"]) if model is not None else None
-    blob_column = "v.embedding" if with_vectors else "NULL AS embedding"
     rows = db.execute(
         f"""SELECT c.id AS clip_id, c.start_ms, c.end_ms, c.evidence,
                    a.id AS asset_id, a.revision, a.file_sig, a.title, a.relpath,
-                   a.subtitle_sig, a.duration_ms, length(v.embedding) AS byte_length,
-                   {blob_column}
-            FROM assets a
-            JOIN clips c ON c.asset_id=a.id
-            JOIN vectors v ON v.clip_id=c.id
-            WHERE a.library_id=? AND v.fingerprint=? AND c.kind='window'
+                   a.subtitle_sig, a.duration_ms, v.embedding
+            {_LIBRARY_WINDOW_VECTORS}
             ORDER BY c.id""",
         (library.id, fingerprint),
     )
     records = []
     for row in rows:
-        byte_length = int(row["byte_length"])
-        if byte_length % 4:
+        blob = row["embedding"]
+        if not isinstance(blob, bytes) or len(blob) % 4:
             raise VectorIndexError("片库向量字节长度无效")
-        record_dimensions = byte_length // 4
+        record_dimensions = len(blob) // 4
         if dimensions is None:
             dimensions = record_dimensions
         if record_dimensions != dimensions:
             raise VectorIndexError("同指纹向量维数不一致")
-        blob = bytes(row["embedding"]) if with_vectors else None
-        vector_digest = hashlib.sha256(blob).hexdigest() if blob is not None else None
         records.append(_SourceRecord(
             clip_id=row["clip_id"],
             asset_id=row["asset_id"],
@@ -472,8 +472,7 @@ def _read_library_state(db: sqlite3.Connection, library: _Library, fingerprint: 
             start_ms=int(row["start_ms"]),
             end_ms=int(row["end_ms"]),
             evidence=row["evidence"],
-            byte_length=byte_length,
-            vector_sha256=vector_digest,
+            vector_sha256=hashlib.sha256(blob).hexdigest(),
             blob=blob,
         ))
     frozen = tuple(records)
@@ -494,8 +493,6 @@ def _generation_name(library_id: str, fingerprint: str, data_digest: str) -> str
 
 
 def _data_digest(state: _LibraryState) -> str:
-    if any(record.vector_sha256 is None for record in state.records):
-        raise VectorIndexError("构建索引时缺少向量内容")
     return _digest({
         "shape_digest": state.shape_digest,
         "vectors": [[record.clip_id, record.vector_sha256] for record in state.records],
@@ -605,11 +602,8 @@ def _remove_tree(path: Path) -> None:
 
 
 def _build_manifest(state: _LibraryState, fingerprint: str, backend: _Backend,
-                    index_sha256: str, generation: str,
+                    index_sha256: str, generation: str, data_digest: str,
                     source_signature: dict[str, list[int] | None]) -> dict[str, Any]:
-    if state.dimensions is None:
-        raise VectorIndexError("没有可建索引的向量")
-    data_digest = _data_digest(state)
     records = []
     for key, record in enumerate(state.records):
         records.append({
@@ -645,11 +639,18 @@ def _build_manifest(state: _LibraryState, fingerprint: str, backend: _Backend,
     }
 
 
-def _write_index(database: Path, cache_dir: Path, library: _Library, fingerprint: str,
+def _unpack_vector_rows(np, blobs: Iterable[bytes], dimensions: int) -> Any:
+    # The callers check each blob's width before joining it with the next row.
+    rows = np.frombuffer(b"".join(blobs), dtype="<f4").reshape(-1, dimensions)
+    return rows.astype(np.float32, copy=False)
+
+
+def _write_index(database: Path, cache_dir: Path, fingerprint: str,
                  state: _LibraryState, backend: _Backend,
                  source_signature: dict[str, list[int] | None]) -> _CachedIndex:
-    if state.dimensions is None or not state.records:
+    if not state.dimensions or not state.records:
         raise VectorIndexError("没有可建索引的向量")
+    library = state.library
     data_digest = _data_digest(state)
     generation = _generation_name(library.id, fingerprint, data_digest)
     generations = cache_dir / "generations"
@@ -659,23 +660,13 @@ def _write_index(database: Path, cache_dir: Path, library: _Library, fingerprint
         if os.name != "nt":
             os.chmod(temporary, 0o700)
         index_path = temporary / "index.usearch"
-        index = backend.Index(
-            ndim=state.dimensions,
-            metric=_METRIC,
-            dtype=_DTYPE,
-            connectivity=_CONNECTIVITY,
-            expansion_add=_EXPANSION_ADD,
-            expansion_search=_EXPANSION_SEARCH,
-        )
-        matrix = backend.numpy.empty((len(state.records), state.dimensions), dtype=backend.numpy.float32)
-        for row, record in enumerate(state.records):
-            if record.blob is None or len(record.blob) != state.dimensions * 4:
-                raise VectorIndexError("向量快照不完整")
-            vector = backend.numpy.frombuffer(record.blob, dtype="<f4")
-            if not backend.numpy.all(backend.numpy.isfinite(vector)):
-                raise VectorIndexError("向量含非有限数值")
-            matrix[row] = vector
-        keys = backend.numpy.arange(len(state.records), dtype=backend.numpy.uint64)
+        index = backend.Index(ndim=state.dimensions, **_index_parameters())
+        np = backend.numpy
+        matrix = _unpack_vector_rows(np, (record.blob for record in state.records), state.dimensions)
+        if any(not np.isfinite(matrix[start:start + _VECTOR_BATCH]).all()
+               for start in range(0, len(matrix), _VECTOR_BATCH)):
+            raise VectorIndexError("向量含非有限数值")
+        keys = np.arange(len(state.records), dtype=np.uint64)
         index.add(keys, matrix, threads=0)
         if len(index) != len(state.records):
             raise VectorIndexError("USearch 写入数量不一致")
@@ -684,9 +675,8 @@ def _write_index(database: Path, cache_dir: Path, library: _Library, fingerprint
             os.fsync(stream.fileno())
         index_sha256 = _file_digest(index_path)
         manifest = _build_manifest(
-            state, fingerprint, backend, index_sha256, generation, source_signature,
+            state, fingerprint, backend, index_sha256, generation, data_digest, source_signature,
         )
-        manifest["generation"] = generation
         _write_json_atomic(temporary / "manifest.json", manifest)
         if _source_signature(database) != source_signature:
             raise _SourceChanged("片库在建索引期间发生变化")
@@ -792,16 +782,13 @@ class VectorIndex:
                             (time.perf_counter() - started) * 1000,
                         )
                     else:
-                        state = _read_library_state(db, library, fingerprint, with_vectors=False)
-                        if not library.eligible or not state.records:
+                        # Both metadata and vector bytes come from this one read snapshot.
+                        state = _read_library_state(db, library, fingerprint)
+                        if not state.records:
                             no_index = IndexInfo(
-                                library_id, "usearch", len(state.records), state.dimensions,
+                                library_id, "usearch", 0, state.dimensions,
                                 False, None, (time.perf_counter() - started) * 1000,
                                 "片库离线或没有该模型指纹的窗口向量",
-                            )
-                        else:
-                            with_vectors = _read_library_state(
-                                db, library, fingerprint, with_vectors=True,
                             )
                 if _source_signature(self._database) != signature:
                     continue
@@ -813,19 +800,16 @@ class VectorIndex:
                     except FileNotFoundError:
                         pass
                     return no_index
-                if with_vectors.shape_digest != state.shape_digest:
-                    continue
                 try:
                     cached = _write_index(
-                        self._database, self._cache_dir, library, fingerprint,
-                        with_vectors, backend, signature,
+                        self._database, self._cache_dir, fingerprint, state, backend, signature,
                     )
                 except _SourceChanged:
                     if attempt == 0:
                         continue
                     raise
                 return IndexInfo(
-                    library_id, "usearch", len(with_vectors.records), with_vectors.dimensions,
+                    library_id, "usearch", len(state.records), state.dimensions,
                     False, cached.manifest.get("data_digest"),
                     (time.perf_counter() - started) * 1000,
                 )
@@ -889,8 +873,9 @@ class VectorIndex:
                             and manifest.manifest.get("library") == _library_payload(library)):
                         cached[library.id] = manifest
                         continue
-                    state = _read_library_state(db, library, fingerprint, with_vectors=False)
-                    if state.records:
+                    present = db.execute(f"SELECT 1 {_LIBRARY_WINDOW_VECTORS} LIMIT 1",
+                                         (library.id, fingerprint)).fetchone()
+                    if present is not None:
                         missing.append(library.id)
                     else:
                         cached[library.id] = None
@@ -995,7 +980,6 @@ _LIVE_INDEX_OVERHEAD = 16 * 1024 * 1024
 _LIVE_MIN_CANDIDATES = 64
 _LIVE_MAX_CANDIDATES = 1024
 _LIVE_OVERSAMPLE = 8
-_LIVE_BATCH = 256
 
 
 @dataclass(frozen=True)
@@ -1058,18 +1042,17 @@ def _build_live_index(db: sqlite3.Connection, library: str, fingerprint: str, di
         LEFT JOIN main.vectors v ON v.clip_id=c.id AND v.fingerprint=?
         WHERE a.library_id=?
     """, (dimensions * 4, fingerprint, library))) as cursor:
-        while rows := cursor.fetchmany(_LIVE_BATCH):
-            keys = np.empty(len(rows), dtype=np.int64)
-            matrix = np.empty((len(rows), dimensions), dtype=np.float32)
-            for number, (key, blob) in enumerate(rows):
-                if blob is None or key == -1:  # USearch reserves the unsigned representation of -1.
-                    raise VectorIndexError("Unusable window vector or rowid")
-                keys[number] = key
-                matrix[number] = np.frombuffer(blob, dtype="<f4")
+        while rows := cursor.fetchmany(_VECTOR_BATCH):
+            rowids, blobs = zip(*rows)
+            # USearch reserves the unsigned representation of -1.
+            if -1 in rowids or None in blobs:
+                raise VectorIndexError("Unusable window vector or rowid")
+            keys = np.asarray(rowids, dtype=np.int64).view(np.uint64)
+            matrix = _unpack_vector_rows(np, blobs, dimensions)
             lengths = np.einsum("ij,ij->i", matrix, matrix)
             if not np.allclose(lengths, 1.0, rtol=1e-3, atol=0):
                 raise VectorIndexError("Invalid window vector norm")
-            index.add(keys.view(np.uint64), matrix, threads=1)
+            index.add(keys, matrix, threads=1)
     if len(index) != size:
         raise VectorIndexError("USearch did not index every window")
     return index
@@ -1083,8 +1066,8 @@ def _live_window_ids(db: sqlite3.Connection, library: str, fingerprint: str, ind
     keys = tuple(int(key) for key in unsigned_keys.view(backend.numpy.int64))
     if len(keys) != count or len(set(keys)) != count:
         raise VectorIndexError("USearch returned an incomplete candidate set")
-    for start in range(0, count, _LIVE_BATCH):
-        batch = keys[start:start + _LIVE_BATCH]
+    for start in range(0, count, _VECTOR_BATCH):
+        batch = keys[start:start + _VECTOR_BATCH]
         placeholders = ",".join("?" for _ in batch)
         valid = db.execute(f"""
             SELECT c.rowid FROM main.clips c

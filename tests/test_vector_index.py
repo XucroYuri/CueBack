@@ -1,6 +1,7 @@
 """Run with python -m unittest discover -s tests -p test_vector_index.py."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -363,6 +364,69 @@ class VectorIndexTests(unittest.TestCase):
         self.assertTrue(outcome.exact)
         self.assertEqual(outcome.catalog_results, ({"id": "safe-exact"},))
 
+    def test_refresh_retries_after_a_commit_against_its_read_snapshot(self):
+        asset = self.add_asset()
+        clip, = self.add_vectors(asset, [[1, 0, 0, 0]])
+        original = struct.pack('<4f', 1, 0, 0, 0)
+        replacement = struct.pack('<4f', 0, 1, 0, 0)
+        observed = []
+        read_state = vector_index._read_library_state
+
+        def read_then_commit(db, *args, **kwargs):
+            state = read_state(db, *args, **kwargs)
+            observed.append(state.records[0].blob)
+            if len(observed) == 1:
+                with closing(sqlite3.connect(self.catalog._database)) as writer, writer:
+                    writer.execute('UPDATE vectors SET embedding=? WHERE clip_id=?', (replacement, clip))
+                self.assertEqual(db.execute('SELECT embedding FROM vectors WHERE clip_id=?', (clip,)).fetchone()[0], original)
+            return state
+
+        index = vector_index.VectorIndex(self.catalog._database, self.cache)
+        with patch.object(vector_index, '_load_backend', return_value=(_backend(), None)), \
+             patch.object(vector_index, '_read_library_state', side_effect=read_then_commit):
+            index.refresh([self.library_id], self.encoder, allowed_library_ids=[self.library_id])
+        self.assertEqual(observed, [original, replacement])
+        manifest, = (self.cache / 'generations').glob('*/manifest.json')
+        record, = json.loads(manifest.read_text())['records']
+        self.assertEqual(record['vector_sha256'], hashlib.sha256(replacement).hexdigest())
+
+    def test_malformed_vector_does_not_replace_current_manifest(self):
+        asset = self.add_asset()
+        clip, = self.add_vectors(asset, [[1, 0, 0, 0]])
+        index = vector_index.VectorIndex(self.catalog._database, self.cache)
+        with patch.object(vector_index, '_load_backend', return_value=(_backend(), None)):
+            index.refresh([self.library_id], self.encoder, allowed_library_ids=[self.library_id])
+            pointer, = (self.cache / 'current').glob('*.json')
+            before = pointer.read_bytes()
+            for blob in (b'too short', b'12345678', 'a' * 16, struct.pack('<4f', float('nan'), 0, 0, 0)):
+                with self.subTest(blob=blob):
+                    with closing(sqlite3.connect(self.catalog._database)) as db, db:
+                        db.execute('UPDATE vectors SET embedding=? WHERE clip_id=?', (blob, clip))
+                    with self.assertRaises(vector_index.VectorIndexError):
+                        index.refresh([self.library_id], self.encoder, allowed_library_ids=[self.library_id], force=True)
+                    self.assertEqual(pointer.read_bytes(), before)
+
+    def test_offline_refresh_accepts_finite_nonnormalized_legacy_vectors(self):
+        asset = self.add_asset()
+        self.add_vectors(asset, [[2, 0, 0, 0], [0, 3, 0, 0]])
+        index = vector_index.VectorIndex(self.catalog._database, self.cache)
+        with patch.object(vector_index, '_load_backend', return_value=(_backend(), None)):
+            refreshed, = index.refresh([self.library_id], self.encoder, allowed_library_ids=[self.library_id])
+        self.assertEqual(refreshed.backend, 'usearch')
+        self.assertEqual(refreshed.vector_count, 2)
+
+    def test_unpack_preserves_generated_float32_bit_patterns(self):
+        rng = np.random.default_rng(675)
+        for rows, dimensions in ((1, 1), (4, 3), (257, 32), (9, 768)):
+            with self.subTest(rows=rows, dimensions=dimensions):
+                bits = rng.integers(0, 2**32, size=(rows, dimensions), dtype=np.uint32)
+                bits[0, 0] = 0x80000000  # Negative zero must keep its sign bit.
+                blobs = (row.astype('<u4', copy=False).tobytes() for row in bits)
+                matrix = vector_index._unpack_vector_rows(np, blobs, dimensions)
+                self.assertEqual(matrix.dtype, np.float32)
+                self.assertTrue(matrix.flags.c_contiguous)
+                np.testing.assert_array_equal(matrix.view(np.uint32), bits)
+
     def test_cache_reuse_and_read_only_snapshot(self):
         asset_id = self.add_asset()
         self.add_vectors(asset_id, [[1, 0, 0, 0], [0, 1, 0, 0]])
@@ -373,13 +437,17 @@ class VectorIndexTests(unittest.TestCase):
         os.chmod(self.catalog._database, 0o444)
         self.addCleanup(os.chmod, self.catalog._database, 0o644)
         index = vector_index.VectorIndex(self.catalog._database, self.cache)
-        with patch.object(vector_index, "_load_backend", return_value=(_backend(), None)):
+        with patch.object(vector_index, "_load_backend", return_value=(_backend(), None)), \
+             patch.object(vector_index, "_read_library_state", wraps=vector_index._read_library_state) as snapshots:
             first = index.refresh([self.library_id], self.encoder, allowed_library_ids=[self.library_id])[0]
             second = index.refresh([self.library_id], self.encoder, allowed_library_ids=[self.library_id])[0]
             outcome = index.search(
                 "query", [self.library_id], 10, self.encoder,
                 allowed_library_ids=[self.library_id],
             )
+        readers = [call.args[0] for call in snapshots.call_args_list]
+        self.assertTrue(readers)
+        self.assertEqual(len(readers), len(set(readers)))
         self.assertFalse(first.cache_hit)
         self.assertTrue(second.cache_hit)
         self.assertEqual(first.data_digest, second.data_digest)

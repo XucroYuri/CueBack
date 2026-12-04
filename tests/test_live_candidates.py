@@ -158,6 +158,16 @@ class LiveCandidateTests(_CatalogFixture):
         self.assertEqual(self.window_ids(allowed, model=OTHER_MODEL)[0], allowed_ids[1])
         self.assertEqual(self.window_ids(), ())
 
+    def test_nonunit_replacement_disables_live_candidates(self):
+        library, keys = self.add_library('norms', [RIGHT, UP])
+        self.assertEqual(self.window_ids(library), keys)
+        for invalid in ((0.0, 0.0), (2.0, 0.0), (float('inf'), 0.0)):
+            with self.subTest(vector=invalid):
+                self.set_vectors('norms', [RIGHT, invalid])
+                self.assertIsNone(self.window_ids(library))
+        self.set_vectors('norms', [UP, RIGHT])
+        self.assertEqual(self.window_ids(library), keys[::-1])
+
     def test_rejects_backend_keys_from_another_library(self):
         allowed, _ = self.add_library("allowed", [RIGHT])
         _, private_ids = self.add_library("private", [RIGHT])
