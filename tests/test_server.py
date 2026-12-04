@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import ctypes
+from contextlib import contextmanager
 from http.cookiejar import CookieJar
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPCookieProcessor, Request, build_opener
@@ -13,6 +14,7 @@ import json
 import subprocess
 import time
 import unittest
+from unittest.mock import patch
 
 from cueback.access import digest
 from cueback.server import Application, Server, byte_range
@@ -29,7 +31,15 @@ def windows_short_path(path):
     return short if os.path.normcase(str(short)) != os.path.normcase(str(path)) else None
 
 
-class ServerTests(unittest.TestCase):
+class LocalServerTest(unittest.TestCase):
+    def req(self,route,method='GET',body=None,headers=None,client=None):
+        data=json.dumps(body).encode() if body is not None else None
+        hdr={'Content-Type':'application/json'} if data else {}
+        hdr.update(headers or {})
+        return (client or self.client).open(Request(self.url+route,data=data,method=method,headers=hdr),timeout=15)
+
+
+class ServerTests(LocalServerTest):
     def setUp(self):
         self.tmp=TemporaryDirectory(); self.root=Path(self.tmp.name)
         self.media=self.root/'library'; self.media.mkdir()
@@ -47,14 +57,12 @@ class ServerTests(unittest.TestCase):
     def tearDown(self):
         self.server.shutdown();self.server.server_close();self.thread.join();self.app.close();self.tmp.cleanup()
 
-    def req(self,route,method='GET',body=None,headers=None,client=None):
-        data=json.dumps(body).encode() if body is not None else None
-        hdr={'Content-Type':'application/json'} if data else {}
-        hdr.update(headers or {})
-        return (client or self.client).open(Request(self.url+route,data=data,method=method,headers=hdr),timeout=15)
-
     def test_launch_is_one_use_and_host_and_origin_are_checked(self):
         self.assertEqual(self.req('/api/capabilities').status,200)
+        with self.assertRaises(HTTPError) as personal_browse:
+            self.req('/api/library-folders', 'POST', {})
+        self.assertEqual(personal_browse.exception.code, 403)
+        personal_browse.exception.close()
         with self.assertRaises(HTTPError) as raised:
             self.req('/api/libraries',client=build_opener())
         self.assertEqual(raised.exception.code,401); raised.exception.close()
@@ -157,6 +165,242 @@ class ServerTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as raised:
             self.req(results[0]['source_url'],client=team)
         self.assertEqual(raised.exception.code,401); raised.exception.close()
+
+
+class TeamDirectoryTests(LocalServerTest):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.media = self.root / '媒体'
+        self.media.mkdir()
+        self.child = self.media / '正片'
+        self.child.mkdir()
+        (self.child / '更深一层').mkdir()
+        self.outside = self.root / '外部'
+        self.outside.mkdir()
+        self.config = self.root / 'team.json'
+        self.users = [
+            {'name': 'admin', 'libraries': ['*'], 'manage': True},
+            {'name': 'viewer', 'libraries': []},
+            {'name': 'scoped', 'libraries': [], 'manage': True},
+            {'name': 'wildcard', 'libraries': ['*']},
+        ]
+        for user in self.users:
+            user['token_sha256'] = digest(user['name'])
+        self.configure(self.media)
+        self.app = Application(self.root / 'data', self.config)
+        self.server = Server(('127.0.0.1', 0), self.app)
+        self.thread = Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = self.server.public_url
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+        self.app.close()
+
+    def configure(self, *roots):
+        self.config.write_text(json.dumps({'roots': [str(root) for root in roots], 'users': self.users}), encoding='utf-8')
+
+    def team_req(self, route, method='GET', body=None, role='admin', headers=None):
+        return self.req(route, method, body, {'Authorization': 'Bearer ' + role, **(headers or {})}, build_opener())
+
+    def folders(self, body=None):
+        with self.team_req('/api/library-folders', 'POST', body or {}) as response:
+            self.assertEqual(response.headers['Cache-Control'], 'private, no-store')
+            return json.load(response)
+
+    def forbidden(self, status, method, route, body=None, role='admin', headers=None):
+        with self.assertRaises(HTTPError) as caught:
+            self.team_req(route, method, body, role, headers)
+        with caught.exception as response:
+            self.assertEqual(response.code, status)
+            self.assertNotIn(str(self.media), response.read().decode())
+
+    def test_team_creation_capability_and_scoped_scan(self):
+        endpoint = '/api/library-folders'
+        self.forbidden(401, 'POST', endpoint, {}, 'invalid')
+        self.forbidden(403, 'POST', endpoint, {}, headers={'Origin': 'https://example.test'})
+        for role in ('viewer', 'scoped', 'wildcard'):
+            with self.team_req('/api/capabilities', role=role) as response:
+                caps = json.load(response)
+            self.assertFalse(caps['can_manage'])
+            self.assertEqual(caps['can_scan'], role == 'scoped')
+            self.forbidden(403, 'POST', endpoint, {}, role)
+            self.forbidden(403, 'POST', '/api/libraries', {'path': str(self.child)}, role)
+        with self.team_req('/api/capabilities') as response:
+            self.assertTrue(json.load(response)['can_manage'])
+        root = self.folders()['folders'][0]
+        self.assertEqual(root['path'], str(self.media))
+        children = self.folders({'folder': root})['folders']
+        self.assertEqual([folder['name'] for folder in children], ['正片'])
+        with self.team_req('/api/libraries', 'POST', {'folder': children[0]}) as response:
+            self.assertEqual(response.status, 201)
+            library = json.load(response)['library']
+        self.assertNotIn('path', library)
+        self.users[2]['libraries'] = [library['id']]
+        self.configure(self.media)
+        with self.team_req('/api/libraries', role='scoped') as response:
+            self.assertEqual([row['id'] for row in json.load(response)['libraries']], [library['id']])
+        scan = '/api/libraries/' + library['id'] + '/scan'
+        with self.team_req(scan, 'POST', role='scoped') as response:
+            self.assertEqual(response.status, 202)
+        self.forbidden(403, 'POST', scan, role='viewer')
+        with self.team_req('/api/libraries', 'POST', {'path': str(self.child / '更深一层')}) as response:
+            self.assertEqual(response.status, 201)
+
+    def test_browse_bounds_and_exact_child_lookup(self):
+        for index in range(61):
+            (self.media / f'folder-{index:03}').mkdir()
+        (self.media / '普通文件').write_text('本地测试', encoding='utf-8')
+        root = self.folders()['folders'][0]
+        page = self.folders({'folder': root})
+        self.assertTrue(page['truncated'])
+        names = {folder['name'] for folder in page['folders']}
+        self.assertEqual(len(names), self.app.directories.page_size)
+        self.assertNotIn('普通文件', names)
+        self.assertNotIn('更深一层', names)
+        omitted = next(name for name in (f'folder-{index:03}' for index in range(61)) if name not in names)
+        found = self.folders({'folder': root, 'child': omitted})
+        self.assertEqual(found['current']['name'], omitted)
+        self.assertEqual(found['folders'], [])
+        self.assertEqual(self.folders({'offset': self.app.directories.page_size})['folders'], [])
+        for name in ('..', '../外部', '正片/更深一层', str(self.outside), '正片\\更深一层', 'a\0b'):
+            self.forbidden(400, 'POST', '/api/library-folders', {'folder': root, 'child': name})
+        self.forbidden(403, 'POST', '/api/library-folders', {'folder': {**root, 'path': str(self.outside)}})
+        self.forbidden(409, 'POST', '/api/library-folders', {'folder': root, 'child': '已删除'})
+        self.forbidden(409, 'POST', '/api/library-folders', {'folder': root, 'child': '普通文件'})
+
+    def test_stale_folder_and_replaced_root_fail_closed(self):
+        endpoint = '/api/library-folders'
+        root = self.folders()['folders'][0]
+        folder = self.folders({'folder': root})['folders'][0]
+        self.child.rename(self.media / '旧正片')
+        self.child.mkdir()
+        self.forbidden(409, 'POST', endpoint, {'folder': folder})
+        self.forbidden(409, 'POST', '/api/libraries', {'folder': folder})
+        good = self.folders()['folders'][0]
+        self.media.rename(self.root / '旧媒体')
+        self.media.mkdir()
+        (self.media / '替代内容').mkdir()
+        self.assertEqual(self.folders()['folders'], [])
+        self.assertEqual(self.folders()['unavailable'], 1)
+        self.forbidden(409, 'POST', endpoint, {'folder': good})
+        self.forbidden(409, 'POST', '/api/libraries', {'path': str(self.media / '替代内容')})
+        self.configure(self.outside)
+        self.forbidden(403, 'POST', endpoint, {'folder': good})
+
+    def test_symlink_in_root_or_child_never_enters(self):
+        link = self.media / '入口'
+        try:
+            link.symlink_to(self.outside, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f'symlinks unavailable: {exc}')
+        root = self.folders()['folders'][0]
+        self.assertEqual([row['name'] for row in self.folders({'folder': root})['folders']], ['正片'])
+        self.forbidden(409, 'POST', '/api/library-folders', {'folder': root, 'child': link.name})
+        self.forbidden(409, 'POST', '/api/libraries', {'path': str(link)})
+        self.configure(link)
+        self.assertEqual(self.folders()['folders'], [])
+
+    def test_swap_while_enumerating_discards_the_page(self):
+        root = self.folders()['folders'][0]
+        original = self.app.directories.list_children
+
+        def change_path(path, directory, roots):
+            if os.name == 'nt':
+                self.assertRaises(OSError, self.media.rename, self.root / '旧媒体')
+                return original(path, directory, roots)
+            self.media.rename(self.root / '旧媒体')
+            self.media.mkdir()
+            (self.media / '替代内容').mkdir()
+            return original(path, directory, roots)
+
+        with patch.object(self.app.directories, 'list_children', side_effect=change_path):
+            if os.name == 'nt':
+                self.assertEqual([row['name'] for row in self.folders({'folder': root})['folders']], ['正片'])
+            else:
+                self.forbidden(409, 'POST', '/api/library-folders', {'folder': root})
+
+    @unittest.skipIf(os.name == 'nt', 'Windows holds rename-blocking handles throughout directory registration')
+    def test_directory_swap_during_registration_rolls_back(self):
+        root = self.folders()['folders'][0]
+        folder = self.folders({'folder': root})['folders'][0]
+        original = self.app.directories.checked
+
+        @contextmanager
+        def swap_before_final_check(path, key=None):
+            with original(path, key) as opened:
+                yield opened
+                self.child.rename(self.media / '旧正片')
+                self.child.mkdir()
+
+        with patch.object(self.app.directories, 'checked', swap_before_final_check):
+            self.forbidden(409, 'POST', '/api/libraries', {'folder': folder})
+        self.assertEqual(self.app.catalog.libraries(), [])
+        self.assertFalse(self.app.queued)
+
+    def test_switching_session_retires_the_previous_cookie(self):
+        cookies = CookieJar()
+        browser = build_opener(HTTPCookieProcessor(cookies))
+        with self.req('/api/session', 'POST', {'token': 'admin'}, client=browser):
+            pass
+        old_cookie = next(iter(cookies))
+        with self.req('/api/session', 'POST', {'token': 'viewer'}, client=browser):
+            pass
+        with self.req('/api/capabilities', client=browser) as response:
+            self.assertFalse(json.load(response)['can_manage'])
+        with self.assertRaises(HTTPError) as retired:
+            self.req('/api/library-folders', 'POST', {}, headers={'Cookie': f'{old_cookie.name}={old_cookie.value}'}, client=build_opener())
+        with retired.exception as response:
+            self.assertEqual(response.status, 401)
+
+    def test_directory_result_withheld_on_role_revocation(self):
+        root = self.folders()['folders'][0]
+        original = self.app.directories.list_children
+
+        def revoke(path, directory, roots):
+            page = original(path, directory, roots)
+            self.users[0]['manage'] = False
+            self.configure(self.media)
+            return page
+
+        with patch.object(self.app.directories, 'list_children', side_effect=revoke):
+            self.forbidden(403, 'POST', '/api/library-folders', {'folder': root})
+
+    def test_scan_failure_is_reported_and_retry_recovers(self):
+        entered, proceed = Event(), Event()
+
+        def fail_scan(library_id, **kwargs):
+            entered.set()
+            if not proceed.wait(10):
+                raise RuntimeError('test timed out')
+            raise RuntimeError('local test scan failure')
+
+        def read_status():
+            with self.team_req('/api/libraries') as response:
+                return json.load(response)['libraries'][0]['status']
+
+        def wait_status(expected):
+            deadline = time.monotonic() + 5
+            while (status := read_status()) != expected and time.monotonic() < deadline:
+                time.sleep(.05)
+            self.assertEqual(status, expected)
+
+        with patch.object(self.app.catalog, 'scan', side_effect=fail_scan):
+            try:
+                with self.team_req('/api/libraries', 'POST', {'path': str(self.child)}) as response:
+                    library = json.load(response)['library']
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(read_status(), 'scanning')
+            finally:
+                proceed.set()
+            wait_status('error')
+        with self.team_req(f"/api/libraries/{library['id']}/scan", 'POST') as response:
+            self.assertEqual(response.status, 202)
+        wait_status('ready')
 
 
 class RangeTests(unittest.TestCase):

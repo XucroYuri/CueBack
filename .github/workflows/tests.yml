@@ -53,6 +53,8 @@ jobs:
         run: node --check cueback/web/app.js
       - name: Exercise actual workbench in Chrome
         run: node tests/ui_workbench.mjs
+      - name: Exercise team library onboarding in Chrome
+        run: node tests/ui_team_onboarding.mjs
 
   windows:
     runs-on: windows-2025

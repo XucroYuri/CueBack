@@ -18,6 +18,7 @@
   let scanTimer, preparation, pendingPlay = null, emptyAction, retryFavorite;
   let focusOrigin, previewOrigin, focusScroll, previewResultsY = 0;
   let trimContext = null, trimOrigin = null, trimRequest = 0, trimSubmitting = false, trimController = null;
+  let folderMode = 'path', folderPage, folderRequest, folderStack = [], rootOffsets = [], libraryOpening = 0;
   const player = { video: null, mode: 'clip', phase: 'idle', muted: false, error: '' };
 
   function text(id, value) {
@@ -81,7 +82,7 @@
     return parts.map((item) => typeof item === 'string' ? item : item?.text || item?.description || item?.quote).filter(Boolean).join('；') || '未提供命中依据';
   }
   const kinds = { subtitle: '字幕', subtitles: '字幕', dialogue: '台词', title: '片名', filename: '片名', visual: '画面', video: '画面', audio: '声音', speech: '语音', semantic: '语义', model: '模型', note: '笔记', metadata: '影片信息', window: '画面窗口', manual: '手动调整' };
-  const libraryStates = { ready: '可检索', idle: '空闲', empty: '尚未入库', new: '待扫描', registered: '待扫描', unscanned: '待扫描', scanning: '扫描中', indexing: '索引中', queued: '已排队', pending: '等待处理', error: '扫描异常', failed: '扫描失败', missing: '目录缺失', offline: '离线' };
+  const libraryStates = { ready: '可检索', idle: '空闲', empty: '尚未入库', new: '待扫描', registered: '待扫描', unscanned: '待扫描', scanning: '扫描中', indexing: '索引中', queued: '已排队', pending: '等待处理', error: '扫描失败', failed: '扫描失败', missing: '目录缺失', offline: '离线' };
   function libraryName(id) { return state.libraries.find((lib) => String(lib.id) === String(id))?.name || '片库'; }
   function working(lib) { return ['scanning', 'indexing', 'queued', 'pending'].includes(lib.status); }
   function sourceUrl(raw) {
@@ -112,6 +113,16 @@
       catch { if (response.ok) throw new Error('服务返回了无法读取的数据。'); }
     }
     if (!response.ok) {
+      if (response.status === 403 && ticket === session && state.caps?.can_manage && method === 'POST' && ['/api/library-folders', '/api/libraries'].includes(path)) {
+        const caps = await api('/api/capabilities');
+        if (ticket === session && !caps.can_manage) {
+          if ($('library-dialog').open) $('library-dialog').close();
+          resetFolderBrowser();
+          state.caps = caps;
+          await loadLibraries();
+          renderLibraries();
+        }
+      }
       const detail = data?.error?.message || data?.error || data?.detail || data?.message;
       const reason = { 401: login ? '令牌无效，请重新输入。' : '请登录团队服务。', 403: '当前账号没有访问权限。', 404: '服务找不到这项资源。', 409: '资源状态已改变，请刷新后重试。', 429: '服务繁忙，请稍后重试。' };
       throw new Error(typeof detail === 'string' && detail ? detail : reason[response.status] || `服务请求失败（HTTP ${response.status}）。`);
@@ -152,20 +163,28 @@
     state.librariesLoaded = false;
     state.libraryError = '';
     state.favorites = null;
-    state.favoritesView = false;
+    state.favoritesView = state.onlySaved = false;
+    state.scope.clear();
+    state.query = '';
+    $('query').value = '';
+    selectionByFilm.clear();
+    inspectorPosition.clear();
+    views.clear();
     state.unavailableFavorites = 0;
     state.saving.clear();
     state.stage = 'locked';
     if ($('library-dialog').open) $('library-dialog').close();
+    resetFolderBrowser();
+    if ($('access-dialog').open) $('access-dialog').close();
     if ($('keys-dialog').open) $('keys-dialog').close();
     applyView('results', false);
     writeHistory('replaceState', false);
     clearResults();
+    libraryNote('');
     favoriteNotice('');
     renderLibraries();
     renderWorkspace();
-    text('login-error', '');
-    dialogOpen($('login-dialog'));
+    showLogin();
   }
   async function connect() {
     const ticket = session;
@@ -202,18 +221,20 @@
       const id = String(lib.id);
       const selected = !state.favoritesView && state.scope.has(id);
       const row = element('div', 'library-row');
-      const choose = makeButton('library-select', `${lib.name}，限定检索范围`);
+      const status = libraryStates[lib.status] || lib.status;
+      const choose = makeButton('library-select', `${lib.name}，${status}，限定检索范围`);
       choose.dataset.lib = id;
       choose.setAttribute('aria-pressed', String(selected));
       choose.title = lib.name;
       const words = element('span');
-      words.append(element('strong', '', lib.name), element('small', '', `${libraryStates[lib.status] || lib.status}　${lib.asset_count} 部 / ${lib.clip_count} 段`));
+      words.append(element('strong', '', lib.name), element('small', '', `${status}　${lib.asset_count} 部 / ${lib.clip_count} 段`));
       choose.append(icon(selected ? 'check' : 'folder'), words);
       row.append(choose);
-      if (state.caps?.can_manage) {
-        const scan = makeButton('icon-btn scan', `扫描${lib.name}`);
+      if (state.caps?.can_scan ?? state.caps?.can_manage) {
+        const label = `${lib.status === 'new' ? '扫描' : '重新扫描'}「${lib.name}」`;
+        const scan = makeButton('icon-btn scan', label);
         scan.dataset.lib = id;
-        scan.title = `扫描${lib.name}`;
+        scan.title = label;
         scan.disabled = scans.has(id) || working(lib);
         scan.append(icon('refresh'));
         row.append(scan);
@@ -229,6 +250,7 @@
     $('all-favorites').disabled = !state.caps || !state.favorites;
     $('refresh-libraries').disabled = !state.caps;
     $('add-library').hidden = !state.caps?.can_manage;
+    $('library-access').hidden = state.caps?.mode !== 'team';
     text('model-note', !state.caps ? '' : state.caps.model_enabled ? '已启用模型检索' : '片名与字幕检索');
     const names = state.libraries.filter((lib) => state.scope.has(String(lib.id))).map((lib) => lib.name);
     const scope = state.librariesLoaded ? (names.length ? names.join('、') : '全部片库') : '';
@@ -255,25 +277,35 @@
       state.libraryError = '';
       const existing = new Set(state.libraries.map((lib) => String(lib.id)));
       state.scope = new Set([...state.scope].filter((id) => existing.has(id)));
-      libraryNote(state.libraries.length ? '' : '尚未添加片库。');
+      const scanning = state.libraries.some(working);
+      const failed = state.libraries.some((lib) => ['error', 'failed', 'offline', 'missing'].includes(lib.status));
+      if (scanning) libraryNote('大库首次扫描可能需要较长时间，关闭页面后服务仍会继续扫描。');
+      else if (failed) libraryNote((state.caps.can_scan ?? state.caps.can_manage) ? '请检查失败片库的目录挂载和读取权限，再重新扫描。' : '有片库未完成扫描，请联系管理员检查。', true);
+      else if (!state.libraries.length) libraryNote(state.caps.can_manage ? '尚未添加片库。' : '当前账号还没有可访问的片库。');
+      else libraryNote('');
       renderLibraries();
       const changed = state.groups.some((group) => !existing.has(String(group.first.library_id))) ||
         previousScope !== [...state.scope].sort().join('\n') ||
         (wasLoaded && (previousLibraries.size !== state.libraries.length || state.libraries.some((lib) => {
           const prior = previousLibraries.get(String(lib.id));
-          return !prior || (working(prior) && !working(lib)) || prior.asset_count !== lib.asset_count;
+          return !prior || (!working(lib) && (working(prior) || prior.asset_count !== lib.asset_count));
         })));
       if (changed) {
         if (state.libraries.length) {
           if (state.favoritesView) showFavorites();
           else search(state.query);
-        } else { state.stage = 'idle'; clearResults(); }
+        } else {
+          queryRequest?.abort();
+          state.stage = 'idle';
+          clearResults();
+        }
       }
-      if (state.libraries.some(working)) scanTimer = setTimeout(loadLibraries, 2200);
+      if (scanning) scanTimer = setTimeout(loadLibraries, 2200);
     } catch (error) {
       if (ticket !== session || sequence !== libraryRequest) return;
       state.libraryError = message(error);
       libraryNote(`片库刷新失败。${state.libraryError}`, true);
+      if (state.libraries.some(working)) scanTimer = setTimeout(loadLibraries, 5000);
     }
     renderWorkspace();
   }
@@ -287,14 +319,17 @@
     else renderWorkspace();
   }
   async function scanLibrary(id) {
-    if (scans.has(id) || !state.caps?.can_manage) return;
+    if (scans.has(id) || !(state.caps?.can_scan ?? state.caps?.can_manage)) return;
     const ticket = session;
     scans.add(id);
     renderLibraries();
     try {
       await api(`/api/libraries/${encodeURIComponent(id)}/scan`, { method: 'POST' });
       if (ticket !== session) return;
-      libraryNote(`已提交「${libraryName(id)}」的扫描。`);
+      const lib = state.libraries.find((item) => String(item.id) === id);
+      if (lib) lib.status = 'scanning';
+      libraryNote(`已提交「${libraryName(id)}」的扫描。大库首次扫描可能需要较长时间。`);
+      renderWorkspace();
       clearTimeout(scanTimer);
       scanTimer = setTimeout(loadLibraries, 500);
     } catch (error) {
@@ -303,24 +338,164 @@
       if (ticket === session) { scans.delete(id); renderLibraries(); }
     }
   }
+  function showLogin(switching = false) {
+    text('login-title', switching ? $('switch-account').textContent : '登录团队服务');
+    const switchCopy = state.caps?.can_manage ? '请输入接下来要使用的账号的访问令牌。' : '请使用你自己的管理员访问令牌。没有管理员令牌时，请联系给你分配访问权限的人。';
+    text('login-copy', switching ? switchCopy : '首次连接请使用管理员分配给你的访问令牌。个人工作区请从桌面助手重新打开。');
+    $('token').value = '';
+    text('login-error', '');
+    dialogOpen($('login-dialog'));
+  }
+  function openAccess() {
+    if (state.caps?.mode !== 'team') return;
+    const admin = state.caps.can_manage;
+    let role = '片库对当前账号只读。你可以检索和预览已授权的片库。';
+    if (admin) role = '当前账号是全库管理员，可以添加片库并重新扫描。';
+    else if (state.caps.can_scan) role = '你可以重新扫描已授权的片库。添加片库需要全库管理员。';
+    text('access-role', role);
+    $('access-help').hidden = admin;
+    text('switch-account', admin ? '切换登录账号' : '切换管理员登录');
+    dialogOpen($('access-dialog'));
+  }
+  function showLibraries() {
+    goPanel('libraries');
+    $('libraries-heading').focus();
+  }
+  function resetFolderBrowser() {
+    folderRequest?.abort();
+    folderRequest = null;
+    folderPage = null;
+    folderStack = [];
+    rootOffsets = [];
+    libraryOpening++;
+    $('library-path').value = $('folder-name').value = '';
+    $('library-path').removeAttribute('aria-invalid');
+    $('folder-list').replaceChildren();
+    $('folder-retry').onclick = null;
+    text('folder-current', '允许的媒体目录');
+    text('folder-status', '');
+    text('library-error', '');
+    $('library-submit').disabled = false;
+    $('library-fields').disabled = false;
+    $('choose-path').disabled = false;
+    text('library-submit', '添加并扫描');
+  }
+  function showLibraryMode(mode) {
+    folderMode = mode;
+    const isBrowse = mode === 'browse';
+    $('browse-pane').hidden = !isBrowse;
+    $('path-pane').hidden = isBrowse;
+    $('browse-mode').setAttribute('aria-pressed', String(isBrowse));
+    $('path-mode').setAttribute('aria-pressed', String(!isBrowse));
+    text('library-error', '');
+    if (isBrowse) {
+      if (folderPage) renderFolderPage();
+      else browseFolders({});
+    } else {
+      folderRequest?.abort();
+      folderRequest = null;
+      $('library-submit').disabled = false;
+      $('library-path').focus();
+    }
+  }
+  function renderFolderPage(error = '', retry = null) {
+    const busy = !!folderRequest;
+    const current = folderPage?.current;
+    const folders = folderPage?.folders || [];
+    text('folder-current', current?.path || '允许的媒体目录');
+    const list = $('folder-list');
+    const rows = folders.map((folder, index) => {
+      const button = element('button', 'folder-row');
+      button.type = 'button';
+      button.dataset.folder = index;
+      button.disabled = busy;
+      button.append(icon('folder'), element('span', '', current ? folder.name : folder.path));
+      return button;
+    });
+    list.replaceChildren(...rows);
+    list.setAttribute('aria-busy', String(busy));
+    $('folder-back').hidden = !current && !rootOffsets.length;
+    text('folder-back-label', current ? '返回上一级' : '上一页允许目录');
+    $('folder-roots').hidden = !current && !error;
+    $('folder-more').hidden = folderPage?.next_offset == null;
+    $('folder-lookup').hidden = !current;
+    $('folder-retry').hidden = !retry;
+    $('folder-retry').onclick = retry;
+    for (const id of ['folder-back', 'folder-roots', 'folder-more', 'open-folder-name']) $(id).disabled = busy;
+    $('library-submit').disabled = !current || busy || !!error;
+    text('library-error', error);
+    if (busy) text('folder-status', '正在读取文件夹…');
+    else if (error) text('folder-status', '');
+    else if (current) text('folder-status', folderPage.truncated ? '仅显示部分子文件夹。可按完整名称打开其余文件夹。' : folders.length ? '' : '这里没有可浏览的子文件夹。可以添加当前目录。');
+    else if (folders.length) text('folder-status', folderPage.unavailable ? '部分允许的目录当前不可读取。' : '选择一个服务允许的媒体目录。');
+    else text('folder-status', folderPage?.unavailable ? '允许的目录暂不可读取。请检查服务端挂载和读取权限。' : '此页没有可用的媒体目录。请由服务管理员检查团队允许目录配置。');
+  }
+  async function browseFolders(body, { stack = [], offsets = [], focus = false } = {}) {
+    folderRequest?.abort();
+    const request = new AbortController();
+    folderRequest = request;
+    renderFolderPage();
+    try {
+      const page = await api('/api/library-folders', { method: 'POST', body, signal: request.signal });
+      if (folderRequest !== request) return;
+      if (!Array.isArray(page?.folders)) throw new Error('服务没有返回有效的目录列表。');
+      folderPage = page;
+      folderStack = stack;
+      rootOffsets = offsets;
+      $('folder-name').value = '';
+      folderRequest = null;
+      renderFolderPage();
+      if (focus) $('folder-location').focus();
+    } catch (error) {
+      if (folderRequest !== request) return;
+      folderRequest = null;
+      renderFolderPage(message(error), () => browseFolders(body, { stack, offsets, focus: true }));
+      if (focus) $('folder-retry').focus();
+    }
+  }
+  function enterFolder(folder, child) {
+    const current = folderPage?.current;
+    const stack = [...folderStack, current || null];
+    const body = { folder };
+    if (child !== undefined) body.child = child;
+    browseFolders(body, { stack, offsets: rootOffsets, focus: true });
+  }
+  function backFolder() {
+    if (folderPage?.current) {
+      const previous = folderStack.at(-1);
+      const body = previous ? { folder: previous } : { offset: rootOffsets.at(-1) || 0 };
+      browseFolders(body, { stack: folderStack.slice(0, -1), offsets: rootOffsets, focus: true });
+    } else {
+      const offsets = rootOffsets.slice(0, -1);
+      browseFolders({ offset: offsets.at(-1) || 0 }, { offsets, focus: true });
+    }
+  }
+  function lookupFolder() {
+    const current = folderPage?.current;
+    const name = $('folder-name').value;
+    if (current && name && !folderRequest) enterFolder(current, name);
+  }
   function openLibrary() {
     if (!state.caps?.can_manage) return;
+    resetFolderBrowser();
     const local = state.caps.mode === 'personal';
-    $('library-path').value = '';
-    text('library-error', '');
-    text('path-help', local ? '输入本机存放视频的文件夹路径。' : '输入团队服务主机可读取的视频文件夹路径。');
+    text('path-help', local ? '输入本机存放视频的文件夹路径。添加后会自动扫描。' : '选择存放视频的服务端文件夹，也可以直接输入绝对路径。大库首次扫描可能需要较长时间。');
+    $('folder-switch').hidden = local;
     $('choose-path').hidden = !(local && typeof window.__TAURI__?.core?.invoke === 'function');
     dialogOpen($('library-dialog'));
+    showLibraryMode(local ? 'path' : 'browse');
+    if (!local) $('add-title').focus();
     if (!$('choose-path').hidden) choosePath();
   }
   async function choosePath() {
+    const opening = libraryOpening;
     const button = $('choose-path');
     button.disabled = true;
     try {
       const path = await window.__TAURI__.core.invoke('choose_library');
-      if ($('library-dialog').open && typeof path === 'string') $('library-path').value = path;
-    } catch (error) { if ($('library-dialog').open) text('library-error', `目录选择器不可用，可输入路径。${error.message || ''}`); }
-    finally { button.disabled = false; }
+      if (opening === libraryOpening && $('library-dialog').open && typeof path === 'string') $('library-path').value = path;
+    } catch (error) { if (opening === libraryOpening && $('library-dialog').open) text('library-error', `目录选择器不可用，可输入路径。${error.message || ''}`); }
+    finally { if (opening === libraryOpening) button.disabled = false; }
   }
 
   function favoriteNotice(value, retry = loadFavorites) {
@@ -745,8 +920,20 @@
     $('empty-action').hidden = !action;
     text('empty-action', label || '');
   }
+  function showLibraryProgress(scope) {
+    if (scope.some(working)) {
+      showEmpty('片库正在扫描', '大库首次扫描可能需要较长时间。可关闭页面，扫描会在服务上继续。片库可检索后，这里会自动更新。', 'folders', showLibraries, '查看片库状态');
+    } else if (scope.some((lib) => ['error', 'failed', 'offline', 'missing'].includes(lib.status))) {
+      const canScan = state.caps.can_scan ?? state.caps.can_manage;
+      showEmpty('片库扫描未完成', canScan ? '请在片库中确认目录挂载和读取权限，然后重新扫描。' : '请联系片库管理员检查扫描状态和目录。', 'info', showLibraries, '查看片库状态');
+    } else if (scope.some((lib) => lib.status === 'new')) {
+      showEmpty('片库等待扫描', '先扫描片库，完成索引后即可检索。', 'folders', showLibraries, '查看片库状态');
+    } else return false;
+    return true;
+  }
   function renderWorkspace() {
     const caps = state.caps;
+    const scope = state.libraries.filter((lib) => !state.scope.size || state.scope.has(String(lib.id)));
     text('results-heading', state.favoritesView ? '我的收藏' : '候选影片');
     text('service', state.locked ? '等待团队登录' : caps ? (caps.mode === 'personal' ? '个人工作区' : '团队工作区') : state.stage === 'offline' ? '服务不可用' : '连接服务中');
     $('service').dataset.state = caps ? 'online' : state.stage === 'offline' ? 'error' : '';
@@ -757,11 +944,12 @@
     $('favorite-filter').setAttribute('aria-pressed', String(state.onlySaved));
     $('result-list').setAttribute('aria-busy', String(state.stage === 'loading'));
     text('result-count', '');
-    if (state.locked) showEmpty('登录后访问片库', '使用团队令牌连接已授权的片库。', 'library', () => dialogOpen($('login-dialog')), '登录团队服务');
+    if (state.locked) showEmpty('登录后访问片库', '使用管理员分配的团队令牌连接片库。', 'library', () => showLogin(), '登录团队服务');
     else if (state.stage === 'offline') showEmpty('无法连接服务', state.problem, 'info', connect, '重新连接');
-    else if (state.stage === 'boot') showEmpty('正在读取片库', '', 'folders');
+    else if (state.stage === 'boot') showEmpty(caps ? '正在读取片库' : '正在连接服务', '', 'folders');
     else if (state.libraryError && !state.librariesLoaded) showEmpty('片库读取失败', state.libraryError, 'info', loadLibraries, '重试');
-    else if (!state.libraries.length) showEmpty('这里还没有片库', caps?.can_manage ? '添加存放视频的文件夹，扫描后即可检索。' : '请联系管理员为此账号分配片库。', 'folders', caps?.can_manage ? openLibrary : null, '添加片库');
+    else if (!state.libraries.length && caps?.can_manage) showEmpty('添加第一个片库', caps.mode === 'team' ? '选择服务允许的文件夹。添加后会自动扫描，完成索引后即可检索。' : '添加存放视频的文件夹，完成扫描后即可检索。', 'folders', openLibrary, '添加片库');
+    else if (!state.libraries.length) showEmpty('当前账号还没有可访问的片库', '请联系给你分配令牌的管理员，为此账号开放片库。', 'folders', openAccess, '查看片库权限');
     else if (state.stage === 'loading') showEmpty(state.favoritesView ? '正在读取收藏' : '正在查找片段', state.favoritesView ? '' : state.query, 'search');
     else if (state.stage === 'error') showEmpty(state.favoritesView ? '收藏读取失败' : '检索失败', state.problem, 'info', state.favoritesView ? showFavorites : () => search(state.query), '重试');
     else if (state.stage !== 'results') showEmpty('开始检索片段', '在上方输入线索，候选将按原片归组。', 'film');
@@ -770,8 +958,12 @@
       const count = visible.reduce((total, group) => total + allowedHits(group).length, 0);
       text('result-count', state.favoritesView ? `${visible.length} 部影片，${count} 段收藏${state.unavailableFavorites ? `，${state.unavailableFavorites} 段暂不可用` : ''}` : state.query ? `${visible.length} 部影片，${count} 段命中` : `${visible.length} 部影片`);
       if (!state.groups.length && state.favoritesView) showEmpty('还没有可播放的收藏', state.unavailableFavorites ? `${state.unavailableFavorites} 段收藏的原片或版本暂不可用。` : '在片段预览中点击「收藏片段」，下次可从这里打开。', 'bookmark');
-      else if (!state.groups.length && !state.query) showEmpty('片库还没有可播放的影片', '正在扫描时可稍后查看，或检查片库路径。', 'film');
-      else if (!state.groups.length) showEmpty('未找到匹配片段', '试试更短的台词、片名，或调整片库范围。', 'search', () => { $('query').focus(); $('query').select(); }, '修改查询');
+      else if (!state.groups.length) {
+        if (!showLibraryProgress(scope)) {
+          if (!state.query) showEmpty('片库还没有可检索的影片', (caps.can_scan ?? caps.can_manage) ? '将视频放入片库目录后，从片库重新扫描。' : '片库扫描完成后仍无影片，请联系管理员。', 'film', showLibraries, '查看片库状态');
+          else showEmpty('未找到匹配片段', '试试更短的台词、片名，或调整片库范围。', 'search', () => { $('query').focus(); $('query').select(); }, '修改查询');
+        }
+      }
       else if (!visible.length) showEmpty('本次结果中没有收藏', '可在片段预览中收藏命中区间。', 'bookmark', toggleFilter, '查看全部结果');
       else $('results-empty').hidden = true;
     }
@@ -1158,23 +1350,68 @@
     });
   }
   $('add-library').addEventListener('click', openLibrary);
+  $('library-access').addEventListener('click', openAccess);
+  $('switch-account').addEventListener('click', () => {
+    $('access-dialog').close();
+    showLogin(true);
+  });
   $('choose-path').addEventListener('click', choosePath);
+  $('library-dialog').addEventListener('close', () => { if (!$('library-dialog').open) resetFolderBrowser(); });
+  $('browse-mode').addEventListener('click', () => showLibraryMode('browse'));
+  $('path-mode').addEventListener('click', () => showLibraryMode('path'));
+  $('folder-list').addEventListener('click', (event) => {
+    const index = event.target.closest('[data-folder]')?.dataset.folder;
+    const folder = folderPage?.folders[index];
+    if (folder && !folderRequest) enterFolder(folder);
+  });
+  $('folder-back').addEventListener('click', backFolder);
+  $('folder-roots').addEventListener('click', () => browseFolders({}, { focus: true }));
+  $('folder-more').addEventListener('click', () => {
+    const offset = folderPage.next_offset;
+    browseFolders({ offset }, { offsets: [...rootOffsets, offset], focus: true });
+  });
+  $('open-folder-name').addEventListener('click', lookupFolder);
+  $('folder-name').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); lookupFolder(); }
+  });
+  $('library-path').addEventListener('input', () => {
+    $('library-path').removeAttribute('aria-invalid');
+    text('library-error', '');
+  });
   $('library-form').addEventListener('submit', async (event) => {
     event.preventDefault();
-    const path = $('library-path').value.trim(), button = event.target.querySelector('[type="submit"]');
-    if (!path || button.disabled || !state.caps?.can_manage) return;
-    const ticket = session;
-    button.disabled = true; text('library-error', '正在添加片库…');
+    const button = $('library-submit');
+    if (button.disabled || !state.caps?.can_manage) return;
+    const folder = folderMode === 'browse' ? folderPage?.current : null;
+    const input = $('library-path');
+    if (!folder && !input.value.trim()) {
+      input.setAttribute('aria-invalid', 'true');
+      text('library-error', '请输入文件夹的绝对路径。');
+      input.focus();
+      return;
+    }
+    const ticket = session, opening = libraryOpening;
+    button.disabled = true;
+    $('library-fields').disabled = true;
+    text('library-submit', '正在添加…');
+    text('library-error', '');
     try {
-      const data = await api('/api/libraries', { method: 'POST', body: { path } });
+      const data = await api('/api/libraries', { method: 'POST', body: folder ? { folder } : { path: input.value } });
       if (ticket !== session) return;
       if (data?.library?.id == null) throw new Error('服务没有返回已添加的片库。');
-      $('library-dialog').close();
+      if (opening === libraryOpening) $('library-dialog').close();
       await loadLibraries();
-      const added = state.libraries.find((lib) => String(lib.id) === String(data.library.id)) || data.library;
-      if (ticket === session && !working(added) && added.status !== 'ready') await scanLibrary(String(added.id));
-    } catch (error) { if (ticket === session) text('library-error', message(error)); }
-    finally { button.disabled = false; }
+    } catch (error) {
+      if (ticket !== session || opening !== libraryOpening) return;
+      text('library-error', message(error));
+      if (!folder) { input.setAttribute('aria-invalid', 'true'); input.focus(); }
+    } finally {
+      if (opening === libraryOpening) {
+        button.disabled = false;
+        $('library-fields').disabled = false;
+        text('library-submit', '添加并扫描');
+      }
+    }
   });
   $('login-form').addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -1183,6 +1420,7 @@
     button.disabled = true; text('login-error', '正在登录…');
     try {
       await api('/api/session', { method: 'POST', body: { token }, login: true });
+      if (!state.locked) lockSession();
       $('token').value = ''; $('login-dialog').close();
       state.locked = false; session++;
       await connect();

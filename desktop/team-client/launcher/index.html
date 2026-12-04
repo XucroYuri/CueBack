@@ -19,7 +19,7 @@
     </header>
     <section aria-labelledby="team-heading">
       <h2 id="team-heading">连接团队媒体库</h2>
-      <p>输入管理员提供的服务地址。媒体、检索与模型都由团队服务负责。</p>
+      <p>粘贴管理员提供的工作台网址。连接后，在团队窗口输入自己的访问令牌。</p>
       <form id="team" novalidate>
         <label for="address">团队服务地址</label>
         <div class="address-row">
@@ -27,10 +27,10 @@
             autocomplete="url" spellcheck="false" aria-describedby="address-hint team-status">
           <button class="primary" type="submit">连接团队库</button>
         </div>
-        <p id="address-hint" class="hint">仅接受 HTTPS；局域网测试可使用内网 HTTP 地址。</p>
+        <p id="address-hint" class="hint">局域网可填写 http://NAS的内网IP:服务端口；公网填写完整的 HTTPS 网址。</p>
         <p id="team-status" class="status" role="status" aria-live="polite"></p>
       </form>
-      <p class="note">团队窗口使用独立的临时会话，关闭后需重新登录。此客户端不包含本地媒体库、模型或媒体工具。</p>
+      <p class="note">本机记住上次打开的服务地址。团队窗口关闭后，下次连接需重新登录。</p>
     </section>
     <details class="agent-cli" id="agent-cli" hidden>
       <summary>Agent 命令行</summary>

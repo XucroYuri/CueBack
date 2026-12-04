@@ -51,14 +51,18 @@
   <p class="sr-only" id="trim-status" role="status" aria-live="polite"></p>
   <main class="workspace">
     <aside class="sidebar" aria-labelledby="libraries-heading">
-      <div class="section-heading"><h2 id="libraries-heading">片库</h2><button class="icon-btn" id="refresh-libraries" type="button" title="刷新片库" aria-label="刷新片库"><svg aria-hidden="true"><use href="#i-refresh"/></svg></button></div>
+      <div class="section-heading"><h2 id="libraries-heading" tabindex="-1">片库</h2><button class="icon-btn" id="refresh-libraries" type="button" title="刷新片库" aria-label="刷新片库"><svg aria-hidden="true"><use href="#i-refresh"/></svg></button></div>
       <div class="library-scroll">
         <button id="all-libraries" type="button" class="scope-all" aria-pressed="true"><svg aria-hidden="true"><use href="#i-folders"/></svg><span>全部片库</span><span class="scope-count" id="library-count"></span></button>
         <button id="all-favorites" type="button" class="scope-all" aria-pressed="false"><svg aria-hidden="true"><use href="#i-bookmark"/></svg><span>我的收藏</span></button>
         <div id="library-list" aria-label="限定检索范围，可选择多个片库"></div>
         <p class="inline-note" id="library-note" role="status"></p>
       </div>
-      <div class="sidebar-foot"><button class="outline-btn" id="add-library" type="button" hidden><svg aria-hidden="true"><use href="#i-plus"/></svg>添加片库</button><p class="model-note" id="model-note"></p></div>
+      <div class="sidebar-foot">
+        <button class="outline-btn" id="add-library" type="button" hidden><svg aria-hidden="true"><use href="#i-plus"/></svg>添加片库</button>
+        <button class="outline-btn" id="library-access" type="button" hidden><svg aria-hidden="true"><use href="#i-info"/></svg>片库权限</button>
+        <p class="model-note" id="model-note"></p>
+      </div>
     </aside>
     <div class="desk">
       <section class="query-band" aria-labelledby="query-heading">
@@ -99,8 +103,47 @@
   </main>
   <template id="candidate-template"><button type="button" class="candidate"><span class="thumb"><svg aria-hidden="true"><use href="#i-film"/></svg><img alt="" width="176" height="99" loading="lazy" decoding="async" hidden></span><span class="candidate-body"><strong class="candidate-title"></strong><span class="candidate-meta"></span><span class="evidence"></span><span class="candidate-state"></span></span></button></template>
   <template id="hit-template"><button type="button" class="hit"><span class="thumb"><svg aria-hidden="true"><use href="#i-play"/></svg><img alt="" width="112" height="63" loading="lazy" decoding="async" hidden></span><span class="hit-body"><strong class="hit-time timecode"></strong><span class="hit-evidence"></span><span class="hit-meta"></span></span></button></template>
-  <dialog id="login-dialog" aria-labelledby="login-title"><form id="login-form"><div class="dialog-head"><h2 id="login-title">登录团队服务</h2><button class="icon-btn" type="button" data-close aria-label="关闭登录框"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div><p class="dialog-copy">团队成员请输入管理员分配的访问令牌。个人片库请从桌面助手的启动链接重新打开。</p><label for="token">访问令牌</label><input id="token" type="password" required autocomplete="current-password" autofocus><p class="form-error" id="login-error" role="status"></p><div class="dialog-actions"><button type="submit" class="primary-btn">登录</button></div></form></dialog>
-  <dialog id="library-dialog" aria-labelledby="add-title"><form id="library-form"><div class="dialog-head"><h2 id="add-title">添加片库</h2><button class="icon-btn" type="button" data-close aria-label="关闭添加片库"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div><p class="dialog-copy" id="path-help"></p><label for="library-path">文件夹路径</label><div class="path-field"><input id="library-path" type="text" required autocomplete="off" spellcheck="false" aria-describedby="path-help" autofocus><button type="button" class="outline-btn" id="choose-path" hidden>选择文件夹</button></div><p class="form-error" id="library-error" role="status"></p><div class="dialog-actions"><button type="button" class="plain-btn" data-close>取消</button><button type="submit" class="primary-btn">添加并扫描</button></div></form></dialog>
+  <dialog id="login-dialog" aria-labelledby="login-title"><form id="login-form"><div class="dialog-head"><h2 id="login-title">登录团队服务</h2><button class="icon-btn" type="button" data-close aria-label="关闭登录框"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div><p class="dialog-copy" id="login-copy">首次连接请使用管理员分配给你的访问令牌。个人工作区请从桌面助手重新打开。</p><label for="token">访问令牌</label><input id="token" type="password" required autocomplete="current-password" autofocus><p class="form-error" id="login-error" role="status"></p><div class="dialog-actions"><button type="submit" class="primary-btn">登录</button></div></form></dialog>
+  <dialog id="access-dialog" aria-labelledby="access-title">
+    <div class="dialog-head"><h2 id="access-title">片库权限</h2><button class="icon-btn" type="button" data-close aria-label="关闭片库权限" autofocus><svg aria-hidden="true"><use href="#i-close"/></svg></button></div>
+    <p class="dialog-copy" id="access-role"></p>
+    <p class="dialog-copy" id="access-help">需要新片库或更多访问权限时，请联系提供 CueBack 服务地址或访问令牌的管理员，告诉对方你需要的片库名称。</p>
+    <div class="dialog-actions"><button type="button" class="outline-btn" id="switch-account">切换管理员登录</button></div>
+  </dialog>
+  <dialog id="library-dialog" aria-labelledby="add-title">
+    <form id="library-form" novalidate>
+      <div class="dialog-head"><h2 id="add-title" tabindex="-1">添加片库</h2><button class="icon-btn" type="button" data-close aria-label="关闭添加片库"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div>
+      <p class="dialog-copy" id="path-help"></p>
+      <fieldset id="library-fields" aria-label="选择片库目录">
+        <div class="folder-switch" id="folder-switch" role="group" aria-label="文件夹输入方式" hidden>
+          <button type="button" id="browse-mode" aria-pressed="true"><svg aria-hidden="true"><use href="#i-folders"/></svg>浏览目录</button>
+          <button type="button" id="path-mode" aria-pressed="false">直接输入路径</button>
+        </div>
+        <div id="browse-pane" hidden>
+          <div class="folder-location" id="folder-location" tabindex="-1"><span id="folder-current">允许的媒体目录</span></div>
+          <div class="folder-tools">
+            <button class="outline-btn" type="button" id="folder-back" hidden><svg aria-hidden="true"><use href="#i-back"/></svg><span id="folder-back-label">返回上一级</span></button>
+            <button class="outline-btn" type="button" id="folder-roots" hidden>返回允许目录</button>
+            <button class="outline-btn" type="button" id="folder-retry" hidden>重新读取</button>
+          </div>
+          <p id="folder-status" class="folder-note" role="status"></p>
+          <div id="folder-list" aria-label="文件夹列表"></div>
+          <button class="outline-btn" type="button" id="folder-more" hidden>下一页允许目录</button>
+          <div id="folder-lookup" hidden>
+            <label for="folder-name">查找直接子文件夹</label>
+            <div class="path-field"><input id="folder-name" type="text" autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="folder-lookup-help"><button type="button" class="outline-btn" id="open-folder-name">打开子文件夹</button></div>
+            <p class="folder-note" id="folder-lookup-help">输入完整文件夹名，搜索范围为当前目录的一层。</p>
+          </div>
+        </div>
+        <div id="path-pane">
+          <label for="library-path">文件夹路径</label>
+          <div class="path-field"><input id="library-path" type="text" autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="path-help library-error"><button type="button" class="outline-btn" id="choose-path" hidden>选择文件夹</button></div>
+        </div>
+      </fieldset>
+      <p class="form-error" id="library-error" role="status"></p>
+      <div class="dialog-actions"><button type="button" class="plain-btn" data-close>取消</button><button type="submit" class="primary-btn" id="library-submit">添加并扫描</button></div>
+    </form>
+  </dialog>
   <dialog id="trim-dialog" aria-labelledby="trim-title" aria-describedby="trim-copy trim-help">
     <form id="trim-form" novalidate>
       <div class="dialog-head"><h2 id="trim-title">调整片段入出点</h2><button class="icon-btn" type="button" data-close aria-label="关闭入出点调整"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div>

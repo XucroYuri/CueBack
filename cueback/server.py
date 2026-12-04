@@ -2,6 +2,12 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager
+import ctypes
+import hmac
+import os
+import secrets
+import stat
 from http.cookies import SimpleCookie, CookieError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socket
@@ -17,8 +23,9 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 from .access import Access, digest
-from .catalog import Catalog
-from .media import PreviewCache, file_signature, inspect_handle, inspect_path, open_continuation
+from .catalog import Catalog, _id, _LIBRARY, _root_key
+from .media import (PreviewCache, _kernel32, _windows_final_path, _windows_handle_metadata, _windows_open, _windows_path,
+                    file_signature, inspect_handle, inspect_path, open_continuation)
 
 
 class APIError(Exception):
@@ -27,11 +34,223 @@ class APIError(Exception):
         self.status = status
 
 
+def full_manager(user):
+    return user.manage and '*' in user.libraries
+
+
+def directory_changed():
+    return APIError(409, '目录不可读取、已更换或已失效。请检查挂载和读取权限，再重新选择。')
+
+
+def valid_directory_path(path):
+    return (path.is_absolute() and '..' not in path.parts and '\0' not in str(path)
+            and (os.name == 'nt' or path.anchor == '/'))
+
+
+@contextmanager
+def open_directory(path, root=None, root_key=None):
+    """Walk from the anchor without following links, checking the grant on that same walk."""
+    if not valid_directory_path(path):
+        raise APIError(400, '请输入不含上级引用的绝对目录路径。')
+    if root is not None and (root_key is None or not path.is_relative_to(root)):
+        raise directory_changed()
+    if os.name != 'nt' and not (hasattr(os, 'O_NOFOLLOW') and os.open in os.supports_dir_fd and os.scandir in os.supports_fd):
+        raise APIError(501, '当前服务平台不支持安全浏览目录。')
+    current = Path(path.anchor)
+    with ExitStack() as stack:
+        fd = None
+        try:
+            for index, part in enumerate(path.parts):
+                if index:
+                    current /= part
+                if os.name == 'nt':
+                    # Keep every ancestor open without write/delete sharing while enumerating by name.
+                    kernel = _kernel32()
+                    handle = kernel.CreateFileW(_windows_path(current), 0x80, 1, None, 3, 0x02200000, None)
+                    if handle == ctypes.c_void_p(-1).value:
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    stack.callback(kernel.CloseHandle, handle)
+                    info = _windows_handle_metadata(handle)
+                    if (not stat.S_ISDIR(info.st_mode) or current.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                            or _windows_final_path(handle) != current):
+                        raise directory_changed()
+                else:
+                    access = os.O_RDONLY if current == path else getattr(os, 'O_PATH', os.O_RDONLY)
+                    child = os.open(part, access | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    if fd is not None:
+                        os.close(fd)
+                    fd = child
+                    info = os.fstat(fd)
+                if current == root and _root_key(info) != root_key:
+                    raise directory_changed()
+            if not info.st_ino:
+                raise directory_changed()
+            yield path if os.name == 'nt' else fd, info
+        except OSError as exc:
+            raise directory_changed() from exc
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+
+class TeamDirectories:
+    page_size = 60
+    entry_limit = 300
+
+    def __init__(self, access):
+        self.access = access
+        self.secret = secrets.token_bytes(32)
+        self.pins = {}
+        self.lock = Lock()
+        self.roots()  # Bind configured roots before accepting the first request.
+
+    def roots(self):
+        with self.lock:
+            paths = dict.fromkeys(Path(raw) for raw in self.access.settings().get('roots', []))
+            for path in self.pins.keys() - paths.keys():
+                self.pins.pop(path)[1].close()
+            for path in paths.keys() - self.pins.keys():
+                pin = ExitStack()
+                key = None
+                try:
+                    with open_directory(path) as (directory, info):
+                        # A live handle stops the filesystem from recycling this root's ID.
+                        if os.name == 'nt':
+                            pin.callback(_kernel32().CloseHandle, _windows_open(path, reparse_point=True))
+                        else:
+                            pin.callback(os.close, os.dup(directory))
+                        key = _root_key(info)
+                except (APIError, OSError):
+                    pass  # An initially missing root must not enroll an unrelated mount later.
+                self.pins[path] = (key, pin)
+            return {path: self.pins[path][0] for path in paths}
+
+    def close(self):
+        with self.lock:
+            for _, pin in self.pins.values():
+                pin.close()
+            self.pins.clear()
+
+    @staticmethod
+    def matching_root(path, roots):
+        return max((root for root in roots if path.is_relative_to(root)), key=lambda r: len(r.parts), default=None)
+
+    def reference(self, path, info, root_key):
+        identity = f'{root_key}:{_root_key(info)}:{info.st_ctime_ns}'.encode()
+        key = hmac.digest(self.secret, os.fsencode(path) + b'\0' + identity, 'sha256').hex()
+        return {'name': path.name or str(path), 'path': str(path), 'key': key}
+
+    @contextmanager
+    def checked(self, path, key=None):
+        if not valid_directory_path(path):
+            raise APIError(400, '请输入不含上级引用的绝对目录路径。')
+        roots = self.roots()
+        root = self.matching_root(path, roots)
+        if root is None:
+            raise APIError(403, '该目录不在服务允许的媒体目录内。')
+        with open_directory(path, root, roots[root]) as (directory, info):
+            ref = self.reference(path, info, roots[root])
+            if key is not None and key != ref['key']:
+                raise directory_changed()
+            yield directory, info, ref, roots
+            # The held directory may have been renamed while we were enumerating it.
+            current_roots = self.roots()
+            if self.matching_root(path, current_roots) != root or current_roots[root] != roots[root]:
+                raise directory_changed()
+            with open_directory(path, root, roots[root]) as (_, current):
+                if self.reference(path, current, roots[root])['key'] != ref['key']:
+                    raise directory_changed()
+
+    @staticmethod
+    def selection(folder):
+        if not isinstance(folder, dict) or not isinstance(folder.get('path'), str) or not isinstance(folder.get('key'), str):
+            raise APIError(400, '请重新选择文件夹。')
+        return Path(folder['path']), folder['key']
+
+    def list_children(self, path, directory, roots):
+        folders = []
+        truncated = False
+        with os.scandir(directory) as entries:
+            for index, entry in enumerate(entries):
+                if index >= self.entry_limit or len(folders) >= self.page_size:
+                    truncated = True
+                    break
+                try:
+                    entry.name.encode('utf-8')
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    child = path / entry.name
+                    if os.name == 'nt':
+                        if child.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                            continue
+                        info = inspect_path(child, directory=True)
+                    else:
+                        info = entry.stat(follow_symlinks=False)
+                    if info.st_ino and stat.S_ISDIR(info.st_mode):
+                        root_key = roots[self.matching_root(child, roots)]
+                        if root_key is not None and (child not in roots or root_key == _root_key(info)):
+                            folders.append(self.reference(child, info, root_key))
+                except (OSError, UnicodeError):
+                    continue
+        return sorted(folders, key=lambda item: item['name'].casefold()), truncated
+
+    def browse(self, request):
+        if 'folder' not in request:
+            offset = request.get('offset', 0)
+            if type(offset) is not int or offset < 0 or set(request) - {'offset'}:
+                raise APIError(400, '目录列表参数无效。')
+            roots = list(self.roots())
+            folders, unavailable = [], 0
+            for root in roots[offset:offset + self.page_size]:
+                try:
+                    with self.checked(root) as (_, _, ref, _):
+                        pass
+                    folders.append(ref)
+                except APIError:
+                    unavailable += 1
+            end = offset + self.page_size
+            return {'current': None, 'folders': folders, 'unavailable': unavailable,
+                    'next_offset': end if end < len(roots) else None}
+        path, key = self.selection(request['folder'])
+        if set(request) - {'folder', 'child'}:
+            raise APIError(400, '目录列表参数无效。')
+        with self.checked(path, key) as (directory, _, current, roots):
+            if 'child' in request:
+                name = request['child']
+                if (not isinstance(name, str) or not name or name in ('.', '..') or Path(name).anchor
+                        or '/' in name or '\\' in name or '\0' in name):
+                    raise APIError(400, '请输入一个直接子文件夹的完整名称。')
+                path = path / name
+                with self.checked(path) as (child, _, current, child_roots):
+                    folders, truncated = self.list_children(path, child, child_roots)
+            else:
+                folders, truncated = self.list_children(path, directory, roots)
+        return {'current': current, 'folders': folders, 'truncated': truncated}
+
+    def register(self, catalog, path, key, principal):
+        # Publish the verified handle's identity in the same transaction as the final path check.
+        # Catalog.scan enforces this stored identity even if the mount changes after commit.
+        with closing(catalog._connect()) as db, db:
+            with self.checked(path, key) as (directory, info, _, _):
+                with os.scandir(directory):
+                    pass
+                library_id = _id('library', os.path.normcase(str(path)))
+                db.execute('INSERT OR IGNORE INTO libraries(id,path,name,root_key) VALUES (?,?,?,?)',
+                           (library_id, str(path), path.name or str(path), _root_key(info)))
+                if db.execute('SELECT root_key FROM libraries WHERE id=?', (library_id,)).fetchone()[0] != _root_key(info):
+                    raise directory_changed()
+                library = dict(db.execute(_LIBRARY + ' WHERE l.id=?', (library_id,)).fetchone())
+            if not full_manager(principal()):
+                raise PermissionError()
+        return library
+
+
 class Application:
     def __init__(self, data_dir: Path, team_config=None, encoder=None, *, vector_index=False):
         data_dir.mkdir(parents=True, exist_ok=True)
         self.data_dir = data_dir.resolve()
         self.access = Access(team_config)
+        self.directories = TeamDirectories(self.access)
         self.catalog = Catalog(data_dir)
         self.previews = PreviewCache(data_dir)
         self.encoder = encoder
@@ -42,6 +261,7 @@ class Application:
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='cueback-index')
         self.lock = Lock()
         self.queued = set()
+        self.failed_scans = set()
         self.streams = BoundedSemaphore(4)
         self.login_slots = BoundedSemaphore(4)
         self.favorites = data_dir / 'favorites.sqlite3'
@@ -57,20 +277,32 @@ class Application:
 
     def scan(self, library_id):
         def run():
+            failed = False
             try:
+                if self.access.config:
+                    library = next((row for row in self.catalog.libraries(details=False) if row['id'] == library_id), None)
+                    if library is None:
+                        raise KeyError(library_id)
+                    with self.directories.checked(Path(library['path'])):
+                        pass
                 self.catalog.scan(library_id, encoder=self.encoder)
             except Exception as exc:
+                failed = True
                 print(f'索引任务失败 {library_id}: {exc}', file=sys.stderr, flush=True)
             finally:
                 with self.lock:
                     self.queued.discard(library_id)
+                    if failed:
+                        self.failed_scans.add(library_id)
         with self.lock:
             if library_id not in self.queued:
+                self.failed_scans.discard(library_id)
                 self.queued.add(library_id)
                 self.executor.submit(run)
 
     def close(self):
         self.executor.shutdown(wait=True, cancel_futures=True)
+        self.directories.close()
         self.previews.close()
         if self.candidate_index is not None:
             self.candidate_index.close()
@@ -225,12 +457,22 @@ class Handler(BaseHTTPRequestHandler):
     def allowed_libraries(self, user, *, details=False):
         libraries = [row for row in self.app.catalog.libraries(details=details) if user.allows(row['id'])]
         if self.app.access.config:
-            roots = [Path(root).resolve() for root in self.app.access.settings().get('roots', [])]
+            directories = self.app.directories
+            roots = directories.roots()
+            available = {}
+
             def permitted(row):
-                try:
-                    return any(Path(row['path']).resolve().is_relative_to(root) for root in roots)
-                except (OSError, RuntimeError):
+                root = directories.matching_root(Path(row['path']), roots)
+                if root is None:
                     return False
+                if root not in available:
+                    try:
+                        with open_directory(root, root, roots[root]):
+                            available[root] = True
+                    except APIError:
+                        available[root] = False
+                return available[root]
+
             libraries = [row for row in libraries if permitted(row)]
         return libraries
 
@@ -281,6 +523,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.app.login_slots.release()
             if not session:
                 raise APIError(401, '连接凭证无效。')
+            self.app.access.logout(self.session_key())
             return self.reply(200, {'ok':True}, self.session_header(session))
         user = self.principal()
         if route == '/api/logout' and self.command == 'POST':
@@ -288,8 +531,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {'ok':True})
         if route == '/api/capabilities' and read:
             return self.reply(200, {'version':__version__, 'protocol':1, 'mode':'team' if self.app.access.config else 'personal',
-                                   'model_enabled':self.app.encoder is not None, 'can_manage':user.manage,
-                                   'model_fingerprint':getattr(self.app.encoder, 'fingerprint', None)})
+                                   'model_enabled':self.app.encoder is not None, 'can_manage':full_manager(user),
+                                   'can_scan':user.manage, 'model_fingerprint':getattr(self.app.encoder, 'fingerprint', None)})
+        if route == '/api/library-folders':
+            if not self.app.access.config or not full_manager(user):
+                raise PermissionError()
+            if self.command != 'POST':
+                raise APIError(405, '请求方法无效。')
+            page = self.app.directories.browse(self.body())
+            if not full_manager(self.principal()):
+                raise PermissionError()
+            return self.reply(200, page)
         if route == '/api/libraries':
             if read:
                 libraries = self.allowed_libraries(user, details=True)
@@ -297,25 +549,42 @@ class Handler(BaseHTTPRequestHandler):
                     for row in libraries:
                         if row['id'] in self.app.queued:
                             row['status'] = 'scanning'
+                        elif row['id'] in self.app.failed_scans and row['status'] != 'offline':
+                            row['status'] = 'error'
                         if self.app.access.config:
+                            if row['name'] == row['path']:
+                                row['name'] = '媒体片库'
                             row.pop('path', None)
                 return self.reply(200, {'libraries':libraries})
-            if not user.manage or '*' not in user.libraries:
+            if not full_manager(user):
                 raise PermissionError('需要全库管理员权限。')
-            raw = self.body().get('path')
-            if not isinstance(raw,str) or not Path(raw).expanduser().is_absolute():
-                raise ValueError('请选择绝对目录路径。')
-            requested = Path(raw).expanduser()
-            if '..' in requested.parts:
-                raise ValueError('片库路径不得含父目录或符号链接。')
-            try:
-                path = inspect_path(requested, directory=True).path
-            except (OSError, RuntimeError) as exc:
-                raise ValueError('片库路径不得含父目录或符号链接。') from exc
+            req = self.body()
+            key = None
+            if self.app.access.config and 'folder' in req:
+                if 'path' in req:
+                    raise APIError(400, '请选择一种目录输入方式。')
+                path, key = self.app.directories.selection(req['folder'])
+            else:
+                raw = req.get('path')
+                if not isinstance(raw, str):
+                    raise APIError(400, '请输入文件夹的绝对路径。')
+                try:
+                    path = Path(raw).expanduser()
+                except RuntimeError as exc:
+                    raise APIError(400, '请输入文件夹的绝对路径。') from exc
+            if not valid_directory_path(path):
+                raise APIError(400, '请输入不含上级引用的绝对目录路径。')
+            if not self.app.access.config:
+                try:
+                    path = inspect_path(path, directory=True).path
+                except (OSError, RuntimeError) as exc:
+                    raise APIError(400, '目录不可读取或路径含符号链接。') from exc
             if self.app.data_dir.is_relative_to(path):
-                raise ValueError('应用数据目录不能位于媒体库之内。')
-            self.app.access.grant_root(path)
-            library = self.app.catalog.add_library(str(path))
+                raise APIError(400, '应用数据目录不能位于媒体库之内。')
+            if self.app.access.config:
+                library = self.app.directories.register(self.app.catalog, path, key, self.principal)
+            else:
+                library = self.app.catalog.add_library(str(path))
             self.app.scan(library['id'])
             if self.app.access.config:
                 library.pop('path', None)
