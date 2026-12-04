@@ -1,20 +1,25 @@
 """Generated contracts for release packaging, media identity, and scan intervals."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from email.message import Message
 from http.cookiejar import CookieJar
+from io import BytesIO
+from itertools import permutations
 import hashlib
 import http.client
 import json
 import math
 import os
+import socket
 import struct
 import unicodedata
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event, Thread
+from threading import Barrier, Event, Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import quote, urlencode
-from urllib.error import HTTPError
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 try:
@@ -28,11 +33,41 @@ from cueback import catalog, embedding
 from cueback.access import Access, Principal, digest
 from cueback.grants import _fingerprint as policy_fingerprint
 from cueback.catalog import Catalog
-import os
 from cueback.media import file_signature, inspect_handle, inspect_path, pin_source
-from cueback.server import Application, Server, byte_range, full_manager, valid_directory_path
+from cueback.server import APIError, Application, Handler, Server, byte_range, full_manager, valid_directory_path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _team_config(root, token):
+    config = root / 'team.json'
+    config.write_text(json.dumps({'roots': [], 'users': [
+        {'name': 'admin', 'token_sha256': digest(token), 'libraries': ['*'], 'manage': True},
+    ]}), encoding='utf-8')
+    return config
+
+
+@contextmanager
+def _serving(app):
+    with closing(app), Server(('127.0.0.1', 0), app) as server:
+        thread = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def _request(server, method, path, body=None, headers=None):
+    fields = dict(headers or {})
+    if body is not None:
+        fields['Content-Type'] = 'application/json'
+        body = json.dumps(body).encode()
+    with closing(http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=10)) as conn:
+        conn.request(method, path, body, fields)
+        with conn.getresponse() as response:
+            return response.status, response.headers, response.read()
 
 
 class HistoricalRegressions(unittest.TestCase):
@@ -242,23 +277,17 @@ class SearchScopeContracts(unittest.TestCase):
             media.mkdir()
             app = Application(root / 'data')
             library_id = app.catalog.add_library(str(media))['id']
-            server = Server(('127.0.0.1', 0), app)
-            thread = Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
+            with _serving(app) as server:
                 client = build_opener(HTTPCookieProcessor(CookieJar()))
-                client.open(server.public_url + '/launch?' + urlencode({'ticket': app.access.ticket}))
+                with client.open(server.public_url + '/launch?' + urlencode({'ticket': app.access.ticket}), timeout=5) as page:
+                    self.assertEqual(page.status, 200)
                 with patch.object(app.catalog, 'search', return_value=[]) as search:
                     request = Request(server.public_url + '/api/search',
                                       data=json.dumps({'query': '蓝色', 'library_ids': []}).encode(),
                                       headers={'Content-Type': 'application/json'})
-                    self.assertEqual(client.open(request, timeout=5).status, 200)
+                    with client.open(request, timeout=5) as response:
+                        self.assertEqual(response.status, 200)
                 self.assertEqual(search.call_args.args[1], [library_id])
-            finally:
-                server.shutdown()
-                server.server_close()
-                thread.join()
-                app.close()
             encoder = Mock(fingerprint='unused')
             self.assertEqual(Catalog(root / 'data').search('蓝色', [], 5, encoder), [])
             encoder.encode_query.assert_not_called()
@@ -282,21 +311,11 @@ class SearchScopeContracts(unittest.TestCase):
             self.assertEqual(len(app.catalog.search('', [library_id, library_id], 5)), 1)
             with self.assertRaises(KeyError):
                 app.catalog.search('', ['missing-library'], 5)
-            server = Server(('127.0.0.1', 0), app)
-            thread = Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                request = Request(server.public_url + '/api/search',
-                                  data=json.dumps({'query': '', 'library_ids': [library_id]}).encode(),
-                                  headers={'Authorization': 'Bearer no-library-token',
-                                           'Content-Type': 'application/json'})
-                with build_opener().open(request, timeout=5) as response:
-                    self.assertEqual(json.load(response)['results'], [])
-            finally:
-                server.shutdown()
-                server.server_close()
-                thread.join()
-                app.close()
+            with _serving(app) as server:
+                status, _, payload = _request(server, 'POST', '/api/search', {'query': '', 'library_ids': [library_id]},
+                                              {'Authorization': 'Bearer no-library-token'})
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(payload)['results'], [])
 
 
 class LexicalScoreContracts(unittest.TestCase):
@@ -312,6 +331,8 @@ class LexicalScoreContracts(unittest.TestCase):
         self.assertEqual(phrase.check(), z3.unsat)
 
     @given(query=st.text(max_size=12), title=st.text(max_size=24))
+    @example(query='blue train', title='blue training')
+    @example(query='ＢＬＵＥ　Ｔｒａｉｎ', title='Ablue  training')
     def test_generated_scores_match_the_proven_cases(self, query, title):
         score = catalog._lexical_scorer(query)(title)
         phrase = catalog._normalized(query)
@@ -322,6 +343,31 @@ class LexicalScoreContracts(unittest.TestCase):
         else:
             self.assertGreaterEqual(score, 0.0)
             self.assertLessEqual(score, 0.75)
+
+    def test_equal_title_hits_use_clip_id_to_break_ties_at_the_limit(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            folders = [root / name for name in ('a', 'b', 'c')]
+            for folder in folders:
+                folder.mkdir()
+                (folder / 'blue training.mp4').write_bytes(folder.name.encode())
+
+            builds = []
+            for build, order in enumerate((folders, folders[::-1])):
+                library = Catalog(root / f'data-{build}')
+                ids = [library.add_library(str(folder))['id'] for folder in order]
+                with patch('cueback.catalog._duration_ms', return_value=1000):
+                    for library_id in ids:
+                        library.scan(library_id)
+                expected = sorted(library.search('', [library_id], 1)[0]['id'] for library_id in ids)
+                self.assertEqual(len(set(expected)), 3)
+                builds.append(expected)
+                for scope in permutations(ids):
+                    with self.subTest(build=build, scope=scope):
+                        hits = library.search('Blue Train', list(scope), 2)
+                        self.assertEqual([hit['kind'] for hit in hits], ['title', 'title'])
+                        self.assertEqual([hit['id'] for hit in hits], expected[:2])
+            self.assertEqual(builds[0], builds[1])
 
     def test_blank_scorer_matches_everything_but_search_does_not_use_it(self):
         self.assertEqual(catalog._lexical_scorer('   ')('任意片名'), 1.0)
@@ -520,11 +566,7 @@ class TokenContracts(unittest.TestCase):
         with TemporaryDirectory() as temp:
             root = Path(temp).resolve()
             token = 'Exact-Token'
-            config = root / 'team.json'
-            config.write_text(json.dumps({'roots': [], 'users': [
-                {'name': 'admin', 'token_sha256': digest(token), 'libraries': ['*'], 'manage': True},
-            ]}), encoding='utf-8')
-            access = Access(config, root / 'grants.sqlite3')
+            access = Access(_team_config(root, token), root / 'grants.sqlite3')
             self.assertIsNotNone(access.login(token))
             self.assertIsNone(access.login('exact-token'))
             self.assertIsNone(access.login(token + ' '))
@@ -538,174 +580,109 @@ class TokenContracts(unittest.TestCase):
     def test_login_rejects_an_oversized_body_before_creating_a_session(self):
         with TemporaryDirectory() as temp:
             root = Path(temp).resolve()
-            config = root / 'team.json'
             token = 'login-token'
-            config.write_text(json.dumps({'roots': [], 'users': [
-                {'name': 'admin', 'token_sha256': digest(token), 'libraries': ['*'], 'manage': True},
-            ]}), encoding='utf-8')
-            app = Application(root / 'data', config)
-            server = Server(('127.0.0.1', 0), app)
-            thread = Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                client = build_opener()
-                oversized = Request(server.public_url + '/api/session',
-                                    data=json.dumps({'token': 'x' * 70_000}).encode(),
-                                    headers={'Content-Type': 'application/json'})
-                with self.assertRaises(HTTPError) as too_large:
-                    client.open(oversized, timeout=5)
-                self.assertEqual(too_large.exception.code, 413)
-                wrong_method = Request(server.public_url + '/api/session?token=' + token, method='GET')
-                with self.assertRaises(HTTPError) as wrong:
-                    client.open(wrong_method, timeout=5)
-                self.assertEqual(wrong.exception.code, 401)
-                empty = Request(server.public_url + '/api/session',
-                                data=json.dumps({'token': ''}).encode(),
-                                headers={'Content-Type': 'application/json'})
-                with self.assertRaises(HTTPError) as missing:
-                    client.open(empty, timeout=5)
-                self.assertEqual(missing.exception.code, 401)
+            app = Application(root / 'data', _team_config(root, token))
+            with _serving(app) as server:
+                self.assertEqual(_request(server, 'POST', '/api/session', {'token': 'x' * 70_000})[0], 413)
+                self.assertEqual(_request(server, 'GET', '/api/session?token=' + token)[0], 401)
+                self.assertEqual(_request(server, 'POST', '/api/session', {'token': ''})[0], 401)
                 self.assertEqual(app.access.sessions, {})
-            finally:
-                server.shutdown()
-                server.server_close()
-                thread.join()
-                app.close()
 
     def test_logout_removes_only_the_cookie_session(self):
         with TemporaryDirectory() as temp:
             root = Path(temp).resolve()
-            config = root / 'team.json'
             token = 'logout-token'
-            config.write_text(json.dumps({'roots': [], 'users': [
-                {'name': 'admin', 'token_sha256': digest(token), 'libraries': ['*'], 'manage': True},
-            ]}), encoding='utf-8')
-            app = Application(root / 'data', config)
-            server = Server(('127.0.0.1', 0), app)
-            thread = Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
+            app = Application(root / 'data', _team_config(root, token))
+            with _serving(app) as server:
                 def login():
-                    request = Request(server.public_url + '/api/session',
-                                      data=json.dumps({'token': token}).encode(),
-                                      headers={'Content-Type': 'application/json'})
-                    with build_opener().open(request, timeout=5) as response:
-                        return response.headers['Set-Cookie'].split(';', 1)[0]
+                    status, headers, _ = _request(server, 'POST', '/api/session', {'token': token})
+                    self.assertEqual(status, 200)
+                    return {'Cookie': headers['Set-Cookie'].split(';', 1)[0]}
 
-                def capabilities(cookie=None, bearer=None):
-                    headers = {}
-                    if cookie:
-                        headers['Cookie'] = cookie
-                    if bearer:
-                        headers['Authorization'] = 'Bearer ' + bearer
-                    request = Request(server.public_url + '/api/capabilities', headers=headers)
-                    try:
-                        with build_opener().open(request, timeout=5) as response:
-                            return response.status
-                    except HTTPError as error:
-                        return error.code
+                def capabilities(headers):
+                    return _request(server, 'GET', '/api/capabilities', headers=headers)[0]
 
                 first, second = login(), login()
-                logout = Request(server.public_url + '/api/logout', data=b'{}',
-                                 headers={'Content-Type': 'application/json', 'Cookie': first})
-                with build_opener().open(logout, timeout=5) as response:
-                    self.assertEqual(response.status, 200)
-                    self.assertIsNone(response.headers.get('Set-Cookie'))
-                self.assertEqual(capabilities(cookie=first), 401)
-                self.assertEqual(capabilities(cookie=second), 200)
-                self.assertEqual(capabilities(bearer=token), 200)
-            finally:
-                server.shutdown()
-                server.server_close()
-                thread.join()
-                app.close()
+                self.assertNotEqual(first, second)
+                self.assertEqual((capabilities(first), capabilities(second)), (200, 200))
+                status, headers, _ = _request(server, 'POST', '/api/logout', {}, first)
+                self.assertEqual(status, 200)
+                self.assertNotIn('Set-Cookie', headers)
+                self.assertEqual(capabilities(first), 401)
+                self.assertEqual(capabilities(second), 200)
+                self.assertEqual(capabilities({'Authorization': 'Bearer ' + token}), 200)
 
     def test_a_launch_ticket_is_one_use_and_not_a_bearer_token(self):
         with TemporaryDirectory() as temp:
-            root = Path(temp).resolve()
-            app = Application(root / 'data')
+            app = Application(Path(temp).resolve() / 'data')
             ticket = app.access.ticket
-            server = Server(('127.0.0.1', 0), app)
-            thread = Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            connection = http.client.HTTPConnection('127.0.0.1', server.server_address[1], timeout=5)
-            try:
-                def exchange(method, path, body=None, headers=None):
-                    connection.request(method, path, body=body, headers=headers or {})
-                    response = connection.getresponse()
-                    response.read()
-                    return response
-
-                rejected = exchange('POST', '/api/session',
-                                    body=json.dumps({'token': ticket}).encode(),
-                                    headers={'Content-Type': 'application/json'})
-                self.assertEqual(rejected.status, 401)
+            launch = '/launch?' + urlencode({'ticket': ticket})
+            with _serving(app) as server:
+                self.assertEqual(_request(server, 'POST', '/api/session', {'token': ticket})[0], 401)
                 self.assertEqual(app.access.ticket, ticket)
-                ignored = exchange('GET', '/launch?ticket=wrong&ticket=' + quote(ticket))
-                self.assertEqual(ignored.status, 401)
+                self.assertEqual(_request(server, 'GET', '/api/capabilities',
+                                          headers={'Authorization': 'Bearer ' + ticket})[0], 401)
+                self.assertEqual(_request(server, 'GET', '/launch?ticket=wrong&ticket=' + quote(ticket))[0], 401)
                 self.assertEqual(app.access.ticket, ticket)
-                opened = exchange('GET', '/launch?ticket=' + quote(ticket))
-                self.assertEqual(opened.status, 303)
-                self.assertEqual(opened.getheader('Location'), '/')
-                cookie = opened.getheader('Set-Cookie').split(';', 1)[0]
+                status, headers, _ = _request(server, 'GET', launch)
+                self.assertEqual(status, 303)
+                self.assertEqual(headers['Location'], '/')
+                cookie = headers['Set-Cookie'].split(';', 1)[0]
                 self.assertIsNone(app.access.ticket)
-                reused = exchange('GET', '/launch?ticket=' + quote(ticket))
-                self.assertEqual(reused.status, 401)
-                capabilities = exchange('GET', '/api/capabilities', headers={'Cookie': cookie})
-                self.assertEqual(capabilities.status, 200)
-            finally:
-                connection.close()
-                server.shutdown()
-                server.server_close()
-                thread.join()
-                app.close()
+                self.assertEqual(_request(server, 'GET', launch)[0], 401)
+                self.assertEqual(_request(server, 'GET', '/api/capabilities', headers={'Cookie': cookie})[0], 200)
 
     def test_cross_site_writes_are_rejected_before_login(self):
         with TemporaryDirectory() as temp:
             root = Path(temp).resolve()
-            token = 'origin-token'
-            config = root / 'team.json'
-            config.write_text(json.dumps({'roots': [], 'users': [
-                {'name': 'admin', 'token_sha256': digest(token), 'libraries': ['*'], 'manage': True},
-            ]}), encoding='utf-8')
-            app = Application(root / 'data', config)
-            server = Server(('127.0.0.1', 0), app)
-            thread = Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            connection = http.client.HTTPConnection('127.0.0.1', server.server_address[1], timeout=5)
-            body = json.dumps({'token': token}).encode()
-            try:
-                def post(headers):
-                    connection.request('POST', '/api/session', body=body,
-                                       headers={'Content-Type': 'application/json', **headers})
-                    response = connection.getresponse()
-                    response.read()
-                    return response.status
+            token = 'origin-fixture'
+            app = Application(root / 'data', _team_config(root, token))
+            with _serving(app) as server:
+                def login(headers):
+                    return _request(server, 'POST', '/api/session', {'token': token}, headers)[0]
 
-                self.assertEqual(post({'Origin': 'http://evil.example'}), 403)
-                self.assertEqual(post({'Origin': server.public_url, 'Sec-Fetch-Site': 'cross-site'}), 403)
+                other = {'Origin': 'http://other.example'}
+                self.assertEqual(login(other), 403)
+                self.assertEqual(login({'Origin': server.public_url, 'Sec-Fetch-Site': 'cross-site'}), 403)
                 self.assertEqual(app.access.sessions, {})
-                self.assertEqual(post({'Origin': server.public_url, 'Sec-Fetch-Site': 'same-origin'}), 200)
-                connection.request('GET', '/api/capabilities', headers={'Origin': 'http://evil.example'})
-                read = connection.getresponse()
-                read.read()
-                self.assertEqual(read.status, 401)
-            finally:
-                connection.close()
-                server.shutdown()
-                server.server_close()
-                thread.join()
-                app.close()
+                self.assertEqual(login({'Origin': server.public_url, 'Sec-Fetch-Site': 'same-origin'}), 200)
+                self.assertEqual(_request(server, 'GET', '/api/capabilities', headers=other)[0], 401)
+
+    def test_a_fifth_concurrent_login_is_rejected(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            token = 'slot-token'
+            app = Application(root / 'data', _team_config(root, token))
+            with _serving(app) as server:
+                entered, release = Barrier(5, timeout=5), Event()
+                authenticate = app.access.login
+
+                def paused_login(value):
+                    entered.wait()
+                    if not release.wait(5):
+                        raise TimeoutError('login fixture was not released')
+                    return authenticate(value)
+
+                def login():
+                    return _request(server, 'POST', '/api/session', {'token': token})[0]
+
+                with patch.object(app.access, 'login', side_effect=paused_login), ThreadPoolExecutor(4) as pool:
+                    attempts = [pool.submit(login) for _ in range(4)]
+                    try:
+                        entered.wait()
+                        self.assertEqual(login(), 429)
+                        self.assertEqual(app.access.sessions, {})
+                    finally:
+                        release.set()
+                    self.assertEqual([attempt.result() for attempt in attempts], [200] * 4)
+                self.assertEqual(len(app.access.sessions), 4)
+                self.assertEqual(login(), 200)
 
     def test_a_session_lasts_exactly_twenty_four_hours(self):
         with TemporaryDirectory() as temp:
             root = Path(temp).resolve()
-            config = root / 'team.json'
             token = 'session-token'
-            config.write_text(json.dumps({'roots': [], 'users': [
-                {'name': 'admin', 'token_sha256': digest(token), 'libraries': ['*'], 'manage': True},
-            ]}), encoding='utf-8')
-            access = Access(config, root / 'grants.sqlite3')
+            access = Access(_team_config(root, token), root / 'grants.sqlite3')
             now = 1_000_000
             with patch('cueback.access.time.monotonic', return_value=now):
                 session = access.login(token)
@@ -747,12 +724,8 @@ class TokenContracts(unittest.TestCase):
     def test_the_oldest_session_is_removed_at_the_4096_cap(self):
         with TemporaryDirectory() as temp:
             root = Path(temp).resolve()
-            config = root / 'team.json'
             token = 'capacity-token'
-            config.write_text(json.dumps({'roots': [], 'users': [
-                {'name': 'admin', 'token_sha256': digest(token), 'libraries': ['*'], 'manage': True},
-            ]}), encoding='utf-8')
-            access = Access(config, root / 'grants.sqlite3')
+            access = Access(_team_config(root, token), root / 'grants.sqlite3')
             with patch('cueback.access.time.monotonic', return_value=1_000):
                 sessions = [access.login(token) for _ in range(4096)]
                 self.assertEqual(len(access.sessions), 4096)
@@ -761,6 +734,62 @@ class TokenContracts(unittest.TestCase):
                 self.assertIsNone(access.session(sessions[0]))
                 self.assertEqual(access.session(sessions[1]).name, 'admin')
                 self.assertEqual(access.session(newest).name, 'admin')
+
+
+class DispatchGuardContracts(unittest.TestCase):
+    def test_json_body_validation_depends_on_declared_length_and_media_type(self):
+        def parse(payload, length=None, media_type=None, *, unique_keys=False):
+            headers = Message()
+            if length is not None:
+                headers['Content-Length'] = str(length)
+            if media_type is not None:
+                headers['Content-Type'] = media_type
+            request = SimpleNamespace(headers=headers, rfile=BytesIO(payload))
+            return Handler.body(request, unique_keys=unique_keys)
+
+        self.assertEqual(parse(b''), {})
+        for payload, media_type, expected in ((b'{}', None, 415), (b'{}', 'text/plain', 415),
+                                              (b'{}', 'application/json-patch', 415),
+                                              (b'', 'text/plain', 415), (b'', 'application/json', 413)):
+            with self.subTest(payload=payload, media_type=media_type):
+                with self.assertRaises(APIError) as error:
+                    parse(payload, len(payload), media_type)
+                self.assertEqual(error.exception.status, expected)
+        for media_type in ('application/json; charset=utf-8', 'APPLICATION/JSON'):
+            with self.subTest(media_type=media_type):
+                self.assertEqual(parse(b'{"count":2}', 11, media_type), {'count': 2})
+        repeated = b'{"count":1,"count":2}'
+        self.assertEqual(parse(repeated, len(repeated), 'application/json'), {'count': 2})
+        with self.assertRaises(ValueError):
+            parse(repeated, len(repeated), 'application/json', unique_keys=True)
+
+    def test_head_reports_the_get_length_and_sends_no_page_bytes(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            for mode, config in [('personal', None), ('team', _team_config(root, 'header-fixture'))]:
+                with self.subTest(mode=mode), _serving(Application(root / mode, config)) as server:
+                    status, get_headers, page = _request(server, 'GET', '/')
+                    self.assertEqual(status, 200)
+                    self.assertIn(b'CueBack', page)
+                    # A HEAD-aware HTTP client discards the body even if the handler writes it.
+                    with socket.create_connection(server.server_address, timeout=5) as peer:
+                        peer.sendall(f'HEAD / HTTP/1.0\r\nHost: {server.origin.netloc}\r\nConnection: close\r\n\r\n'.encode('ascii'))
+                        with peer.makefile('rb') as stream:
+                            self.assertEqual(stream.readline().split()[1], b'200')
+                            headers = http.client.parse_headers(stream)
+                            self.assertEqual(stream.read(), b'')
+                    self.assertEqual(int(headers['Content-Length']), len(page))
+                    self.assertEqual(headers['ETag'], get_headers['ETag'])
+                    self.assertEqual(headers['X-Content-Type-Options'], 'nosniff')
+                    self.assertEqual(headers['Referrer-Policy'], 'no-referrer')
+                    self.assertEqual(headers['Cache-Control'], 'private, no-store')
+                    self.assertEqual(headers['Cross-Origin-Resource-Policy'], 'same-origin')
+                    policy = headers['Content-Security-Policy']
+                    self.assertIn("frame-ancestors 'none'", policy)
+                    self.assertIn("object-src 'none'", policy)
+                    self.assertEqual('http://ipc.localhost' in policy, mode == 'personal')
+                    if mode == 'team':
+                        self.assertIn("connect-src 'self';", policy)
 
 
 class FavoriteScopeContracts(unittest.TestCase):
@@ -786,35 +815,21 @@ class FavoriteScopeContracts(unittest.TestCase):
                 app.catalog.scan(library_id)
             clip_id = app.catalog.search('', [library_id], 1)[0]['id']
             team([library_id])
-            server = Server(('127.0.0.1', 0), app)
-            thread = Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                def call(method, path, body, bearer):
-                    request = Request(server.public_url + path,
-                                      data=None if body is None else json.dumps(body).encode(),
-                                      method=method,
-                                      headers={'Authorization': 'Bearer ' + bearer,
-                                               'Content-Type': 'application/json'})
-                    with client.open(request, timeout=5) as response:
-                        return json.load(response)
+            with _serving(app) as server:
+                owner = {'Authorization': 'Bearer ' + token}
+                other = {'Authorization': 'Bearer other-token'}
 
-                client = build_opener()
-                call('POST', '/api/favorites', {'id': clip_id, 'saved': True}, token)
-                self.assertEqual(call('GET', '/api/favorites', None, token)['ids'], [clip_id])
-                self.assertEqual(call('GET', '/api/favorites', None, 'other-token')['ids'], [])
+                def favorites(headers):
+                    status, _, payload = _request(server, 'GET', '/api/favorites', headers=headers)
+                    self.assertEqual(status, 200)
+                    return json.loads(payload)['ids']
+
+                self.assertEqual(_request(server, 'POST', '/api/favorites', {'id': clip_id, 'saved': True}, owner)[0], 200)
+                self.assertEqual(favorites(owner), [clip_id])
+                self.assertEqual(favorites(other), [])
                 team([])
-                self.assertEqual(call('GET', '/api/favorites', None, token)['ids'], [])
-                hidden = Request(server.public_url + f'/api/clips/{clip_id}/source',
-                                 headers={'Authorization': 'Bearer ' + token})
-                with self.assertRaises(HTTPError) as caught:
-                    client.open(hidden, timeout=5)
-                self.assertEqual(caught.exception.code, 404)
-            finally:
-                server.shutdown()
-                server.server_close()
-                thread.join()
-                app.close()
+                self.assertEqual(favorites(owner), [])
+                self.assertEqual(_request(server, 'GET', f'/api/clips/{clip_id}/source', headers=owner)[0], 404)
 
 
 class SubtitleContracts(unittest.TestCase):
@@ -973,33 +988,17 @@ class SearchLimitContracts(unittest.TestCase):
             with patch('cueback.catalog._duration_ms', return_value=1000):
                 app.catalog.scan(library_id)
             self.assertEqual(len(app.catalog.search('', [library_id], 3)), 3)
-            server = Server(('127.0.0.1', 0), app)
-            thread = Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                client = build_opener(HTTPCookieProcessor(CookieJar()))
-                client.open(server.public_url + '/launch?' + urlencode({'ticket': app.access.ticket}))
+            with _serving(app) as server:
+                status, headers, _ = _request(server, 'GET', '/launch?' + urlencode({'ticket': app.access.ticket}))
+                self.assertEqual(status, 303)
+                cookie = {'Cookie': headers['Set-Cookie'].split(';', 1)[0]}
                 with patch.object(app.catalog, 'search', return_value=[]) as search:
-                    request = Request(server.public_url + '/api/search',
-                                      data=json.dumps({'query': '', 'limit': 1000}).encode(),
-                                      headers={'Content-Type': 'application/json'})
-                    self.assertEqual(client.open(request, timeout=5).status, 200)
+                    self.assertEqual(_request(server, 'POST', '/api/search', {'query': '', 'limit': 1000}, cookie)[0], 200)
                     self.assertEqual(search.call_args.args[2], 200)
-
-                    def rejected(body):
-                        request = Request(server.public_url + '/api/search', data=json.dumps(body).encode(),
-                                          headers={'Content-Type': 'application/json'})
-                        with self.assertRaises(HTTPError) as caught:
-                            client.open(request, timeout=5)
-                        self.assertEqual(caught.exception.code, 400)
-
-                    rejected({'query': 'x' * 2049, 'limit': 1})
-                    rejected({'query': '蓝色', 'limit': True})
-            finally:
-                server.shutdown()
-                server.server_close()
-                thread.join()
-                app.close()
+                    for body in ({'query': 'x' * 2049, 'limit': 1}, {'query': '蓝色', 'limit': True}):
+                        with self.subTest(body=body):
+                            self.assertEqual(_request(server, 'POST', '/api/search', body, cookie)[0], 400)
+                    search.assert_called_once()
 
 
 class HostAllowlistContracts(unittest.TestCase):
@@ -1221,7 +1220,7 @@ class VectorPublicationContracts(unittest.TestCase):
             with patch('cueback.catalog._duration_ms', return_value=24_000):
                 with self.assertRaises(catalog.ModelError):
                     library.scan(library_id, FailOnSecond())
-            with library._connect() as db:
+            with closing(library._connect()) as db:
                 rows = db.execute('''SELECT a.relpath, count(v.clip_id)
                                      FROM assets a JOIN clips c ON c.asset_id=a.id
                                      LEFT JOIN vectors v ON v.clip_id=c.id
@@ -1241,12 +1240,12 @@ class GenerationContracts(unittest.TestCase):
             library_id = library.add_library(str(media))['id']
             before = library.generation(library_id, 'unused')['library_generation']
             self.assertEqual(before, 1)
-            with library._connect() as db:
+            with closing(library._connect()) as db:
                 db.execute('UPDATE libraries SET name=?, scan_token=? WHERE id=?',
                            ('renamed', 'token', library_id))
                 db.commit()
             self.assertEqual(library.generation(library_id, 'unused')['library_generation'], before)
-            with library._connect() as db:
+            with closing(library._connect()) as db:
                 try:
                     db.execute('INSERT INTO assets VALUES (?,?,?,?,?,?,?,?)',
                                ('asset', library_id, 'scene.mp4', 'scene', 'revision', 'sig', 'subs', 1000))
