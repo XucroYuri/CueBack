@@ -280,6 +280,57 @@ class CatalogTests(unittest.TestCase):
                 catalog._duration_ms(source, expected_file_sig=signature)
             probe.assert_not_called()
 
+    def test_subtitle_sampling_and_parsing_share_one_open_file(self):
+        encodings = ('utf-8', 'utf-8-sig', 'utf-16', 'gb18030')
+        subtitles = set()
+        for index, encoding in enumerate(encodings):
+            source = self.root / f'film-{index}.mp4'
+            source.write_bytes(b'video')
+            sidecar = source.with_suffix('.srt')
+            sidecar.write_bytes('1\r\n00:00:00,100 --> 00:00:01,250\r\n<i>同一条字幕</i>\r\n'.encode(encoding))
+            subtitles.add(sidecar)
+        original = Path.open
+        opened = []
+
+        def record(path, *args, **options):
+            if path in subtitles:
+                opened.append(path)
+            return original(path, *args, **options)
+
+        with patch.object(Path, 'open', record), patch.object(catalog, '_duration_ms', return_value=1000):
+            self.catalog.scan(self.lid)
+            self.assertEqual(opened, sorted(subtitles))
+            self.catalog.scan(self.lid)
+            self.assertEqual(opened, sorted(subtitles))
+        hits = self.hits('同一条字幕')
+        self.assertEqual([(row['evidence'], row['start_ms'], row['end_ms']) for row in hits],
+                         [('同一条字幕', 100, 1000)] * len(encodings))
+
+    def test_scan_keeps_old_subtitles_if_the_opened_handle_has_a_different_identity(self):
+        source = self.root / 'film.mp4'
+        source.write_bytes(b'video')
+        sidecar = source.with_suffix('.srt')
+        substitute = self.base / 'other.srt'
+        timing = '1\n00:00:00,100 --> 00:00:00,800\n'
+        sidecar.write_text(timing + 'baseline', encoding='utf-8')
+        substitute.write_text(timing + 'unrelated', encoding='utf-8')
+        with patch.object(catalog, '_duration_ms', return_value=1000):
+            self.catalog.scan(self.lid)
+        before = self.hits('baseline')
+        self.assertEqual(len(before), 1)
+        sidecar.write_text(timing + 'updated caption', encoding='utf-8')
+        original = Path.open
+
+        def open_sidecar(path, *args, **options):
+            return original(substitute if path == sidecar else path, *args, **options)
+
+        with patch.object(Path, 'open', open_sidecar), self.assertRaises(CatalogError):
+            self.catalog.scan(self.lid)
+        self.assertEqual(self.hits('baseline'), before)
+        self.assertEqual(self.hits('unrelated'), [])
+        self.assertEqual(self.catalog.scan(self.lid)['status'], 'ready')
+        self.assertEqual([row['evidence'] for row in self.hits('updated caption')], ['updated caption'])
+
     def test_persistence_subtitle_edits_and_source_replacement(self):
         source = movie(self.root / "长镜头.mp4", "4.5")
         sub = source.with_suffix(".srt")

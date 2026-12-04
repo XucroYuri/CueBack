@@ -234,16 +234,24 @@ def file_signature(info):
 
 
 @contextmanager
-def pin_source(clip):
-    original = Path(clip['path'])
-    expected = clip.get('file_sig')
-    source = inspect_path(original)
+def _open_verified_file(path: Path, expected: str | None = None):
+    """Open the verified file and recheck its handle and path after reading."""
+    source = inspect_path(path)
     initial = file_signature(source)
-    if expected and initial != expected:
+    if expected is not None and initial != expected:
         raise FileNotFoundError('素材版本已改变。')
     with source.path.open('rb') as stream:
         if file_signature(inspect_handle(stream)) != initial:
             raise FileNotFoundError('素材版本已改变。')
+        yield stream
+        if (file_signature(inspect_handle(stream)) != initial
+                or file_signature(inspect_path(path)) != initial):
+            raise FileNotFoundError('素材在处理期间已改变。')
+
+
+@contextmanager
+def pin_source(clip):
+    with _open_verified_file(Path(clip['path']), clip.get('file_sig') or None) as stream:
         if _PLATFORM == 'posix':
             pinned = dict(clip, path=f'/dev/fd/{stream.fileno()}')
             yield pinned, {'pass_fds': (stream.fileno(),)}
@@ -254,9 +262,6 @@ def pin_source(clip):
             yield pinned, {'stdin': stream}
         else:
             raise RuntimeError('此平台不支持安全的媒体文件句柄绑定。')
-        if (file_signature(inspect_handle(stream)) != initial
-                or file_signature(inspect_path(original)) != initial):
-            raise FileNotFoundError('素材在处理期间已改变。')
 
 
 def _input_args(path: str) -> list[str]:

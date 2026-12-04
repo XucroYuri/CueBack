@@ -17,9 +17,10 @@ import uuid
 import weakref
 from contextlib import closing, contextmanager
 from fractions import Fraction
+from io import TextIOWrapper
 from pathlib import Path
 
-from .media import _input_args, executable, file_signature, inspect_handle, inspect_path, pin_source
+from .media import _input_args, _open_verified_file, executable, file_signature, inspect_handle, inspect_path, pin_source
 
 
 _VIDEO = frozenset(".mp4 .m4v .mov .mkv .webm .avi .mpg .mpeg .mpe .m2v .ts .mts .m2ts .wmv .asf .flv .3gp .3g2 .ogv .vob .mxf".split())
@@ -455,16 +456,9 @@ def _manual_range(start_ms, end_ms, duration_ms):
 
 def _media_hash(path: Path, expected: str) -> str:
     digest = hashlib.sha256()
-    info = inspect_path(path)
-    if file_signature(info) != expected:
-        raise FileNotFoundError('素材在扫描期间发生变化')
-    with info.path.open('rb') as stream:
-        if file_signature(inspect_handle(stream)) != expected:
-            raise FileNotFoundError('素材在扫描期间发生变化')
+    with _open_verified_file(path, expected) as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b''):
             digest.update(chunk)
-        if file_signature(inspect_handle(stream)) != expected or file_signature(inspect_path(path)) != expected:
-            raise FileNotFoundError('素材在扫描期间发生变化')
     return digest.hexdigest()
 
 
@@ -559,27 +553,32 @@ def _cue(block, duration_ms):
             return
 
 
-def _cues(path: Path, duration_ms: int):
-    with path.open("rb") as stream:
+def _cues(path: Path, duration_ms: int, expected: str):
+    with _open_verified_file(path, expected) as stream:
         sample = stream.read(8192)
-    if sample.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        encoding = "utf-16"
-    else:
+        if sample.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            encoding = "utf-16"
+        else:
+            try:
+                codecs.getincrementaldecoder("utf-8")(errors="strict").decode(sample)
+                encoding = "utf-8-sig"
+            except UnicodeDecodeError:
+                encoding = "gb18030"
+        stream.seek(0)
+        lines = TextIOWrapper(stream, encoding=encoding, errors="replace")
         try:
-            codecs.getincrementaldecoder("utf-8")(errors="strict").decode(sample)
-            encoding = "utf-8-sig"
-        except UnicodeDecodeError:
-            encoding = "gb18030"
-    with path.open(encoding=encoding, errors="replace") as lines:
-        block = []
-        for line in lines:
-            line = line.strip()
-            if line:
-                block.append(line)
-            elif block:
-                yield from _cue(block, duration_ms)
-                block.clear()
-        yield from _cue(block, duration_ms)
+            block = []
+            for line in lines:
+                line = line.strip()
+                if line:
+                    block.append(line)
+                elif block:
+                    yield from _cue(block, duration_ms)
+                    block.clear()
+            yield from _cue(block, duration_ms)
+        finally:
+            # Leave the binary stream open for the final identity check.
+            lines.detach()
 
 
 def _walk(root: Path):
@@ -613,16 +612,16 @@ def _walk(root: Path):
             yield path, attached[path.stem.casefold()]
 
 
-def _subtitle_signature(sidecars):
-    return _id(*(sidecar.name + "\0" + _signature(_stat(sidecar)) for sidecar in sidecars))
+def _subtitle_versions(sidecars):
+    return tuple((sidecar, _signature(_stat(sidecar))) for sidecar in sidecars)
 
 
-def _clip_rows(asset_id, revision, duration_ms, sidecars, include_windows):
+def _clip_rows(asset_id, revision, duration_ms, subtitles, include_windows):
     if include_windows:
         for start, end in _windows(duration_ms):
             yield _id(asset_id, revision, "window", start, end), asset_id, "window", start, end, "视频时间窗口"
-    for sidecar in sidecars:
-        for start, end, text in _cues(sidecar, duration_ms):
+    for path, signature in subtitles:
+        for start, end, text in _cues(path, duration_ms, signature):
             yield _id(asset_id, revision, "subtitle", start, end, text), asset_id, "subtitle", start, end, text
 
 
@@ -731,7 +730,8 @@ def _index_file(db, library_id, token, root, source, sidecars, encoder):
         db.execute("INSERT INTO seen VALUES (?)", (asset_id,))
     old = db.execute("SELECT * FROM assets WHERE id=?", (asset_id,)).fetchone()
     file_sig = _signature(_stat(source))
-    sub_sig = _subtitle_signature(sidecars)
+    subtitles = _subtitle_versions(sidecars)
+    sub_sig = _id(*(path.name + "\0" + signature for path, signature in subtitles))
     same_file = old is not None and old["file_sig"] == file_sig
     revision = old["revision"] if same_file else _media_hash(source, file_sig)
     new_revision = old is None or old["revision"] != revision
@@ -741,8 +741,8 @@ def _index_file(db, library_id, token, root, source, sidecars, encoder):
         with db:
             db.execute("DELETE FROM staged_clips")
             db.executemany("INSERT OR IGNORE INTO staged_clips VALUES (?,?,?,?,?,?)",
-                           _clip_rows(asset_id, revision, duration_ms, sidecars, new_revision))
-        if _subtitle_signature(sidecars) != sub_sig or _signature(_stat(source)) != file_sig:
+                           _clip_rows(asset_id, revision, duration_ms, subtitles, new_revision))
+        if _subtitle_versions(sidecars) != subtitles or _signature(_stat(source)) != file_sig:
             raise CatalogError("素材在扫描期间发生变化")
         with _publication(db, library_id, token):
             updated = db.execute("""UPDATE assets
