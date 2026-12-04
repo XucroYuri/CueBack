@@ -50,6 +50,7 @@ with Server(('127.0.0.1', 0), app) as server:
 let service, chrome, sequence = 0, serviceLog = '';
 const pending = new Map();
 const memberRequests = [];
+const pageErrors = [];
 function cdp(method, params = {}, sessionId) {
   const id = ++sequence;
   return new Promise((resolve, reject) => {
@@ -75,6 +76,7 @@ function readChrome() {
     for (let end; (end = buffer.indexOf(0)) >= 0;) {
       const item = JSON.parse(buffer.subarray(0, end).toString());
       buffer = buffer.subarray(end + 1);
+      if (item.method === 'Runtime.exceptionThrown') pageErrors.push(item.params.exceptionDetails.exception?.description || item.params.exceptionDetails.text);
       const request = item.params?.request;
       if (item.method === 'Network.requestWillBeSent' && /\/api\/libraries\/[^/]+\/members$/.test(request.url)) {
         memberRequests.push({page: item.sessionId, ...request});
@@ -100,13 +102,14 @@ async function waitFor(page, expression) {
     if (await js(page, expression)) return;
     await delay(75);
   }
-  const state = await js(page, `({dialog: document.querySelector('dialog[open]')?.id, focus: document.activeElement.outerHTML.slice(0, 220),
+  const state = await js(page, `({dialog: document.querySelector('dialog[open]')?.id, focus: document.activeElement?.id || document.activeElement?.tagName,
     members: document.querySelector('#members-status')?.textContent, libraries: document.querySelector('#library-note')?.textContent})`);
   throw new Error(`Timed out waiting for ${expression}; page: ${JSON.stringify(state)}; service log: ${serviceLog}`);
 }
 async function openPage(url, browserContextId, targetId) {
   targetId ??= (await cdp('Target.createTarget', {url: 'about:blank', browserContextId})).targetId;
   const page = (await cdp('Target.attachToTarget', {targetId, flatten: true})).sessionId;
+  await cdp('Runtime.enable', {}, page);
   await cdp('Network.enable', {maxPostDataSize: 4096}, page);
   await cdp('Page.enable', {}, page);
   await resize(page, 1280, 780, false);
@@ -226,6 +229,9 @@ try {
   assert.ok(await js(page, `document.activeElement.matches('${editorEntry} input') && document.activeElement.matches(':focus-visible')`));
   await key(page, ' ', 'Space');
   assert.ok((await snapshot(page))[3][1]);
+  // The periodic library refresh can replace the original button while the dialog is open.
+  await js(page, "window.memberTrigger = document.querySelector('.member-access'); document.querySelector('#refresh-libraries').click()");
+  await waitFor(page, '!window.memberTrigger.isConnected');
   await key(page, 'Escape');
   await waitFor(page, cleared);
   assert.ok(await js(page, `document.activeElement.matches(${JSON.stringify(entry)})`));
@@ -245,8 +251,11 @@ try {
   await click(page, '#members-save');
   await waitFor(page, `${cleared} && document.querySelector('#library-note').textContent.includes('已保存')`);
   const posts = () => memberRequests.filter(request => request.page === page && request.method === 'POST').map(request => JSON.parse(request.postData));
-  assert.deepEqual(posts(), [{revision: posts()[0].revision, granted: [viewer]}]);
-  assert.equal(typeof posts()[0].revision, 'string');
+  const firstSave = posts();
+  assert.equal(firstSave.length, 1);
+  assert.deepEqual(Object.keys(firstSave[0]).sort(), ['granted', 'revision']);
+  assert.deepEqual(firstSave[0].granted, [viewer]);
+  assert.equal(typeof firstSave[0].revision, 'string');
   await click(viewerPage, '#refresh-libraries');
   await waitFor(viewerPage, "document.querySelector('#library-list .library-select strong')?.textContent === '主片库'");
   assert.ok(await js(viewerPage, "!document.querySelector('.member-access') && !document.querySelector('#members-list').children.length"));
@@ -293,7 +302,21 @@ try {
   await waitFor(page, "document.querySelector('#members-status').textContent.includes('读取失败') && !document.querySelector('#members-reload').hidden");
   await click(page, '#members-reload');
   await waitFor(page, memberCount(5));
-  await click(page, '#members-cancel');
+  await click(page, editorEntry);
+  await holdResponse(page, 'POST', {status: 503});
+  await click(page, '#members-save');
+  await waitFor(page, 'window.heldMembers?.release');
+  assert.ok(await js(page, "document.querySelector('#members-save').disabled && document.querySelector('#members-fields').disabled"));
+  await releaseResponse(page);
+  await waitFor(page, "document.querySelector('#members-status').textContent.includes('保存失败') && !document.querySelector('#members-save').disabled");
+  assert.ok((await snapshot(page))[3][1]);
+  await click(page, '#members-save');
+  await waitFor(page, "!document.querySelector('#members-reload').hidden && document.querySelector('#members-status').textContent.includes('重新选择')");
+  await click(page, '#members-reload');
+  await waitFor(page, memberCount(5));
+  await click(page, editorEntry);
+  await click(page, '#members-save');
+  await waitFor(page, cleared);
 
   await resize(page, 375, 780, true);
   await click(page, '[data-view=libraries]');
@@ -322,6 +345,17 @@ try {
   await releaseResponse(page);
   await waitFor(page, "document.querySelector('#members-status').textContent === '暂无团队成员。'");
   assert.ok(await js(page, "document.querySelector('#members-save').disabled && document.querySelector('#members-fields').hidden"));
+  await click(page, '#members-cancel');
+
+  await holdResponse(page, 'GET', {status: 200, body: {revision: 'read-only-snapshot', members: [
+    {name: fixed, access: 'fixed', editable: true}, {name: blocked, access: 'granted', editable: false},
+  ]}});
+  await click(page, entry);
+  await waitFor(page, 'window.heldMembers?.release');
+  await releaseResponse(page);
+  await waitFor(page, memberCount(2));
+  assert.deepEqual((await snapshot(page)).map(row => row.slice(1, 3)), [[true, true], [true, true]]);
+  assert.ok(await js(page, "document.querySelector('#members-save').disabled && document.querySelector('#members-status').textContent.includes('没有可在工作台编辑的成员')"));
   await click(page, '#members-cancel');
 
   await click(page, entry);
@@ -371,6 +405,7 @@ try {
   await click(page, editorEntry);
   await click(page, '#members-save');
   await waitFor(page, `${cleared} && document.querySelector('#login-dialog').open && !document.querySelector('.member-access')`);
+  assert.deepEqual(pageErrors, []);
   console.log('Team members passed: browser keyboard and phone layouts, grant and revoke, revision conflict, request recovery, permission loss, account switching and session expiry.');
 } finally {
   if (chrome?.pid) {
