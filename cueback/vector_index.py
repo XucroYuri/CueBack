@@ -22,6 +22,7 @@ from collections import OrderedDict
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from secrets import token_hex
 from typing import Any, Callable, Iterable
 
 from .catalog import _current_path, _encode, _fingerprint, _root_info, _root_key
@@ -53,7 +54,7 @@ _MAX_MANIFEST_BYTES = 128 * 1024 * 1024
 _CACHE_DIR_ENV = "CUEBACK_VECTOR_INDEX_DIR"
 _LOCKS: dict[str, threading.Lock] = {}
 _LOCKS_GUARD = threading.Lock()
-_LOADED: dict[tuple[str, str, str, str], "_LoadedIndex"] = {}
+_LOADED: dict[tuple[Path, str, str], "_LoadedIndex"] = {}
 _LOADED_GUARD = threading.Lock()
 
 
@@ -158,9 +159,6 @@ class _LibraryState:
 
 @dataclass(frozen=True)
 class _CachedIndex:
-    generation: str
-    generation_dir: Path
-    manifest_path: Path
     index_path: Path
     manifest: dict[str, Any]
 
@@ -169,6 +167,7 @@ class _CachedIndex:
 class _LoadedIndex:
     index: Any
     lock: threading.Lock
+    identity: tuple[Path, str, str, str]
 
 
 def default_cache_dir() -> Path:
@@ -251,7 +250,7 @@ def _ensure_private_directory(path: Path) -> None:
 
 def _write_json_atomic(path: Path, payload: Any) -> None:
     _ensure_private_directory(path.parent)
-    data = json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
+    data = _canonical(payload)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     descriptor = os.open(temporary, flags, 0o600)
@@ -488,10 +487,6 @@ def _cache_key(library_id: str, fingerprint: str) -> str:
     return hashlib.sha256(f"{library_id}\0{fingerprint}".encode("utf-8")).hexdigest()
 
 
-def _generation_name(library_id: str, fingerprint: str, data_digest: str) -> str:
-    return hashlib.sha256(f"{library_id}\0{fingerprint}\0{data_digest}".encode("utf-8")).hexdigest()
-
-
 def _data_digest(state: _LibraryState) -> str:
     return _digest({
         "shape_digest": state.shape_digest,
@@ -542,6 +537,7 @@ def _manifest_for(cache_dir: Path, key: str, library: _Library, fingerprint: str
                 or not isinstance(manifest.get("index_sha256"), str)
                 or not isinstance(manifest.get("library"), dict)
                 or not isinstance(manifest.get("source_signature"), dict)
+                or manifest.get("generation") != generation
                 or manifest.get("shape_digest") != pointer.get("shape_digest")
                 or manifest.get("data_digest") != pointer.get("data_digest")):
             return None
@@ -551,73 +547,9 @@ def _manifest_for(cache_dir: Path, key: str, library: _Library, fingerprint: str
         index_path = generation_dir / index_name
         if index_path.is_symlink() or not index_path.is_file():
             return None
-        return _CachedIndex(generation, generation_dir, manifest_path, index_path, manifest)
+        return _CachedIndex(index_path, manifest)
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
         return None
-
-
-def _published_index(cache_dir: Path, key: str, library: _Library, fingerprint: str,
-                     manifest: dict[str, Any]) -> _CachedIndex | None:
-    """Return the current cache entry only when pointer, manifest and index bytes agree."""
-    cached = _manifest_for(
-        cache_dir, key, library, fingerprint, str(manifest["backend_version"]),
-    )
-    if cached is None:
-        return None
-    index_sha256 = manifest.get("index_sha256")
-    if (cached.manifest.get("data_digest") != manifest.get("data_digest")
-            or cached.manifest.get("index_sha256") != index_sha256
-            or cached.manifest.get("generation") != manifest.get("generation")):
-        return None
-    try:
-        if _file_digest(cached.index_path) != index_sha256:
-            return None
-    except OSError:
-        return None
-    return cached
-
-
-def _publish(cache_dir: Path, key: str, library: _Library, fingerprint: str,
-             state: _LibraryState, manifest: dict[str, Any], temporary: Path) -> _CachedIndex:
-    generation = str(manifest["generation"])
-    destination = cache_dir / "generations" / generation
-    existing = _published_index(cache_dir, key, library, fingerprint, manifest)
-    if existing is not None:
-        _remove_tree(temporary)
-        return existing
-    if destination.is_symlink():
-        destination.unlink()
-    if destination.exists():
-        _remove_tree(destination)
-    os.rename(temporary, destination)
-    _fsync_directory(destination.parent)
-    manifest_path = destination / "manifest.json"
-    _write_json_atomic(manifest_path, manifest)
-    _fsync_directory(destination)
-    pointer = {
-        "format": _CACHE_FORMAT,
-        "generation": generation,
-        "shape_digest": state.shape_digest,
-        "data_digest": manifest["data_digest"],
-        "library_id": library.id,
-        "model_fingerprint": fingerprint,
-    }
-    _write_json_atomic(_pointer_path(cache_dir, key), pointer)
-    return _CachedIndex(generation, destination, manifest_path, destination / "index.usearch", manifest)
-
-
-def _remove_tree(path: Path) -> None:
-    if path.is_symlink():
-        path.unlink()
-        return
-    if not path.exists():
-        return
-    for child in path.iterdir():
-        if child.is_dir() and not child.is_symlink():
-            _remove_tree(child)
-        else:
-            child.unlink()
-    path.rmdir()
 
 
 def _build_manifest(state: _LibraryState, fingerprint: str, backend: _Backend,
@@ -666,16 +598,16 @@ def _unpack_vector_rows(np, blobs: Iterable[bytes], dimensions: int) -> Any:
 
 def _write_index(database: Path, cache_dir: Path, fingerprint: str,
                  state: _LibraryState, backend: _Backend,
-                 source_signature: dict[str, list[int] | None]) -> _CachedIndex:
+                 source_signature: dict[str, list[int] | None]) -> str:
     if not state.dimensions or not state.records:
         raise VectorIndexError("没有可建索引的向量")
-    library = state.library
+    library_id = state.library.id
     data_digest = _data_digest(state)
-    generation = _generation_name(library.id, fingerprint, data_digest)
+    generation = token_hex(32)
     generations = cache_dir / "generations"
     _ensure_private_directory(generations)
-    temporary = Path(tempfile.mkdtemp(prefix=".tmp-", dir=generations))
-    try:
+    with tempfile.TemporaryDirectory(prefix=".tmp-", dir=generations) as folder:
+        temporary = Path(folder)
         if os.name != "nt":
             os.chmod(temporary, 0o700)
         index_path = temporary / "index.usearch"
@@ -699,25 +631,29 @@ def _write_index(database: Path, cache_dir: Path, fingerprint: str,
         _write_json_atomic(temporary / "manifest.json", manifest)
         if _source_signature(database) != source_signature:
             raise _SourceChanged("片库在建索引期间发生变化")
-        return _publish(cache_dir, _cache_key(library.id, fingerprint), library, fingerprint,
-                        state, manifest, temporary)
-    finally:
-        if temporary.exists():
-            _remove_tree(temporary)
+        # A reader holding the old pointer can still open that complete generation.
+        temporary.rename(generations / generation)
+        _fsync_directory(generations)
+        pointer = {
+            "format": _CACHE_FORMAT,
+            "generation": generation,
+            "shape_digest": state.shape_digest,
+            "data_digest": data_digest,
+            "library_id": library_id,
+            "model_fingerprint": fingerprint,
+        }
+        _write_json_atomic(_pointer_path(cache_dir, _cache_key(library_id, fingerprint)), pointer)
+    return data_digest
 
 
 def _load_index(cached: _CachedIndex, backend: _Backend) -> _LoadedIndex:
     manifest = cached.manifest
-    key = (
-        str(cached.index_path.resolve()),
-        str(manifest["index_sha256"]),
-        backend.version,
-        _digest(_index_parameters()),
-    )
+    slot = (cached.index_path.parent.parent, manifest["library_id"], manifest["model_fingerprint"])
+    identity = (cached.index_path, manifest["index_sha256"], backend.version, _digest(_index_parameters()))
     with _LOADED_GUARD:
-        loaded = _LOADED.get(key)
-    if loaded is not None:
-        return loaded
+        loaded = _LOADED.get(slot)
+        if loaded is not None and loaded.identity == identity:
+            return loaded
     if _file_digest(cached.index_path) != manifest["index_sha256"]:
         raise VectorIndexError("USearch 索引完整性校验失败")
     index = backend.Index.restore(
@@ -728,9 +664,11 @@ def _load_index(cached: _CachedIndex, backend: _Backend) -> _LoadedIndex:
     )
     if index is None or len(index) != int(manifest["count"]):
         raise VectorIndexError("USearch 索引载入失败")
-    loaded = _LoadedIndex(index=index, lock=threading.Lock())
     with _LOADED_GUARD:
-        loaded = _LOADED.setdefault(key, loaded)
+        loaded = _LOADED.get(slot)
+        if loaded is None or loaded.identity != identity:
+            loaded = _LoadedIndex(index, threading.Lock(), identity)
+            _LOADED[slot] = loaded
     return loaded
 
 
@@ -789,8 +727,10 @@ class VectorIndex:
                 no_index = None
                 with _read_snapshot(self._database) as db:
                     library, = _libraries(db, (library_id,))
-                    cached = _manifest_for(self._cache_dir, key, library, fingerprint, backend.version)
-                    if (not force and cached is not None
+                    cached = None if force else _manifest_for(
+                        self._cache_dir, key, library, fingerprint, backend.version,
+                    )
+                    if (cached is not None
                             and cached.manifest.get("source_signature") == signature
                             and cached.manifest.get("library") == _library_payload(library)
                             and _file_digest(cached.index_path) == cached.manifest.get("index_sha256")):
@@ -820,7 +760,7 @@ class VectorIndex:
                         pass
                     return no_index
                 try:
-                    cached = _write_index(
+                    data_digest = _write_index(
                         self._database, self._cache_dir, fingerprint, state, backend, signature,
                     )
                 except _SourceChanged:
@@ -829,7 +769,7 @@ class VectorIndex:
                     raise
                 return IndexInfo(
                     library_id, "usearch", len(state.records), state.dimensions,
-                    False, cached.manifest.get("data_digest"),
+                    False, data_digest,
                     (time.perf_counter() - started) * 1000,
                 )
         raise VectorIndexError("片库在建索引期间持续变化")

@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 from contextlib import closing
+from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 
@@ -138,6 +139,12 @@ class VectorIndexTests(unittest.TestCase):
                     (clip_id, fingerprint, struct.pack(f"<{dimensions}f", *vector)),
                 )
         return [f"{prefix}-{index}" for index in range(len(vectors))]
+
+    def current_generation(self):
+        key = vector_index._cache_key(self.library_id, FINGERPRINT)
+        pointer = vector_index._pointer_path(self.cache, key)
+        generation = json.loads(pointer.read_bytes())['generation']
+        return self.cache / 'generations' / generation
 
     def test_missing_usearch_returns_exact_catalog_results(self):
         calls = []
@@ -301,7 +308,7 @@ class VectorIndexTests(unittest.TestCase):
         index = vector_index.VectorIndex(self.catalog._database, self.cache)
         with patch.object(vector_index, "_load_backend", return_value=(_backend(), None)):
             index.refresh([self.library_id], self.encoder, allowed_library_ids=[self.library_id])
-            manifest_path = next((self.cache / "generations").glob("*/manifest.json"))
+            manifest_path = self.current_generation() / "manifest.json"
             manifest = vector_index._read_json(manifest_path, vector_index._MAX_MANIFEST_BYTES)
             manifest["index_version"] = vector_index.INDEX_VERSION + 1
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
@@ -310,7 +317,7 @@ class VectorIndexTests(unittest.TestCase):
                 allowed_library_ids=[self.library_id], fallback=False,
             )
             rebuilt = vector_index._read_json(
-                next((self.cache / "generations").glob("*/manifest.json")),
+                self.current_generation() / "manifest.json",
                 vector_index._MAX_MANIFEST_BYTES,
             )
         self.assertEqual(outcome.backend, "usearch")
@@ -346,6 +353,85 @@ class VectorIndexTests(unittest.TestCase):
         self.assertEqual(outcome.catalog_results, ({"id": "catalog-exact"},))
         self.assertEqual(calls, [("query", [self.library_id])])
 
+    def test_same_data_refresh_updates_the_source_signature(self):
+        asset = self.add_asset()
+        self.add_vectors(asset, [[1, 0, 0, 0]])
+        scope = [self.library_id]
+        index = vector_index.VectorIndex(self.catalog._database, self.cache)
+        with patch.object(vector_index, '_load_backend', return_value=(_backend(), None)):
+            first, = index.refresh(scope, self.encoder, allowed_library_ids=scope)
+            signature_before = vector_index._source_signature(self.catalog._database)
+            other = self.base / 'other'
+            other.mkdir()
+            self.catalog.add_library(str(other))
+            self.assertNotEqual(vector_index._source_signature(self.catalog._database), signature_before)
+
+            result = index.search('query', scope, 1, self.encoder, allowed_library_ids=scope, fallback=False)
+            reused, = index.refresh(scope, self.encoder, allowed_library_ids=scope)
+        self.assertEqual([candidate.clip_id for candidate in result.candidates], ['clip-0'])
+        self.assertTrue(reused.cache_hit)
+        self.assertEqual(reused.data_digest, first.data_digest)
+
+    def test_interrupted_force_rebuild_keeps_the_current_index_readable(self):
+        asset = self.add_asset()
+        self.add_vectors(asset, [[1, 0, 0, 0]])
+        scope = [self.library_id]
+        index = vector_index.VectorIndex(self.catalog._database, self.cache)
+        save = FakeIndex.save
+
+        def save_variant(graph, path, progress=None):
+            save(graph, path, progress)
+            with Path(path).open('ab') as stream:
+                stream.write(suffix)
+
+        with patch.object(vector_index, '_load_backend', return_value=(_backend(), None)):
+            index.refresh(scope, self.encoder, allowed_library_ids=scope)
+            pointer = next((self.cache / 'current').glob('*.json'))
+            pointer_before = pointer.read_bytes()
+            generation = self.current_generation()
+            graph = generation / 'index.usearch'
+            manifest = generation / 'manifest.json'
+            data_before = (graph.read_bytes(), manifest.read_bytes())
+            rename, replace = os.rename, os.replace
+
+            def rename_directory(source, destination):
+                if stage == 'rename' and Path(destination).parent == generation.parent:
+                    raise OSError('injected rename failure')
+                return rename(source, destination)
+
+            def replace_file(source, destination):
+                if stage == 'pointer' and Path(destination) == pointer:
+                    pending = json.loads(Path(source).read_bytes())
+                    graph_to_publish = generation.parent / pending['generation'] / 'index.usearch'
+                    manifest_to_publish = json.loads(graph_to_publish.with_name('manifest.json').read_bytes())
+                    self.assertNotEqual(graph_to_publish, graph)
+                    self.assertEqual(manifest_to_publish['index_sha256'], vector_index._file_digest(graph_to_publish))
+                    raise OSError('injected pointer failure')
+                if stage == 'manifest' and Path(destination).name == 'manifest.json':
+                    raise OSError('injected manifest failure')
+                return replace(source, destination)
+
+            variants = (b'', b'different graph serialization', bytes(range(32)))
+            for suffix, stage in product(variants, ('manifest', 'rename', 'pointer')):
+                with self.subTest(suffix=suffix, stage=stage), patch.object(FakeIndex, 'save', save_variant), \
+                     patch.object(os, 'rename', rename_directory), patch.object(os, 'replace', replace_file):
+                    with self.assertRaisesRegex(OSError, f'injected {stage} failure'):
+                        index.refresh(scope, self.encoder, allowed_library_ids=scope, force=True)
+                    self.assertEqual(pointer.read_bytes(), pointer_before)
+                    self.assertEqual((graph.read_bytes(), manifest.read_bytes()), data_before)
+                    self.assertEqual(list(generation.parent.glob('.tmp-*')), [])
+                    retained = index.search('query', scope, 1, self.encoder, allowed_library_ids=scope, fallback=False)
+                    self.assertEqual([candidate.clip_id for candidate in retained.candidates], ['clip-0'])
+
+            with patch.object(FakeIndex, 'save', save_variant):
+                index.refresh(scope, self.encoder, allowed_library_ids=scope, force=True)
+            self.assertNotEqual(self.current_generation(), generation)
+            self.assertEqual((graph.read_bytes(), manifest.read_bytes()), data_before)
+            result = index.search('query', scope, 1, self.encoder, allowed_library_ids=scope, fallback=False)
+            slots = [entry for slot, entry in vector_index._LOADED.items() if slot[0] == generation.parent]
+        self.assertEqual(result.candidates, retained.candidates)
+        self.assertEqual([entry.identity[0] for entry in slots], [self.current_generation() / 'index.usearch'])
+
     def test_force_rebuild_replaces_corrupt_index_with_same_data_digest(self):
         asset_id = self.add_asset()
         self.add_vectors(asset_id, [[1, 0, 0, 0], [0, 1, 0, 0]])
@@ -355,9 +441,9 @@ class VectorIndexTests(unittest.TestCase):
                 [self.library_id], self.encoder, allowed_library_ids=[self.library_id],
             )[0]
             self.assertFalse(first.cache_hit)
-            index_file = next((self.cache / 'generations').glob('*/index.usearch'))
-            digest_before = vector_index._file_digest(index_file)
-            index_file.write_bytes(b'corrupted-bytes')
+            damaged = self.current_generation() / 'index.usearch'
+            digest_before = vector_index._file_digest(damaged)
+            damaged.write_bytes(b'corrupted-bytes')
             second = index.refresh(
                 [self.library_id], self.encoder, allowed_library_ids=[self.library_id], force=True,
             )[0]
@@ -365,7 +451,11 @@ class VectorIndexTests(unittest.TestCase):
                 'query', [self.library_id], 10, self.encoder,
                 allowed_library_ids=[self.library_id], fallback=False,
             )
-        self.assertEqual(vector_index._file_digest(index_file), digest_before)
+        repaired = self.current_generation() / 'index.usearch'
+        self.assertNotEqual(repaired, damaged)
+        self.assertEqual(vector_index._file_digest(repaired), digest_before)
+        self.assertEqual(damaged.read_bytes(), b'corrupted-bytes')
+        self.assertEqual(second.data_digest, first.data_digest)
         self.assertFalse(second.cache_hit)
         self.assertEqual(outcome.backend, 'usearch')
         self.assertEqual(len(outcome.candidates), 2)
