@@ -196,7 +196,7 @@ class TeamGrantsTests(unittest.TestCase):
         self.api('/api/favorites', {'id': hit['id'], 'saved': True}, cookie=viewer)
         self.assertEqual(self.api('/api/favorites', actor='viewer')['ids'], [hit['id']])
         self.assertEqual(self.api('/api/favorites/clips', cookie=viewer)['results'][0]['id'], hit['id'])
-        with patch.object(self.app, 'scan') as enqueue:
+        with patch.object(self.app, 'scan', return_value='queued') as enqueue:
             self.api(scan, {}, actor='viewer', status=403)
             self.api(scan, {}, cookie=maintainer, status=202)
             self.api(self.route, cookie=maintainer, status=403)

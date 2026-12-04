@@ -306,7 +306,20 @@
       const previousScope = [...state.scope].sort().join('\n');
       const wasLoaded = state.librariesLoaded;
       const previousLibraries = new Map(state.libraries.map((lib) => [String(lib.id), lib]));
-      state.libraries = data.libraries;
+      const names = new Set();
+      const collisions = new Set();
+      for (const { name } of data.libraries) {
+        if (names.has(name)) collisions.add(name);
+        names.add(name);
+      }
+      state.libraries = data.libraries.map((lib) => {
+        if (!collisions.has(lib.name)) return lib;
+        const id = String(lib.id);
+        let length = 8;
+        while (length < id.length && data.libraries.some((other) => other.name === lib.name &&
+          other.id !== lib.id && String(other.id).startsWith(id.slice(0, length)))) length++;
+        return { ...lib, name: `${lib.name} · ${id.slice(0, length)}` };
+      });
       state.librariesLoaded = true;
       state.libraryError = '';
       const existing = new Set(state.libraries.map((lib) => String(lib.id)));
@@ -358,10 +371,10 @@
     scans.add(id);
     renderLibraries();
     try {
-      await api(`/api/libraries/${encodeURIComponent(id)}/scan`, { method: 'POST' });
+      const response = await api(`/api/libraries/${encodeURIComponent(id)}/scan`, { method: 'POST' });
       if (ticket !== session) return;
       const lib = state.libraries.find((item) => String(item.id) === id);
-      if (lib) lib.status = 'scanning';
+      if (lib) lib.status = response?.status || 'queued';
       libraryNote(`已提交「${libraryName(id)}」的扫描。大库首次扫描可能需要较长时间。`);
       renderWorkspace();
       clearTimeout(scanTimer);

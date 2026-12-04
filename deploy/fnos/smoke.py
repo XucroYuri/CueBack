@@ -320,7 +320,7 @@ def container_check():
         def scanned():
             library, = request('/api/libraries')[1]['libraries']
             assert 'path' not in library
-            return library if library['status'] != 'scanning' else None
+            return library if library['status'] not in ('queued', 'scanning') else None
 
         library = wait_for(scanned, 120)
         assert library['status'] == 'ready' and library['asset_count'] == 2, library

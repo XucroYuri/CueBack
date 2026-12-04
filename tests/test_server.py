@@ -41,7 +41,7 @@ class LocalServerTest(unittest.TestCase):
 
 class ServerTests(LocalServerTest):
     def setUp(self):
-        self.tmp=TemporaryDirectory(); self.root=Path(self.tmp.name)
+        self.tmp=TemporaryDirectory(); self.root=Path(self.tmp.name).resolve()
         self.media=self.root/'library'; self.media.mkdir()
         subprocess.run(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i','testsrc2=size=320x180:rate=24:duration=5',
                         '-f','lavfi','-i','sine=frequency=440:sample_rate=48000:duration=5',
@@ -100,7 +100,7 @@ class ServerTests(LocalServerTest):
         deadline=time.monotonic()+20
         while time.monotonic()<deadline:
             info=json.load(self.req('/api/libraries'))['libraries'][0]
-            if info['status']!='scanning': break
+            if info['status'] not in ('queued', 'scanning'): break
             time.sleep(.05)
         self.assertEqual(info['status'],'ready',info)
         results=json.load(self.req('/api/search','POST',{'query':'慢慢靠近','library_ids':[library['id']]}))['results']
@@ -369,6 +369,41 @@ class TeamDirectoryTests(LocalServerTest):
 
         with patch.object(self.app.directories, 'list_children', side_effect=revoke):
             self.forbidden(403, 'POST', '/api/library-folders', {'folder': root})
+
+    def test_only_the_running_library_is_scanning(self):
+        entered, proceed = Event(), Event()
+        called = []
+        scan = self.app.catalog.scan
+
+        def blocked(library_id, **kwargs):
+            called.append(library_id)
+            entered.set()
+            if not proceed.wait(10):
+                raise RuntimeError('test timed out')
+            return scan(library_id, **kwargs)
+
+        with patch.object(self.app.catalog, 'scan', side_effect=blocked):
+            ids = []
+            try:
+                for index in range(4):
+                    folder = self.media / str(index)
+                    folder.mkdir()
+                    with self.team_req('/api/libraries', 'POST', {'path': str(folder)}) as response:
+                        ids.append(json.load(response)['library']['id'])
+                    self.assertTrue(entered.wait(5))
+                    for lib in reversed(ids):
+                        with self.team_req(f'/api/libraries/{lib}/scan', 'POST') as response:
+                            self.assertEqual(json.load(response)['status'], 'scanning' if lib == ids[0] else 'queued')
+                    with self.team_req('/api/libraries') as response:
+                        rows = json.load(response)['libraries']
+                    self.assertEqual({r['id']: r['status'] for r in rows},
+                                     {lib: 'scanning' if lib == ids[0] else 'queued' for lib in ids})
+            finally:
+                proceed.set()
+            self.app.executor.submit(lambda: None).result(timeout=10)
+            self.assertEqual(called, ids)
+            with self.team_req('/api/libraries') as response:
+                self.assertTrue(all(r['status'] == 'ready' for r in json.load(response)['libraries']))
 
     def test_scan_failure_is_reported_and_retry_recovers(self):
         entered, proceed = Event(), Event()

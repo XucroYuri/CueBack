@@ -282,7 +282,7 @@ class Application:
             self.candidate_index = LiveCandidates(self.data_dir / 'catalog.sqlite3')
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='cueback-index')
         self.lock = Lock()
-        self.queued = set()
+        self.queued = {}
         self.failed_scans = set()
         self.streams = BoundedSemaphore(4)
         self.login_slots = BoundedSemaphore(4)
@@ -299,6 +299,8 @@ class Application:
 
     def scan(self, library_id):
         def run():
+            with self.lock:
+                self.queued[library_id] = 'scanning'
             failed = False
             try:
                 if self.access.config:
@@ -313,14 +315,19 @@ class Application:
                 print(f'索引任务失败 {library_id}: {exc}', file=sys.stderr, flush=True)
             finally:
                 with self.lock:
-                    self.queued.discard(library_id)
+                    self.queued.pop(library_id)
                     if failed:
                         self.failed_scans.add(library_id)
         with self.lock:
             if library_id not in self.queued:
                 self.failed_scans.discard(library_id)
-                self.queued.add(library_id)
-                self.executor.submit(run)
+                self.queued[library_id] = 'queued'
+                try:
+                    self.executor.submit(run)
+                except RuntimeError:
+                    del self.queued[library_id]
+                    raise
+            return self.queued[library_id]
 
     def close(self):
         self.executor.shutdown(wait=True, cancel_futures=True)
@@ -611,7 +618,7 @@ class Handler(BaseHTTPRequestHandler):
                 with self.app.lock:
                     for row in libraries:
                         if row['id'] in self.app.queued:
-                            row['status'] = 'scanning'
+                            row['status'] = self.app.queued[row['id']]
                         elif row['id'] in self.app.failed_scans and row['status'] != 'offline':
                             row['status'] = 'error'
                         if self.app.access.config:
@@ -648,7 +655,7 @@ class Handler(BaseHTTPRequestHandler):
                 library = self.app.directories.register(self.app.catalog, path, key, self.principal)
             else:
                 library = self.app.catalog.add_library(str(path))
-            self.app.scan(library['id'])
+            library['status'] = self.app.scan(library['id'])
             if self.app.access.config:
                 library.pop('path', None)
             return self.reply(201, {'library':library})
@@ -661,8 +668,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise PermissionError('无此目录的管理权限。')
             if scan[1] not in {row['id'] for row in self.allowed_libraries(user)}:
                 raise KeyError()
-            self.app.scan(scan[1])
-            return self.reply(202, {'status':'scanning'})
+            return self.reply(202, {'status': self.app.scan(scan[1])})
         if route == '/api/search' and self.command == 'POST':
             req = self.body()
             query = req.get('query',''); ids = req.get('library_ids',[]); limit=req.get('limit',60)

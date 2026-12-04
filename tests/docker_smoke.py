@@ -125,7 +125,7 @@ def smoke(model, port, directory, keep):
 
     def scanned():
         details = request('/api/libraries')[1]['libraries'][0]
-        return details if details['status'] != 'scanning' else None
+        return details if details['status'] not in ('queued', 'scanning') else None
 
     def ready():
         preview = request(f'/api/clips/{trimmed["id"]}/prepare', {})[1]

@@ -768,7 +768,7 @@ def _index_file(db, library_id, token, root, source, sidecars, encoder):
         with _publication(db, library_id, token):
             db.execute("UPDATE assets SET file_sig=? WHERE id=?", (file_sig, asset_id))
     if encoder is not None:
-        _index_vectors(db, library_id, token, asset_id, revision, duration_ms, source, file_sig, encoder)
+        _index_vectors(db, library_id, token, asset_id, source, file_sig, encoder)
 
 
 def _fingerprint(encoder) -> str:
@@ -811,21 +811,23 @@ def _encode_clip(encoder, source, start, end, file_sig):
     return _encode(encoder, "encode_clip", source, start, end)
 
 
-def _index_vectors(db, library_id, token, asset_id, revision, duration_ms, source, file_sig, encoder):
+def _index_vectors(db, library_id, token, asset_id, source, file_sig, encoder):
     fingerprint = _fingerprint(encoder)
     _ensure_vector_generation(db, library_id, fingerprint)
-    missing = db.execute("""SELECT 1 FROM clips c WHERE asset_id=? AND kind='window'
-                          AND NOT EXISTS (SELECT 1 FROM vectors v WHERE v.clip_id=c.id AND v.fingerprint=?)
-                          LIMIT 1""", (asset_id, fingerprint)).fetchone()
+    # Snapshot only missing intervals into TEMP, releasing the main read snapshot before inference.
+    with db:
+        db.execute('DELETE FROM missing_windows')
+        missing = db.execute("""INSERT INTO missing_windows SELECT c.id,c.start_ms,c.end_ms FROM clips c
+                                WHERE asset_id=? AND kind='window' AND NOT EXISTS (
+                                    SELECT 1 FROM vectors v WHERE v.clip_id=c.id AND v.fingerprint=?)
+                                ORDER BY c.start_ms""", (asset_id, fingerprint)).rowcount
     if not missing:
         return
     model = db.execute("SELECT dimensions FROM models WHERE fingerprint=?", (fingerprint,)).fetchone()
     dimensions = model[0] if model else None
-    # The staging transaction writes only the connection's disk-backed TEMP database.
-    # Neither slow inference nor a failure halfway through a film locks out another library.
     with db:
         db.execute("DELETE FROM staged_vectors")
-        for start, end in _windows(duration_ms):
+        for clip_id, start, end in db.execute('SELECT clip_id,start_ms,end_ms FROM missing_windows ORDER BY rowid'):
             if _signature(_stat(source)) != file_sig:
                 raise CatalogError("素材在编码期间发生变化")
             unit = _encode_clip(encoder, source, start, end, file_sig)
@@ -834,7 +836,6 @@ def _index_vectors(db, library_id, token, asset_id, revision, duration_ms, sourc
             if len(unit) != dimensions:
                 raise ModelError("同一模型指纹产生了不同维数的向量")
             data = struct.pack(f"<{dimensions}f", *unit)
-            clip_id = _id(asset_id, revision, "window", start, end)
             db.execute("INSERT INTO staged_vectors VALUES (?,?)", (clip_id, data))
     if _signature(_stat(source)) != file_sig:
         raise CatalogError("素材在编码期间发生变化")
@@ -1119,6 +1120,7 @@ class Catalog:
             db.executescript("""CREATE TEMP TABLE seen (id TEXT PRIMARY KEY);
                               CREATE TEMP TABLE staged_clips AS SELECT * FROM clips WHERE 0;
                               CREATE UNIQUE INDEX temp.staged_id ON staged_clips(id);
+                              CREATE TEMP TABLE missing_windows (clip_id TEXT, start_ms INTEGER, end_ms INTEGER);
                               CREATE TEMP TABLE staged_vectors (clip_id TEXT PRIMARY KEY, embedding BLOB NOT NULL);""")
             initial = _root_info(root)
             error, error_count, complete = None, 0, False

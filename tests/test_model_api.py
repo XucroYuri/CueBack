@@ -72,7 +72,7 @@ class ModelAPITest(unittest.TestCase):
                 deadline = time.monotonic() + 100
                 while time.monotonic() < deadline:
                     info = request('/api/libraries')['libraries'][0]
-                    if info['status'] != 'scanning':
+                    if info['status'] not in ('queued', 'scanning'):
                         break
                     time.sleep(.2)
                 self.assertEqual(info['status'], 'ready', info)

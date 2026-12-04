@@ -217,7 +217,7 @@ try {
     try { await call('Browser.close'); } catch {}
     await shutdown(chrome);
     // Chrome can leave child processes briefly writing into its private profile.
-    if (process.platform !== 'win32' && Number.isInteger(chrome.pid) && chrome.pid > 1) {
+    if (process.platform === 'linux' && Number.isInteger(chrome.pid) && chrome.pid > 1) {
       try { process.kill(-chrome.pid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
     }
   }

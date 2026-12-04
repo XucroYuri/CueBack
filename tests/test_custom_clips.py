@@ -237,7 +237,7 @@ class ManualServerTests(unittest.TestCase):
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
             info, = json.load(self.req('/api/libraries'))['libraries']
-            if info['status'] != 'scanning':
+            if info['status'] not in ('queued', 'scanning'):
                 break
             time.sleep(0.05)
         self.assertEqual(info['status'], 'ready', info)

@@ -423,6 +423,28 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(self.catalog.search('两人缓慢靠拢', [self.lid], 20, encoder, candidate_index=index), semantic)
         self.assertEqual(self.catalog.search('失约', [self.lid], 1, encoder, candidate_index=index), fused[:1])
 
+    def test_repair_encodes_exactly_the_missing_subset(self):
+        (self.root / 'film.mp4').write_bytes(b'film')
+        encoder = TestEncoder(lambda path, start: [start + 1, 1])
+        with patch('cueback.catalog._duration_ms', return_value=40000):
+            self.catalog.scan(self.lid, encoder)
+        with closing(self.catalog._connect()) as db:
+            windows = db.execute("SELECT id,start_ms FROM clips WHERE kind='window' ORDER BY start_ms").fetchall()
+            sql = 'SELECT clip_id,embedding FROM vectors WHERE fingerprint=? ORDER BY clip_id'
+            original = [tuple(row) for row in db.execute(sql, (encoder.fingerprint,))]
+            self.assertEqual(len(windows), 4)
+            for mask in range(1 << len(windows)):
+                with self.subTest(mask=mask):
+                    missing = [row for idx, row in enumerate(windows) if mask & (1 << idx)]
+                    with db:
+                        db.executemany('DELETE FROM vectors WHERE clip_id=? AND fingerprint=?',
+                                       [(row['id'], encoder.fingerprint) for row in missing])
+                    encoder.clips.clear()
+                    self.catalog.scan(self.lid, encoder)
+                    self.assertEqual([start for _, start, _ in encoder.clips], [row['start_ms'] for row in missing])
+                    self.assertEqual([tuple(row) for row in db.execute(sql, (encoder.fingerprint,))], original)
+                    self.assertEqual(self.catalog.generation(self.lid, encoder.fingerprint)['missing_vectors'], 0)
+
     def test_model_failure_rolls_back_only_that_films_vectors(self):
         for name in ("a", "b"):
             (self.root / (name + ".mp4")).write_bytes(name.encode())
