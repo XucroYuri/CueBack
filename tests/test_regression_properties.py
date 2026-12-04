@@ -110,7 +110,9 @@ class HistoricalRegressions(unittest.TestCase):
             original = inspect_path(source)
             for field in fields:
                 changed = SimpleNamespace(**{key: getattr(original, key) + (key == field) for key in fields})
-                with patch.object(catalog, 'inspect_handle', side_effect=[original, changed]), self.assertRaises(FileNotFoundError):
+                metadata = Mock(side_effect=[original, changed])
+                with patch.object(catalog, 'inspect_handle', metadata), patch.object(media, 'inspect_handle', metadata), \
+                     self.assertRaises(FileNotFoundError):
                     catalog._media_hash(source, expected)
             source.write_bytes(data + b'!')
             with self.assertRaises(FileNotFoundError):
