@@ -890,14 +890,13 @@ def _add_semantic_hits(db, fingerprint, unit, candidates=None):
         raise ModelError("查询向量与同指纹的片库向量维数不同")
     vector = struct.Struct(f"<{len(unit)}f")
     unpack = vector.unpack
-    # Keep at most 3 MiB of packed vector keys within this scoring pass.
-    @lru_cache(maxsize=min(1024, 3 * 1024**2 // max(1, vector.size)))
+
     def cosine(blob):
         # Preserve per-product rounding so tied scores still use the catalog's tie-breakers.
         dot = math.fsum(map(mul, unit, unpack(blob)))
         return min(1.0, max(-1.0, dot))
 
-    db.create_function("cosine", 1, cosine, deterministic=True)
+    reuse_scores = True
     if candidates is None:
         incomplete = db.execute("""SELECT 1 FROM scope s
                                   LEFT JOIN vector_generations g ON g.library_id=s.id AND g.fingerprint=?
@@ -910,6 +909,10 @@ def _add_semantic_hits(db, fingerprint, unit, candidates=None):
             sources = """scope s CROSS JOIN assets a ON a.library_id=s.id
                          CROSS JOIN clips c ON c.asset_id=a.id
                          CROSS JOIN vectors v ON v.clip_id=c.id"""
+            # Reuse is most likely when this fully indexed scope has repeated media content.
+            reuse_scores = db.execute("""SELECT 1 FROM assets a
+                                WHERE a.library_id IN (SELECT id FROM scope)
+                                GROUP BY a.revision HAVING count(*)>1 LIMIT 1""").fetchone() is not None
     else:
         db.execute("CREATE TEMP TABLE candidate_windows (id INTEGER PRIMARY KEY)")
         db.executemany("INSERT OR IGNORE INTO candidate_windows VALUES (?)", ((key,) for key in candidates))
@@ -924,6 +927,10 @@ def _add_semantic_hits(db, fingerprint, unit, candidates=None):
                      CROSS JOIN clips c ON c.rowid=picked.id AND c.kind='window'
                      CROSS JOIN assets a ON a.id=c.asset_id
                      CROSS JOIN vectors v ON v.clip_id=c.id"""
+    # Keep at most 3 MiB of packed vector keys within this scoring pass.
+    if reuse_scores:
+        cosine = lru_cache(maxsize=min(1024, 3 * 1024**2 // max(1, vector.size)))(cosine)
+    db.create_function("cosine", 1, cosine, deterministic=True)
     # LIMIT prevents flattening the scored subquery, so each cosine is computed once.
     # Keep the scores of existing lexical matches, even when they are nonpositive.
     db.execute(f"""INSERT INTO hits(clip_id,asset_id,kind,start_ms,end_ms,similarity)

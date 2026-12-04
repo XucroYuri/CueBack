@@ -402,7 +402,7 @@ class CatalogTests(unittest.TestCase):
                     before = db.total_changes
                     with patch.object(catalog.math, 'fsum', wraps=math.fsum) as sum_scores:
                         add_hits(db, *args, **options)
-                        self.assertEqual(sum_scores.call_count, len({1, -1, title_score, window_score}))
+                        self.assertEqual(sum_scores.call_count, 4)
                     scores = {(kind, start): similarity for kind, start, similarity in db.execute(
                         'SELECT kind, start_ms, similarity FROM hits')}
                     observed.append((scores, db.total_changes - before))
@@ -415,6 +415,44 @@ class CatalogTests(unittest.TestCase):
                 if window_score > 0:
                     expected['window', 8000] = window_score
                 self.assertEqual(observed, [(expected, len(expected))])
+
+    def test_full_score_cache_uses_repeated_revisions_in_scope(self):
+        other = self.base / 'other'
+        other.mkdir()
+        other_id = self.catalog.add_library(str(other))['id']
+        (self.root / 'a.mp4').write_bytes(b'shared source')
+        (self.root / 'b.mp4').write_bytes(b'independent source')
+        (other / 'c.mp4').write_bytes(b'shared source')
+        encoder = TestEncoder(lambda path, start: [3, 4] if path.stem == 'c' else [1, 0])
+        with patch.object(catalog, '_duration_ms', return_value=1000):
+            self.catalog.scan(self.lid, encoder)
+            self.catalog.scan(other_id, encoder)
+        add_hits = catalog._add_semantic_hits
+        observed = []
+
+        def record_scores(db, *args, **options):
+            statements = []
+            db.set_trace_callback(statements.append)
+            try:
+                with patch.object(catalog.math, 'fsum', wraps=math.fsum) as score:
+                    add_hits(db, *args, **options)
+            finally:
+                db.set_trace_callback(None)
+            observed.append((score.call_count, sum('GROUP BY a.revision' in sql for sql in statements)))
+
+        with patch.object(catalog, '_add_semantic_hits', side_effect=record_scores):
+            scoped = self.catalog.search('visual topic', [self.lid], 10, encoder)
+            both = self.catalog.search('visual topic', [self.lid, other_id], 10, encoder)
+            with closing(self.catalog._connect()) as db, db:
+                db.execute('''DELETE FROM vectors WHERE clip_id IN (
+                              SELECT c.id FROM clips c JOIN assets a ON a.id=c.asset_id WHERE a.library_id=?)''',
+                           (other_id,))
+            partial = self.catalog.search('visual topic', [self.lid, other_id], 10, encoder)
+        self.assertEqual(observed, [(2, 1), (2, 1), (1, 0)])
+        self.assertEqual([row['title'] for row in scoped], ['a', 'b'])
+        self.assertEqual(both[:2], scoped)
+        self.assertEqual((both[2]['title'], both[2]['evidence']), ('c', '视频窗口与查询的余弦相似度 0.600'))
+        self.assertEqual(partial, scoped)
 
     def test_semantic_score_ties_keep_rounded_products_before_summing(self):
         vectors = {'A first': (0.0625, 0, 0, 0), 'Z second': (0.0625, 0.25, -0.75, 0)}
