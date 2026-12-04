@@ -81,10 +81,11 @@ def audit_contract():
     config = read_json(SRC / 'tauri.conf.json')
     require(config.get('identifier') == 'app.cueback.team', 'team app identifier changed')
     require(config.get('mainBinaryName') == 'cueback-team', 'team app binary name changed')
-    launcher = TEAM / 'launcher'
-    require(config['build'].get('frontendDist') == '../launcher' and (launcher / 'index.html').is_file(),
-            'team build must use the bundled launcher')
-    audit_payload_names(launcher)
+    assets = ['../launcher/index.html', '../launcher/launcher.js', '../launcher/launcher.css',
+              '../../shared/launcher-base.css']
+    require(config['build'].get('frontendDist') == assets and all((SRC / name).is_file() for name in assets),
+            'team build must use the bundled launcher assets')
+    audit_payload_names(TEAM / 'launcher')
 
     app = config['app']
     require(not app.get('withGlobalTauri'), 'team app must keep the global Tauri API disabled')

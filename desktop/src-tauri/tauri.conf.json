@@ -4,7 +4,12 @@
   "version": "0.1.0",
   "identifier": "app.cueback.desktop",
   "build": {
-    "frontendDist": "../launcher"
+    "frontendDist": [
+      "../launcher/index.html",
+      "../launcher/launcher.js",
+      "../launcher/launcher.css",
+      "../shared/launcher-base.css"
+    ]
   },
   "app": {
     "withGlobalTauri": false,

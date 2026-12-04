@@ -5,7 +5,12 @@
   "identifier": "app.cueback.team",
   "mainBinaryName": "cueback-team",
   "build": {
-    "frontendDist": "../launcher"
+    "frontendDist": [
+      "../launcher/index.html",
+      "../launcher/launcher.js",
+      "../launcher/launcher.css",
+      "../../shared/launcher-base.css"
+    ]
   },
   "app": {
     "withGlobalTauri": false,

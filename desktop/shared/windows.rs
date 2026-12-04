@@ -110,6 +110,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn launcher_embeds_its_stylesheets() {
+        let context: tauri::Context<Wry> = tauri::generate_context!();
+        let assets = context.assets();
+        let html = assets.get(&"/index.html".into()).unwrap();
+        let html = std::str::from_utf8(&html).unwrap();
+        for stylesheet in ["launcher-base.css", "launcher.css"] {
+            assert!(html.contains(&format!("href=\"{stylesheet}\"")));
+            assert!(assets.get(&format!("/{stylesheet}").into()).is_some());
+        }
+    }
+
+    #[test]
     fn team_address_keeps_credentials_out_of_urls() {
         for address in [
             "https://media.example/team/",
