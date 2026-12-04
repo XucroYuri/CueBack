@@ -397,3 +397,26 @@ class AccessContracts(unittest.TestCase):
         self.assertTrue(delegated.allows(library))
         self.assertFalse(delegated.allows(library + '-other'))
         self.assertFalse(full_manager(delegated))
+
+
+class SubtitleContracts(unittest.TestCase):
+    def test_retained_cues_stay_inside_the_film(self):
+        start, raw_end, duration = z3.Ints('start raw_end duration')
+        end = z3.If(raw_end < duration, raw_end, duration)
+        retained = z3.And(start >= 0, raw_end >= 0, duration >= 0, start < end)
+        outside = z3.Solver()
+        outside.add(retained, z3.Not(z3.And(start >= 0, start < end, end <= duration)))
+        self.assertEqual(outside.check(), z3.unsat)
+
+    def test_late_markup_and_header_cues_are_not_preserved_verbatim(self):
+        duration = 2_000
+        kept = list(catalog._cue(['00:00:01,000 --> 00:00:09,000', '窗边'], duration))
+        self.assertEqual(kept, [(1_000, duration, '窗边')])
+        self.assertEqual(list(catalog._cue(['00:00:02,000 --> 00:00:03,000', '片尾之后'], duration)), [])
+        self.assertEqual(list(catalog._cue(['00:00:00,000 --> 00:00:01,000', '<i></i>'], duration)), [])
+        combined = ['WEBVTT', '00:00:00,500 --> 00:00:01,000', '同一块里的字幕']
+        self.assertEqual(list(catalog._cue(combined, duration)), [])
+
+    def test_one_fraction_digit_means_tenths_not_milliseconds(self):
+        self.assertEqual(catalog._milliseconds('00:00:01.5'), 1_500)
+        self.assertNotEqual(catalog._milliseconds('00:00:01.5'), 1_005)
