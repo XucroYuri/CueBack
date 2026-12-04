@@ -199,6 +199,26 @@ class ClientCLITests(unittest.TestCase):
             self.assertEqual(self.invoke('login', '--url', address, '--allow-insecure-lan', '--token-stdin',
                                          stdin='', code=1)['code'], 'input')
 
+    def test_padded_port_login_saves_a_profile_that_can_be_reopened(self):
+        case = self
+
+        class Capabilities(QuietHandler):
+            def do_GET(self):
+                case.assertEqual(self.path, '/api/capabilities')
+                case.assertTrue(self.headers.get('Authorization') == 'Bearer ' + case.token)
+                self.send_data(200, b'{"protocol":1,"version":"fixture","mode":"team"}',
+                               **{'Content-Type': 'application/json'})
+
+        with running(ThreadingHTTPServer(('127.0.0.1', 0), Capabilities)) as service:
+            padded = 'HTTP://127.0.0.1:' + '0' * 33_000 + str(service.server_port)
+            login = self.data('login', '--url', padded, '--token-stdin', stdin=self.token + '\n')
+            self.assertEqual(login['url'], origin(service))
+            self.assertLessEqual(Path(login['profile']).stat().st_size, 32_768)
+            self.assertEqual(self.data('status')['url'], origin(service))
+
+    def test_go_protocol_property_seeds(self):
+        subprocess.run(['go', 'test', './...'], cwd=ROOT / 'client', check=True, timeout=60)
+
     def test_embedded_skill_export_install_and_safe_update(self):
         expected = self.invoke('skill', 'show')
         self.assertEqual(expected, (ROOT / 'client/skill/SKILL.md').read_text(encoding='utf-8'))

@@ -206,8 +206,9 @@ exec {shlex.quote(str(self.cli))} "$@"''')
     def test_hidden_login_real_client_service_search_and_preview(self):
         # A stale personal profile and ambient environment must not redirect the run.
         self.personal('http://127.0.0.1:1', 'stale-test-login')
+        padded = self.url.replace('http://', 'HTTP://').replace('127.0.0.1:', '127.0.0.1:000')
         code, report = self.run_kit('--query', QUERY, secret=self.secret, server=False,
-                                    env={'CUEBACK_TEST_SERVER': self.url + '/'})
+                                    env={'CUEBACK_TEST_SERVER': padded + '/'})
         self.assertEqual(code, 0, report)
         self.assertEqual((report['result'], report['dsh_exit'], report['service_origin']), ('pass', 0, self.url))
         self.assertEqual(report['library_id'], self.library_id)
@@ -361,8 +362,8 @@ else:
     login) printf '%s\\n' "$@" > "$TRACE_DIR/login.args"; exit 17 ;;
     *) exit 70 ;;
 esac''')
-        for url, expected, flags in [('https://MEDIA.example.org:443/', 'https://media.example.org', []),
-                                     ('https://[FD00:00::1]:4312/', 'https://[fd00:00::1]:4312', []),
+        for url, expected, flags in [('HTTPS://MEDIA.example.org:000443/', 'https://media.example.org', []),
+                                     ('https://[FD00:00::1]:004312/', 'https://[fd00:00::1]:4312', []),
                                      ('http://[::ffff:127.0.0.1]:8312', 'http://[::ffff:127.0.0.1]:8312', []),
                                      ('http://192.168.20.15:8800', 'http://192.168.20.15:8800', ['--allow-insecure-lan'])]:
             with self.subTest(url=url):

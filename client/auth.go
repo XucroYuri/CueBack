@@ -71,6 +71,7 @@ func serviceURL(raw string, allowLAN bool) (string, error) {
 		if err != nil || n < 1 || n > 65535 {
 			return "", bad
 		}
+		port = strconv.Itoa(n)
 	}
 	if port != "" && !(u.Scheme == "https" && port == "443" || u.Scheme == "http" && port == "80") {
 		host = net.JoinHostPort(host, port)

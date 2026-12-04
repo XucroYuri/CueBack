@@ -52,19 +52,21 @@ function isFile(file) {
 }
 
 // Match the CLI's origin spelling. A browser URL parser rewrites IPv6 and some hostnames.
-const originPattern = /^(https?):\/\/(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(?::([0-9]+))?\/?$/;
+const originPattern = /^(https?):\/\/(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::([0-9]+))?\/?$/i;
 function origin(raw) {
     const match = typeof raw === 'string' && originPattern.exec(raw);
     check(match && !/\s/.test(raw), 'invalid_origin');
-    const [, scheme, host, port] = match;
+    const [, protocol, host, portText] = match;
+    const scheme = protocol.toLowerCase();
+    const port = Number(portText ?? 0);
     if (host.startsWith('[')) {
         check(isIP(host.slice(1, -1)) === 6, 'invalid_origin');
     } else {
         const labels = host.replace(/\.$/, '').split('.');
         check(host.length <= 253 && labels.every(label => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(label)), 'invalid_origin');
     }
-    check(port === undefined || (+port >= 1 && +port <= 65535), 'invalid_origin');
-    const defaultPort = scheme === 'https' ? '443' : '80';
+    check(portText === undefined || (port >= 1 && port <= 65535), 'invalid_origin');
+    const defaultPort = scheme === 'https' ? 443 : 80;
     return scheme + '://' + host.toLowerCase() + (port && port !== defaultPort ? ':' + port : '');
 }
 function checkTransport(server, allowLan) {
