@@ -1,3 +1,4 @@
+import {startChrome, shutdown} from './chrome.mjs';
 // Runs the real team workbench against generated localhost fixtures in headless Chrome.
 import assert from 'node:assert/strict';
 import {spawn, spawnSync} from 'node:child_process';
@@ -16,27 +17,10 @@ const full = 'team-onboarding-admin-fixture';
 const viewer = 'team-onboarding-viewer-fixture';
 const marker = join(root, 'continue-scan');
 let service, chrome, session;
-let serviceError = '', sequence = 0;
-const pending = new Map();
-
-function cdp(method, params = {}, sessionId = session) {
-  const id = ++sequence;
-  return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      pending.delete(id);
-      reject(new Error(`Chrome timed out: ${method}`));
-    }, 8000);
-    pending.set(id, {resolve, reject, timeout});
-    chrome.stdio[3].write(JSON.stringify({id, method, params, sessionId}) + '\0');
-  });
-}
-
-async function js(expression) {
-  const response = await cdp('Runtime.evaluate', {expression, awaitPromise: true, returnByValue: true, userGesture: true});
-  if (response.exceptionDetails) throw new Error(response.exceptionDetails.exception?.description || response.exceptionDetails.text);
-  return response.result.value;
-}
-
+let serviceError = '';
+const cdp = (method, params) => chrome.call(method, params, session);
+const js = expression => chrome.evaluate(session, expression);
+const click = selector => chrome.click(session, selector);
 async function waitFor(expression) {
   const stop = Date.now() + 15000;
   while (Date.now() < stop) {
@@ -46,28 +30,8 @@ async function waitFor(expression) {
   throw new Error(`Timed out waiting for ${expression}; service log: ${serviceError}`);
 }
 
-async function click(selector) {
-  const {x, y} = await js(`(() => {
-    const node = document.querySelector(${JSON.stringify(selector)});
-    if (!node || !node.getClientRects().length || node.disabled) throw new Error('Unavailable: ${selector}');
-    node.scrollIntoView({block: 'center'});
-    const rect = node.getBoundingClientRect();
-    return {x: rect.x + rect.width / 2, y: rect.y + rect.height / 2};
-  })()`);
-  await cdp('Input.dispatchMouseEvent', {type: 'mousePressed', x, y, button: 'left', clickCount: 1});
-  await cdp('Input.dispatchMouseEvent', {type: 'mouseReleased', x, y, button: 'left', clickCount: 1});
-}
-
 async function input(selector, value) {
   await js(`document.querySelector(${JSON.stringify(selector)}).value = ${JSON.stringify(value)}`);
-}
-
-async function shutdown(child) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  const done = new Promise(resolve => child.once('exit', resolve));
-  child.kill('SIGTERM');
-  await Promise.race([done, delay(2000)]);
-  if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); await done; }
 }
 
 function makeFixtures(config) {
@@ -119,25 +83,7 @@ try {
     new Promise((_, reject) => { setTimeout(() => reject(new Error(`Test server failed to start: ${serviceError}`)), 8000).unref(); }),
   ]);
   assert.equal(new URL(url).hostname, '127.0.0.1');
-  const flags = ['--headless', '--remote-debugging-pipe', `--user-data-dir=${join(root, 'profile')}`, '--disable-background-networking',
-    '--disable-extensions', '--no-first-run', '--no-proxy-server', '--password-store=basic', '--disable-gpu', 'about:blank'];
-  if (process.getuid?.() === 0) flags.unshift('--no-sandbox');
-  chrome = spawn(process.env.CUEBACK_CHROME || 'google-chrome', flags, {stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
-  chrome.on('error', error => { for (const p of pending.values()) { clearTimeout(p.timeout); p.reject(error); } pending.clear(); });
-  let buffer = Buffer.alloc(0);
-  chrome.stdio[4].on('data', chunk => {
-    buffer = Buffer.concat([buffer, chunk]);
-    for (let end; (end = buffer.indexOf(0)) >= 0;) {
-      const item = JSON.parse(buffer.subarray(0, end).toString());
-      buffer = buffer.subarray(end + 1);
-      const result = pending.get(item.id);
-      if (!result) continue;
-      clearTimeout(result.timeout);
-      pending.delete(item.id);
-      if (item.error) result.reject(new Error(item.error.message));
-      else result.resolve(item.result);
-    }
-  });
+  chrome = startChrome(root);
   const targets = await cdp('Target.getTargets');
   const page = targets.targetInfos.find(item => item.type === 'page');
   session = (await cdp('Target.attachToTarget', {targetId: page.targetId, flatten: true})).sessionId;
@@ -215,11 +161,7 @@ try {
   assert.ok(await js("!document.querySelector('.candidate') && !document.querySelector('#library-list button')"));
   console.log('Team onboarding passed: phone portrait and landscape, role switching and data isolation, bounded directory lookup, scan recovery, search, and direct path.');
 } finally {
-  if (chrome) {
-    try { await cdp('Browser.close'); } catch {}
-  }
-  await shutdown(chrome);
-  await shutdown(service);
+  try { await chrome?.close(); } finally { await shutdown(service); }
   assert.equal(dirname(realpathSync(root)), temp);
   assert.ok(basename(root).startsWith('cueback-team-ui-'));
   rmSync(root, {recursive: true, force: true, maxRetries: 12, retryDelay: 250});

@@ -1,3 +1,4 @@
+import {startChrome, shutdown} from './chrome.mjs';
 // Runs the team workbench and members API locally in real Chrome. No npm dependencies.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
@@ -47,54 +48,18 @@ with Server(('127.0.0.1', 0), app) as server:
     server.serve_forever()
 `;
 
-let service, chrome, sequence = 0, serviceLog = '';
-const pending = new Map();
+let service, chrome, serviceLog = '';
+const cdp = (method, params, page) => chrome.call(method, params, page);
+const js = (page, expression) => chrome.evaluate(page, expression);
+const click = (page, selector) => chrome.click(page, selector);
 const memberRequests = [];
 const pageErrors = [];
-function cdp(method, params = {}, sessionId) {
-  const id = ++sequence;
-  return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      pending.delete(id);
-      reject(new Error(`Chrome timed out: ${method}`));
-    }, 8000);
-    pending.set(id, {resolve, reject, timeout});
-    chrome.stdio[3].write(JSON.stringify({id, method, params, sessionId}) + '\0');
-  });
-}
-
-function readChrome() {
-  function stop(error) {
-    for (const call of pending.values()) { clearTimeout(call.timeout); call.reject(error); }
-    pending.clear();
+function recordEvent(item) {
+  if (item.method === 'Runtime.exceptionThrown') pageErrors.push(item.params.exceptionDetails.exception?.description || item.params.exceptionDetails.text);
+  const request = item.params?.request;
+  if (item.method === 'Network.requestWillBeSent' && /\/api\/libraries\/[^/]+\/members$/.test(request.url)) {
+    memberRequests.push({page: item.sessionId, ...request});
   }
-  chrome.on('error', stop);
-  chrome.on('exit', () => stop(new Error('Chrome exited')));
-  let buffer = Buffer.alloc(0);
-  chrome.stdio[4].on('data', chunk => {
-    buffer = Buffer.concat([buffer, chunk]);
-    for (let end; (end = buffer.indexOf(0)) >= 0;) {
-      const item = JSON.parse(buffer.subarray(0, end).toString());
-      buffer = buffer.subarray(end + 1);
-      if (item.method === 'Runtime.exceptionThrown') pageErrors.push(item.params.exceptionDetails.exception?.description || item.params.exceptionDetails.text);
-      const request = item.params?.request;
-      if (item.method === 'Network.requestWillBeSent' && /\/api\/libraries\/[^/]+\/members$/.test(request.url)) {
-        memberRequests.push({page: item.sessionId, ...request});
-      }
-      const call = pending.get(item.id);
-      if (!call) continue;
-      clearTimeout(call.timeout);
-      pending.delete(item.id);
-      if (item.error) call.reject(new Error(item.error.message));
-      else call.resolve(item.result);
-    }
-  });
-}
-
-async function js(page, expression) {
-  const response = await cdp('Runtime.evaluate', {expression, returnByValue: true, awaitPromise: true, userGesture: true}, page);
-  if (response.exceptionDetails) throw new Error(response.exceptionDetails.exception?.description || response.exceptionDetails.text);
-  return response.result.value;
 }
 async function waitFor(page, expression) {
   const stop = Date.now() + 12000;
@@ -119,18 +84,6 @@ async function openPage(url, browserContextId, targetId) {
 async function resize(page, width, height, mobile) {
   await cdp('Emulation.setDeviceMetricsOverride', {width, height, deviceScaleFactor: 1, mobile}, page);
   await cdp('Emulation.setTouchEmulationEnabled', {enabled: mobile}, page);
-}
-async function click(page, selector) {
-  const point = await js(page, `(() => {
-    const node = document.querySelector(${JSON.stringify(selector)});
-    if (!node?.getClientRects().length || node.matches(':disabled')) throw new Error('Control unavailable: ' + ${JSON.stringify(selector)});
-    node.scrollIntoView({block: 'center'});
-    const rect = node.getBoundingClientRect();
-    return {x: rect.x + rect.width / 2, y: rect.y + rect.height / 2};
-  })()`);
-  await cdp('Page.bringToFront', {}, page);
-  await cdp('Input.dispatchMouseEvent', {type: 'mousePressed', ...point, button: 'left', clickCount: 1}, page);
-  await cdp('Input.dispatchMouseEvent', {type: 'mouseReleased', ...point, button: 'left', clickCount: 1}, page);
 }
 async function key(page, key, code = key) {
   const windowsVirtualKeyCode = {Tab: 9, Enter: 13, Escape: 27, Space: 32}[code];
@@ -173,14 +126,6 @@ async function holdResponse(page, method, replacement) {
 async function releaseResponse(page) {
   await js(page, "(async () => { window.heldMembers.release(); await new Promise(requestAnimationFrame); })()");
 }
-async function shutdown(child) {
-  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
-  const done = new Promise(resolve => child.once('exit', resolve));
-  child.kill('SIGTERM');
-  await Promise.race([done, delay(2000, undefined, {ref: false})]);
-  if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); await done; }
-}
-
 const dialogOpen = "document.querySelector('#members-dialog').open";
 const cleared = `!${dialogOpen} && !document.querySelector('#members-list').children.length && !document.querySelector('#members-library').textContent`;
 const memberCount = count => `document.querySelectorAll('.member-option').length === ${count}`;
@@ -199,11 +144,7 @@ try {
     delay(8000, undefined, {ref: false}).then(() => { throw new Error(`Test server did not start: ${serviceLog}`); }),
   ]));
   assert.equal(new URL(url).hostname, '127.0.0.1');
-  const flags = ['--headless', '--remote-debugging-pipe', `--user-data-dir=${join(root, 'profile')}`, '--disable-background-networking',
-    '--disable-extensions', '--no-first-run', '--no-proxy-server', '--password-store=basic', '--disable-gpu', 'about:blank'];
-  if (process.getuid?.() === 0) flags.unshift('--no-sandbox');
-  chrome = spawn(process.env.CUEBACK_CHROME || 'google-chrome', flags, {stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
-  readChrome();
+  chrome = startChrome(root, {onEvent: recordEvent});
   const targets = await cdp('Target.getTargets');
   const page = await openPage(url, undefined, targets.targetInfos.find(item => item.type === 'page').targetId);
   await login(page, admin);
@@ -415,11 +356,7 @@ try {
   assert.deepEqual(pageErrors, []);
   console.log('Team members passed: browser keyboard and phone layouts, grant and revoke, revision conflict, request recovery, permission loss, account switching and session expiry.');
 } finally {
-  if (chrome?.pid) {
-    try { await cdp('Browser.close'); } catch {}
-  }
-  await shutdown(chrome);
-  await shutdown(service);
+  try { await chrome?.close(); } finally { await shutdown(service); }
   assert.equal(dirname(realpathSync(root)), temp);
   assert.ok(basename(root).startsWith('cueback-members-ui-'));
   rmSync(root, {recursive: true, force: true, maxRetries: 12, retryDelay: 200});
