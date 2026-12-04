@@ -813,6 +813,55 @@ print(json.dumps(catalog.generation(sys.argv[2], sys.argv[3]), ensure_ascii=True
         self.assertGreater(updated["generation"], restored["generation"])
         self.assertEqual(updated["missing_vectors"], 0)
 
+    def test_vector_key_index_rebuild_and_fallback_repair_the_same_window(self):
+        self.movie()
+        state = self.scan(TestEncoder())
+        generation = self.generation()
+        with closing(self.connect()) as db, db:
+            clip = db.execute("SELECT id FROM clips WHERE kind='window' AND start_ms=8000").fetchone()[0]
+            db.execute('DROP INDEX IF EXISTS vector_model_keys')
+
+        self.catalog = Catalog(self.data)
+        encoder = TestEncoder()
+        self.assertEqual(self.scan(encoder), state)
+        self.assertEqual(encoder.clips, [])
+        self.assertEqual(self.generation(), generation)
+
+        class IndexUnavailable(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                if sql.startswith('CREATE INDEX IF NOT EXISTS vector_model_keys'):
+                    raise sqlite3.OperationalError('injected unavailable secondary index')
+                return super().execute(sql, parameters)
+
+        for available in (True, False):
+            with self.subTest(available=available):
+                with closing(self.connect()) as db, db:
+                    db.execute('DELETE FROM vectors WHERE clip_id=?', (clip,))
+                    if not available:
+                        db.execute('DROP INDEX IF EXISTS vector_model_keys')
+                self.assertEqual(self.generation()['missing_vectors'], 1)
+                statements = []
+                progress = []
+
+                def monitored_connection():
+                    factory = sqlite3.Connection if available else IndexUnavailable
+                    db = sqlite3.connect(self.catalog._database, timeout=30, factory=factory)
+                    db.row_factory = sqlite3.Row
+                    db.execute('PRAGMA foreign_keys=ON')
+                    db.set_trace_callback(statements.append)
+                    return db
+
+                encoder = TestEncoder()
+                with patch.object(self.catalog, '_connect', side_effect=monitored_connection):
+                    repaired = self.catalog.scan(self.lid, encoder, on_windows=lambda *event: progress.append(event))
+                self.assertEqual(repaired, state)
+                self.assertEqual(encoder.clips, [('movie', 8000, 24_000)])
+                self.assertEqual(progress, [(0, 1), (1, 1)])
+                self.assertEqual(self.generation()['missing_vectors'], 0)
+                probes = [sql for sql in statements if sql.startswith('INSERT INTO missing_windows')]
+                self.assertEqual(len(probes), 1)
+                self.assertEqual('INDEXED BY vector_model_keys' in probes[0], available)
+
     def test_asset_delete_removes_missing_windows_and_changes_index_revision(self):
         self.movie('indexed.mp4')
         self.scan(TestEncoder())

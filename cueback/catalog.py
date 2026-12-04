@@ -810,16 +810,16 @@ def _encode_clip(encoder, source, start, end, file_sig):
     return _encode(encoder, "encode_clip", source, start, end)
 
 
-def _index_vectors(db, library_id, token, asset_id, source, file_sig, encoder, on_windows):
+def _index_vectors(db, library_id, token, asset_id, source, file_sig, encoder, on_windows, *, vector_lookup):
     fingerprint = _fingerprint(encoder)
     _ensure_vector_generation(db, library_id, fingerprint)
     # Snapshot only missing intervals into TEMP, releasing the main read snapshot before inference.
     with db:
         db.execute('DELETE FROM missing_windows')
-        missing = db.execute("""INSERT INTO missing_windows SELECT c.id,c.start_ms,c.end_ms FROM clips c
-                                WHERE asset_id=? AND kind='window' AND NOT EXISTS (
-                                    SELECT 1 FROM vectors v WHERE v.clip_id=c.id AND v.fingerprint=?)
-                                ORDER BY c.start_ms""", (asset_id, fingerprint)).rowcount
+        missing = db.execute(f"""INSERT INTO missing_windows SELECT c.id,c.start_ms,c.end_ms FROM clips c
+                                 WHERE asset_id=? AND kind='window' AND NOT EXISTS (
+                                     SELECT 1 FROM {vector_lookup} WHERE v.clip_id=c.id AND v.fingerprint=?)
+                                 ORDER BY c.start_ms""", (asset_id, fingerprint)).rowcount
     if on_windows is not None:
         on_windows(0, missing)
     if not missing:
@@ -1155,7 +1155,16 @@ class Catalog:
                     error_count += 1
             # The TEMP table records only metadata that was successfully published. Read it in
             # discovery order; inference holds no main-database read snapshot between assets.
-            if encoder is not None and initial is not None:
+            if (encoder is not None and initial is not None
+                    and db.execute('SELECT 1 FROM seen WHERE relpath IS NOT NULL LIMIT 1').fetchone()):
+                vector_lookup = 'vectors v'
+                try:
+                    # The primary key's pages also contain the embeddings. This index stores only the keys.
+                    db.execute('CREATE INDEX IF NOT EXISTS vector_model_keys ON vectors(fingerprint)')
+                except sqlite3.OperationalError:
+                    pass  # Scans can still use the primary key if the optional index cannot be built.
+                else:
+                    vector_lookup += ' INDEXED BY vector_model_keys'
                 for asset_id, relpath, file_sig in db.execute(
                     'SELECT id,relpath,file_sig FROM seen WHERE relpath IS NOT NULL ORDER BY rowid'
                 ):
@@ -1169,7 +1178,8 @@ class Catalog:
                     try:
                         if _signature(_stat(source)) != file_sig:
                             raise CatalogError('素材在等待编码时发生变化')
-                        _index_vectors(db, library_id, token, asset_id, source, file_sig, encoder, on_windows)
+                        _index_vectors(db, library_id, token, asset_id, source, file_sig, encoder, on_windows,
+                                       vector_lookup=vector_lookup)
                     except _Superseded:
                         raise
                     except (OSError, CatalogError) as exc:
