@@ -240,6 +240,87 @@ class CatalogTests(unittest.TestCase):
         clip, = self.hits()
         self.assertEqual(clip["duration_ms"], 4000)
 
+    def make_hardlink(self, source, target):
+        try:
+            os.link(source, target)
+        except OSError as exc:
+            self.skipTest(f'hard links unavailable: {exc}')
+        links = target.stat().st_nlink
+        if links < 2:
+            self.skipTest('filesystem does not report hard-link counts')
+        self.assertEqual(catalog._stat(target).st_nlink, links)
+        return target
+
+    def test_hardlinks_share_verified_hash_and_duration_but_keep_their_clips(self):
+        source = movie(self.root / 'a.mp4', '2')
+        alias = self.make_hardlink(source, self.root / 'b.mp4')
+        copy = self.root / 'copy.mp4'
+        shutil.copyfile(source, copy)
+        alias.with_suffix('.srt').write_text('1\n00:00:00,100 --> 00:00:00,800\n别名字幕\n', encoding='utf-8')
+        with patch.object(catalog, '_media_hash', wraps=catalog._media_hash) as hashes, \
+             patch.object(catalog, '_duration_ms', wraps=catalog._duration_ms) as probes:
+            self.assertEqual(self.catalog.scan(self.lid)['asset_count'], 3)
+        self.assertEqual([call.args[0] for call in hashes.call_args_list], [source, copy])
+        self.assertEqual([call.args[0] for call in probes.call_args_list], [source, copy])
+        results = self.hits()
+        self.assertEqual([clip['title'] for clip in results], ['a', 'b', 'copy'])
+        self.assertEqual(len({clip['asset_id'] for clip in results}), 3)
+        self.assertEqual(len({clip['revision'] for clip in results}), 1)
+        self.assertEqual({clip['duration_ms'] for clip in results}, {2000})
+        self.assertEqual([clip['title'] for clip in self.hits('别名字幕')], ['b'])
+
+    def test_cached_hardlink_metadata_still_requires_opening_the_alias(self):
+        source = self.root / 'a.mp4'
+        source.write_bytes(b'fixture')
+        alias = self.make_hardlink(source, self.root / 'b.mp4')
+        open_file = Path.open
+
+        def deny_alias(path, *args, **kwargs):
+            if path == alias:
+                raise PermissionError('fixture alias is unreadable')
+            return open_file(path, *args, **kwargs)
+
+        with patch.object(Path, 'open', deny_alias), patch.object(catalog, '_duration_ms', return_value=1000) as probe:
+            with self.assertRaisesRegex(CatalogError, 'fixture alias is unreadable'):
+                self.catalog.scan(self.lid)
+            probe.assert_called_once()
+        self.assertEqual([clip['title'] for clip in self.hits()], ['a'])
+        with patch.object(catalog, '_duration_ms', return_value=1000):
+            self.assertEqual(self.catalog.scan(self.lid)['asset_count'], 2)
+
+    def test_hardlink_changed_between_aliases_needs_a_fresh_probe(self):
+        source = self.root / 'a.mp4'
+        source.write_bytes(b'first revision')
+        alias = self.make_hardlink(source, self.root / 'b.mp4')
+
+        def walk(_root):
+            yield source, []
+            source.write_bytes(b'second revision has a different size')
+            yield alias, []
+
+        with patch.object(catalog, '_walk', side_effect=walk), \
+             patch.object(catalog, '_duration_ms', side_effect=[1000, 2000]) as probes:
+            self.assertEqual(self.catalog.scan(self.lid)['asset_count'], 2)
+        self.assertEqual([call.args[0] for call in probes.call_args_list], [source, alias])
+        clip, = self.hits()
+        self.assertEqual((clip['title'], clip['duration_ms']), ('b', 2000))
+        with closing(self.catalog._connect()) as db:
+            self.assertEqual(db.execute('SELECT count(DISTINCT revision) FROM assets').fetchone()[0], 2)
+
+    def test_legacy_duration_is_not_reused_for_a_new_hardlink(self):
+        source = self.root / 'a.mp4'
+        source.write_bytes(b'fixture')
+        with patch.object(catalog, '_duration_ms', return_value=3000):
+            self.catalog.scan(self.lid)
+        self.make_hardlink(source, self.root / 'b.mp4')
+        with closing(self.catalog._connect()) as db, db:
+            db.execute('UPDATE assets SET duration_ms=9000')
+        with patch.object(catalog, '_duration_ms', return_value=3000) as probe:
+            self.catalog.scan(self.lid)
+        probe.assert_called_once()
+        self.assertEqual([(clip['title'], clip['duration_ms']) for clip in self.hits()],
+                         [('a', 9000), ('b', 3000)])
+
     @unittest.skipUnless(os.name == 'posix', 'requires directory rename with an open media handle')
     def test_probe_uses_the_indexed_file_when_its_directory_temporarily_moves(self):
         original = movie(self.root / 'film.mp4', '2')

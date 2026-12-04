@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 from contextlib import contextmanager
 import json
@@ -49,6 +49,7 @@ class FileMetadata:
     st_size: int
     st_mtime_ns: int
     st_ctime_ns: int
+    st_nlink: int = 1
 
 
 class _FILETIME(ctypes.Structure):
@@ -150,6 +151,7 @@ def _windows_handle_metadata(handle) -> FileMetadata:
         st_size=(int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow),
         st_mtime_ns=_windows_time_ns(info.ftLastWriteTime),
         st_ctime_ns=_windows_time_ns(info.ftCreationTime),
+        st_nlink=int(info.nNumberOfLinks),
     )
 
 
@@ -188,8 +190,7 @@ def _windows_path_metadata(path: Path) -> FileMetadata:
             if index + 1 < len(parts) and not stat.S_ISDIR(info.st_mode):
                 raise FileNotFoundError('路径组件不是目录')
             if index + 1 == len(parts):
-                return FileMetadata(_windows_final_path(handle), info.st_mode, info.st_dev, info.st_ino,
-                                    info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                return replace(info, path=_windows_final_path(handle))
         finally:
             _kernel32().CloseHandle(handle)
     raise FileNotFoundError('目录或普通文件不可用')
@@ -206,7 +207,7 @@ def inspect_path(path: Path, *, directory=False) -> FileMetadata:
             raise FileNotFoundError('路径含符号链接')
         raw = candidate.lstat()
         info = FileMetadata(candidate, raw.st_mode, raw.st_dev, raw.st_ino, raw.st_size,
-                            raw.st_mtime_ns, raw.st_ctime_ns)
+                            raw.st_mtime_ns, raw.st_ctime_ns, raw.st_nlink)
     expected = stat.S_ISDIR if directory else stat.S_ISREG
     if not expected(info.st_mode):
         raise FileNotFoundError('目录或普通文件不可用')
@@ -223,7 +224,7 @@ def inspect_handle(stream) -> FileMetadata:
     else:
         raw = os.fstat(stream.fileno())
         info = FileMetadata(None, raw.st_mode, raw.st_dev, raw.st_ino, raw.st_size,
-                            raw.st_mtime_ns, raw.st_ctime_ns)
+                            raw.st_mtime_ns, raw.st_ctime_ns, raw.st_nlink)
     if not stat.S_ISREG(info.st_mode):
         raise FileNotFoundError('普通文件不可用')
     return info

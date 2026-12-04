@@ -723,19 +723,36 @@ def _ensure_vector_generation(db, library_id, fingerprint):
                    (library_id, fingerprint, library_id, fingerprint))
 
 
-def _index_file(db, library_id, token, root, source, sidecars, encoder):
+def _index_file(db, library_id, token, root, source, sidecars, encoder, linked_metadata):
     relpath = source.relative_to(root).as_posix()
     asset_id = _id(library_id, relpath)
     with db:
         db.execute("INSERT INTO seen VALUES (?)", (asset_id,))
     old = db.execute("SELECT * FROM assets WHERE id=?", (asset_id,)).fetchone()
-    file_sig = _signature(_stat(source))
+    info = _stat(source)
+    file_sig = _signature(info)
     subtitles = _subtitle_versions(sidecars)
     sub_sig = _id(*(path.name + "\0" + signature for path, signature in subtitles))
     same_file = old is not None and old["file_sig"] == file_sig
-    revision = old["revision"] if same_file else _media_hash(source, file_sig)
+    multiple_links = info.st_nlink > 1 and info.st_ino != 0
+    metadata = linked_metadata.get(file_sig) if multiple_links else None
+    if same_file:
+        revision = old["revision"]
+    elif metadata is None:
+        revision = _media_hash(source, file_sig)
+    else:
+        # Verify that this alias can still be opened and matches the probed file.
+        with _open_verified_file(source, file_sig):
+            revision = metadata[0]
     new_revision = old is None or old["revision"] != revision
-    duration_ms = _duration_ms(source, expected_file_sig=file_sig) if new_revision else old["duration_ms"]
+    if not new_revision:
+        duration_ms = old["duration_ms"]
+    elif metadata is not None:
+        duration_ms = metadata[1]
+    else:
+        duration_ms = _duration_ms(source, expected_file_sig=file_sig)
+        if multiple_links:
+            linked_metadata[file_sig] = revision, duration_ms
     if new_revision or sub_sig != old["subtitle_sig"]:
         # Only TEMP receives writes while reading subtitles or generating windows.
         with db:
@@ -1122,12 +1139,13 @@ class Catalog:
                 # A replaced mount must never inherit the previous library's grants.
                 initial = None
             if initial is not None:
+                linked_metadata = {}
                 try:
                     for source, sidecars in _walk(root):
                         if _root_key(_stat(root, directory=True)) != _root_key(initial):
                             raise OSError("片库根目录在扫描期间发生变化")
                         try:
-                            _index_file(db, library_id, token, root, source, sidecars, encoder)
+                            _index_file(db, library_id, token, root, source, sidecars, encoder, linked_metadata)
                         except _Superseded:
                             raise
                         except (OSError, CatalogError) as exc:
