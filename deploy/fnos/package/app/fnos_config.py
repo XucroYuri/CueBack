@@ -38,6 +38,7 @@ def json_write(path, value):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode='w', encoding='utf-8') as stream:
         name = Path(stream.name)
         try:
+            os.fchmod(stream.fileno(), 0o600)
             json.dump(value, stream, ensure_ascii=False, indent=2)
             stream.write('\n')
             stream.close()
