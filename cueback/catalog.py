@@ -20,6 +20,7 @@ from fractions import Fraction
 from io import TextIOWrapper
 from pathlib import Path
 
+from .embedding import _Encoder
 from .media import _input_args, _open_verified_file, executable, file_signature, inspect_handle, inspect_path, pin_source
 
 
@@ -781,7 +782,8 @@ def _index_file(db, library_id, token, root, source, sidecars, encoder, linked_m
         with _publication(db, library_id, token):
             db.execute("UPDATE assets SET file_sig=? WHERE id=?", (file_sig, asset_id))
     if encoder is not None:
-        _index_vectors(db, library_id, token, asset_id, revision, duration_ms, source, file_sig, encoder)
+        _index_vectors(db, library_id, token, asset_id, revision, duration_ms, source, file_sig, encoder,
+                       reuse_linked=file_sig in linked_metadata)
 
 
 def _fingerprint(encoder) -> str:
@@ -824,8 +826,10 @@ def _encode_clip(encoder, source, start, end, file_sig):
     return _encode(encoder, "encode_clip", source, start, end)
 
 
-def _index_vectors(db, library_id, token, asset_id, revision, duration_ms, source, file_sig, encoder):
+def _index_vectors(db, library_id, token, asset_id, revision, duration_ms, source, file_sig, encoder, *, reuse_linked):
     fingerprint = _fingerprint(encoder)
+    # External encoders may derive their vectors from the path as well as the media bytes.
+    reuse_linked = reuse_linked and type(encoder) is _Encoder
     _ensure_vector_generation(db, library_id, fingerprint)
     missing = db.execute("""SELECT 1 FROM clips c WHERE asset_id=? AND kind='window'
                           AND NOT EXISTS (SELECT 1 FROM vectors v WHERE v.clip_id=c.id AND v.fingerprint=?)
@@ -841,14 +845,26 @@ def _index_vectors(db, library_id, token, asset_id, revision, duration_ms, sourc
         for start, end in _windows(duration_ms):
             if _signature(_stat(source)) != file_sig:
                 raise CatalogError("素材在编码期间发生变化")
-            unit = _encode_clip(encoder, source, start, end, file_sig)
+            cached = None
+            if reuse_linked and encoder._native is not None:
+                cached = db.execute("""SELECT embedding FROM linked_vectors
+                                       WHERE file_sig=? AND fingerprint=? AND start_ms=? AND end_ms=?""",
+                                    (file_sig, fingerprint, start, end)).fetchone()
+            if cached is None:
+                unit = _encode_clip(encoder, source, start, end, file_sig)
+                width = len(unit)
+            else:
+                with _open_verified_file(source, file_sig):
+                    data = cached[0]
+                width = len(data) // 4
             if dimensions is None:
-                dimensions = len(unit)
-            if len(unit) != dimensions:
+                dimensions = width
+            if width != dimensions:
                 raise ModelError("同一模型指纹产生了不同维数的向量")
-            data = struct.pack(f"<{dimensions}f", *unit)
+            if cached is None:
+                data = struct.pack(f"<{dimensions}f", *unit)
             clip_id = _id(asset_id, revision, "window", start, end)
-            db.execute("INSERT INTO staged_vectors VALUES (?,?)", (clip_id, data))
+            db.execute("INSERT INTO staged_vectors VALUES (?,?,?,?)", (clip_id, data, start, end))
     if _signature(_stat(source)) != file_sig:
         raise CatalogError("素材在编码期间发生变化")
     with _publication(db, library_id, token):
@@ -865,6 +881,11 @@ def _index_vectors(db, library_id, token, asset_id, revision, duration_ms, sourc
                 WHERE current.clip_id=staged.clip_id
                   AND current.fingerprint=?
             )""", (fingerprint, fingerprint))
+        if reuse_linked:
+            # Only a successful publication can supply vectors to the next alias.
+            db.execute("""INSERT OR IGNORE INTO linked_vectors
+                          SELECT ?,?,start_ms,end_ms,embedding FROM staged_vectors""",
+                       (file_sig, fingerprint))
 
 
 def _normalized(text):
@@ -1132,7 +1153,11 @@ class Catalog:
             db.executescript("""CREATE TEMP TABLE seen (id TEXT PRIMARY KEY);
                               CREATE TEMP TABLE staged_clips AS SELECT * FROM clips WHERE 0;
                               CREATE UNIQUE INDEX temp.staged_id ON staged_clips(id);
-                              CREATE TEMP TABLE staged_vectors (clip_id TEXT PRIMARY KEY, embedding BLOB NOT NULL);""")
+                              CREATE TEMP TABLE staged_vectors (
+                                  clip_id TEXT PRIMARY KEY, embedding BLOB NOT NULL, start_ms INTEGER, end_ms INTEGER);
+                              CREATE TEMP TABLE linked_vectors (
+                                  file_sig TEXT, fingerprint TEXT, start_ms INTEGER, end_ms INTEGER, embedding BLOB NOT NULL,
+                                  PRIMARY KEY(file_sig, fingerprint, start_ms, end_ms)) WITHOUT ROWID;""")
             initial = _root_info(root)
             error, error_count, complete = None, 0, False
             if initial is not None and row['root_key'] != _root_key(initial):

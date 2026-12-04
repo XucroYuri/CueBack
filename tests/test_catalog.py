@@ -12,13 +12,15 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cueback.catalog as catalog
 from cueback.catalog import Catalog, CatalogError, ModelError
+from cueback.embedding import _Encoder
 from cueback.media import executable
+from tests.test_embedding import fake_api
 
 
 RESULT_KEYS = {"id", "library_id", "asset_id", "revision", "title", "start_ms", "end_ms",
@@ -306,6 +308,90 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual((clip['title'], clip['duration_ms']), ('b', 2000))
         with closing(self.catalog._connect()) as db:
             self.assertEqual(db.execute('SELECT count(DISTINCT revision) FROM assets').fetchone()[0], 2)
+
+    def test_hardlink_vectors_are_reused_for_the_native_encoder_only(self):
+        source = self.root / 'a.mp4'
+        source.write_bytes(b'fixture')
+        alias = self.make_hardlink(source, self.root / 'b.mp4')
+        native = _Encoder(Mock(), fake_api(), 'test-native', 'ffmpeg', 'ffprobe')
+        with patch.object(catalog, '_duration_ms', return_value=24_000), \
+             patch.object(native, '_encode_clip_for_catalog', side_effect=[(1, 0), (0, 1)]) as encode:
+            self.assertEqual(self.catalog.scan(self.lid, native)['status'], 'ready')
+        self.assertEqual([call.args[:3] for call in encode.call_args_list],
+                         [(source, 0, 16_000), (source, 8000, 24_000)])
+        with closing(self.catalog._connect()) as db:
+            rows = db.execute("""SELECT a.title,c.start_ms,v.embedding FROM vectors v
+                                 JOIN clips c ON c.id=v.clip_id JOIN assets a ON a.id=c.asset_id
+                                 ORDER BY a.title,c.start_ms""")
+            native_vectors = [(title, start, struct.unpack('<2f', blob)) for title, start, blob in rows]
+        self.assertEqual(native_vectors, [('a', 0, (1, 0)), ('a', 8000, (0, 1)),
+                                          ('b', 0, (1, 0)), ('b', 8000, (0, 1))])
+        with patch.object(native, 'encode_query', return_value=[1, 1]):
+            self.assertEqual({clip['title'] for clip in self.hits('画面', native)}, {'a', 'b'})
+
+        external = TestEncoder(lambda path, start: [1, 0] if path == source else [-1, 0])
+        catalog_copy = Catalog(self.base / 'external')
+        copy_id = catalog_copy.add_library(str(self.root))['id']
+        with patch.object(catalog, '_duration_ms', return_value=24_000):
+            self.assertEqual(catalog_copy.scan(copy_id, external)['status'], 'ready')
+        self.assertEqual([name for name, _, _ in external.clips], [source.stem] * 2 + [alias.stem] * 2)
+        self.assertEqual({clip['title'] for clip in catalog_copy.search('画面', [copy_id], 10, external)}, {'a'})
+
+    def test_linked_vector_reuse_rechecks_the_alias_handle(self):
+        source = self.root / 'a.mp4'
+        source.write_bytes(b'fixture')
+        alias = self.make_hardlink(source, self.root / 'b.mp4')
+        native = _Encoder(Mock(), fake_api(), 'test-native', 'ffmpeg', 'ffprobe')
+        verify_file = catalog._open_verified_file
+        checks = 0
+
+        @contextmanager
+        def checked(path, signature):
+            nonlocal checks
+            if path == alias:
+                checks += 1
+                if checks == 2:
+                    raise PermissionError('alias could not open for vector reuse')
+            with verify_file(path, signature) as stream:
+                yield stream
+
+        with patch.object(catalog, '_open_verified_file', side_effect=checked), \
+             patch.object(catalog, '_duration_ms', return_value=1000), \
+             patch.object(native, '_encode_clip_for_catalog', return_value=(1, 0)) as encode, \
+             self.assertRaisesRegex(CatalogError, 'alias could not open for vector reuse'):
+            self.catalog.scan(self.lid, native)
+        encode.assert_called_once()
+        with closing(self.catalog._connect()) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM vectors').fetchone()[0], 1)
+
+    def test_rollback_does_not_supply_vectors_to_the_next_hardlink(self):
+        source = self.root / 'a.mp4'
+        source.write_bytes(b'fixture')
+        alias = self.make_hardlink(source, self.root / 'b.mp4')
+        native = _Encoder(Mock(), fake_api(), 'test-native', 'ffmpeg', 'ffprobe')
+        publication = catalog._publication
+        failed = False
+
+        @contextmanager
+        def interrupt(db, *args, **options):
+            nonlocal failed
+            with publication(db, *args, **options):
+                yield
+                if not failed and db.execute('SELECT 1 FROM vectors LIMIT 1').fetchone():
+                    failed = True
+                    raise ModelError('injected vector publication failure')
+
+        with patch.object(catalog, '_publication', side_effect=interrupt), \
+             patch.object(catalog, '_duration_ms', return_value=1000), \
+             patch.object(native, '_encode_clip_for_catalog', side_effect=[(1, 0), (0, 1)]) as encode, \
+             self.assertRaisesRegex(ModelError, 'injected vector publication failure'):
+            self.catalog.scan(self.lid, native)
+        self.assertEqual([call.args[0] for call in encode.call_args_list], [source, alias])
+        with closing(self.catalog._connect()) as db:
+            title, blob = db.execute("""SELECT a.title,v.embedding FROM vectors v
+                                        JOIN clips c ON c.id=v.clip_id JOIN assets a ON a.id=c.asset_id""").fetchone()
+            self.assertEqual(db.execute('SELECT count(*) FROM vectors').fetchone()[0], 1)
+        self.assertEqual((title, struct.unpack('<2f', blob)), ('b', (0, 1)))
 
     def test_legacy_duration_is_not_reused_for_a_new_hardlink(self):
         source = self.root / 'a.mp4'
