@@ -6,7 +6,6 @@ import hashlib
 import io
 import json
 import math
-import os
 from importlib.metadata import version
 from pathlib import Path
 import re
@@ -17,8 +16,8 @@ from types import ModuleType
 from typing import TYPE_CHECKING, BinaryIO, Sequence
 import wave
 
-from .media import (INPUT_FORMATS, WINDOWS_FD_INPUT, executable, file_signature,
-                    inspect_handle, inspect_path, pin_source)
+from .media import (INPUT_FORMATS, WINDOWS_FD_INPUT, _pinned_signature, _rewind_source,
+                    executable, file_signature, inspect_path, pin_source)
 
 if TYPE_CHECKING:
     import litert_lm
@@ -100,21 +99,6 @@ def _source_options(source: Path | str) -> list[str]:
         return ['-protocol_whitelist', 'fd', '-format_whitelist', INPUT_FORMATS,
                 '-fd', '0']
     return ['-protocol_whitelist', 'file', '-format_whitelist', INPUT_FORMATS]
-
-
-def _rewind_source(process_options: dict) -> None:
-    if stream := process_options.get('stdin'):
-        stream.seek(0)
-    if descriptors := process_options.get('pass_fds'):
-        os.lseek(descriptors[0], 0, os.SEEK_SET)
-
-
-def _pinned_signature(process_options: dict) -> str:
-    if stream := process_options.get('stdin'):
-        return file_signature(inspect_handle(stream))
-    if descriptors := process_options.get('pass_fds'):
-        return file_signature(os.fstat(descriptors[0]))
-    raise RuntimeError('缺少已固定的媒体文件句柄。')
 
 
 def _streams(ffprobe: str, source: Path | str, **process_options) -> tuple[int, int | None]:

@@ -1,6 +1,7 @@
 """Create bounded previews and stream the source after a clip's out point."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -38,6 +39,9 @@ WINDOWS_FD_INPUT = 'fd:'
 _WINDOWS_LINK_TAGS = frozenset((0xA0000003, 0xA000000C))  # mount point / junction, symlink
 _FAST_SEEK_FORMATS = frozenset(('mov', 'mp4', 'm4a', '3gp', '3g2', 'mj2'))
 _FAST_SEEK_PREROLL_MS = 1000
+_FORMAT_CACHE_LIMIT = 256
+_format_cache = OrderedDict()
+_format_cache_lock = Lock()
 
 
 @dataclass(frozen=True)
@@ -274,7 +278,35 @@ def _rewind_source(kwargs: dict):
         os.lseek(descriptors[0], 0, os.SEEK_SET)
 
 
+def _pinned_signature(process_options: dict) -> str:
+    if stream := process_options.get('stdin'):
+        return file_signature(inspect_handle(stream))
+    if descriptors := process_options.get('pass_fds'):
+        return file_signature(os.fstat(descriptors[0]))
+    raise RuntimeError('缺少已固定的媒体文件句柄。')
+
+
+def _remember_format(signature: str | None, info: dict):
+    if not signature or not info:
+        return
+    with _format_cache_lock:
+        _format_cache[signature] = {field: info[field] for field in ('format_name', 'start_time') if field in info}
+        _format_cache.move_to_end(signature)
+        if len(_format_cache) > _FORMAT_CACHE_LIMIT:
+            _format_cache.popitem(last=False)
+
+
 def _probe_format(pinned: dict, kwargs: dict):
+    signature = pinned.get('file_sig')
+    if signature:
+        with _format_cache_lock:
+            cached = _format_cache.get(signature)
+            if cached is not None:
+                _format_cache.move_to_end(signature)
+        if cached is not None:
+            _rewind_source(kwargs)
+            return cached
+
     options = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.PIPE,
                'stderr': subprocess.PIPE, 'timeout': 15}
     options.update(kwargs)
@@ -293,7 +325,12 @@ def _probe_format(pinned: dict, kwargs: dict):
         info = json.loads(result.stdout)['format']
     except (KeyError, TypeError, ValueError):
         return None
-    return info if isinstance(info, dict) else None
+    if not isinstance(info, dict):
+        return None
+    if signature and _pinned_signature(kwargs) != signature:
+        raise FileNotFoundError('素材在处理期间已改变。')
+    _remember_format(signature, info)
+    return info
 
 
 def _seek_preroll(pinned: dict, kwargs: dict, first_ms: int) -> int | None:

@@ -19,7 +19,7 @@ from contextlib import closing, contextmanager
 from fractions import Fraction
 from pathlib import Path
 
-from .media import _input_args, executable, file_signature, inspect_handle, inspect_path, pin_source
+from .media import _input_args, _remember_format, executable, file_signature, inspect_handle, inspect_path, pin_source
 
 
 _VIDEO = frozenset(".mp4 .m4v .mov .mkv .webm .avi .mpg .mpeg .mpe .m2v .ts .mts .m2ts .wmv .asf .flv .3gp .3g2 .ogv .vob .mxf".split())
@@ -521,6 +521,7 @@ def _duration_ms(path: Path, *, expected_file_sig=None) -> int:
             length = max(length or 0, max(ends) - origin)
     if length is None or length <= 0:
         raise CatalogError(f"{path.name} 没有可用时长")
+    _remember_format(expected_file_sig, fmt)
     return math.ceil(length * 1000)
 
 

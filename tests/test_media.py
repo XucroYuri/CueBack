@@ -1,15 +1,17 @@
 from array import array
+from collections import OrderedDict
 from pathlib import Path
 import json
 from subprocess import run, check_output, PIPE, DEVNULL
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
+from types import SimpleNamespace
 import os
 import shutil
 import unittest
 from unittest.mock import patch
 
-from cueback import media as media_module
+from cueback import catalog, media as media_module
 from cueback.media import (PreviewCache, _seek_preroll, conversion, file_signature, inspect_handle,
                            inspect_path, open_continuation, pin_source, tracks)
 
@@ -42,6 +44,58 @@ def video_bytes(path):
 def audio_bytes(path):
     return check_output(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(path), '-map', '0:a:0',
                          '-f', 's16le', '-ac', '1', '-ar', '48000', '-'], stderr=DEVNULL)
+
+
+class FormatProbeTests(unittest.TestCase):
+    def test_failed_probe_retries_and_reuse_is_bound_to_the_file_signature(self):
+        valid = SimpleNamespace(returncode=0, stdout=b'{"format":{"format_name":"mov","start_time":"0"}}')
+        offset = SimpleNamespace(returncode=0, stdout=b'{"format":{"format_name":"mov","start_time":"5"}}')
+        with TemporaryDirectory() as folder:
+            source = Path(folder).resolve() / 'fixture.mp4'
+            source.write_bytes(b'original')
+            clip = {'path': str(source), 'file_sig': file_signature(inspect_path(source))}
+            with patch.object(media_module, '_format_cache', OrderedDict()), \
+                 patch.object(media_module, 'executable', return_value='ffprobe'), \
+                 patch.object(media_module.subprocess, 'run', side_effect=[OSError('failed to start'), valid, offset]) as probe:
+                for attempt, expected in enumerate((None, 1071, 1071)):
+                    with pin_source(clip) as (pinned, options):
+                        if attempt == 2:
+                            if stream := options.get('stdin'):
+                                stream.seek(3)
+                            else:
+                                os.lseek(options['pass_fds'][0], 3, os.SEEK_SET)
+                        self.assertEqual(_seek_preroll(pinned, options, 4071), expected)
+                        if stream := options.get('stdin'):
+                            self.assertEqual(stream.tell(), 0)
+                        else:
+                            self.assertEqual(os.lseek(options['pass_fds'][0], 0, os.SEEK_CUR), 0)
+                self.assertEqual(probe.call_count, 2)
+                source.write_bytes(b'new revision has a nonzero origin')
+                with self.assertRaises(FileNotFoundError), pin_source(clip):
+                    self.fail('opened a stale file signature')
+                clip['file_sig'] = file_signature(inspect_path(source))
+                for _ in range(2):
+                    with pin_source(clip) as (pinned, options):
+                        self.assertIsNone(_seek_preroll(pinned, options, 4071))
+                self.assertEqual(probe.call_count, 3)
+
+    def test_probe_from_a_changed_handle_does_not_enter_the_cache(self):
+        with TemporaryDirectory() as folder:
+            source = Path(folder).resolve() / 'fixture.mp4'
+            source.write_bytes(b'original')
+            clip = {'path': str(source), 'file_sig': file_signature(inspect_path(source))}
+            cache = OrderedDict()
+
+            def mutate(*args, **kwargs):
+                source.write_bytes(b'changed before the probe finished')
+                return SimpleNamespace(returncode=0, stdout=b'{"format":{"format_name":"mov","start_time":"0"}}')
+
+            with patch.object(media_module, '_format_cache', cache), \
+                 patch.object(media_module, 'executable', return_value='ffprobe'), \
+                 patch.object(media_module.subprocess, 'run', side_effect=mutate):
+                with self.assertRaises(FileNotFoundError), pin_source(clip) as (pinned, options):
+                    _seek_preroll(pinned, options, 4000)
+            self.assertEqual(list(cache), [])
 
 
 @unittest.skipUnless(shutil.which('ffmpeg'), 'requires FFmpeg')
@@ -271,17 +325,25 @@ class MediaBoundaryTests(unittest.TestCase):
                  '-fps_mode', 'vfr', '-c:v', 'libx264', '-g', '32', '-threads', '1',
                  str(source)], check=True)
             clip = {'path': str(source), 'id': 'vfr-grid', 'revision': '1',
-                    'play_start_ms': 7071, 'end_ms': 7571}
-            with pin_source(clip) as (pinned, kwargs):
-                self.assertEqual(_seek_preroll(pinned, kwargs, clip['play_start_ms']), 1071)
-            cache = PreviewCache(root)
-            try:
-                self.assertEqual(wait_preview(cache, clip)['state'], 'ready')
-                reference = root / 'reference.mp4'
-                conservative_render(clip, reference)
-                self.assertEqual(video_bytes(cache.paths(clip)[1]), video_bytes(reference))
-            finally:
-                cache.close()
+                    'play_start_ms': 7071, 'end_ms': 7571,
+                    'file_sig': file_signature(inspect_path(source))}
+            with patch.object(media_module.subprocess, 'run', wraps=run) as processes:
+                clip['duration_ms'] = catalog._duration_ms(source, expected_file_sig=clip['file_sig'])
+                with pin_source(clip) as (pinned, kwargs):
+                    self.assertEqual(_seek_preroll(pinned, kwargs, clip['play_start_ms']), 1071)
+                cache = PreviewCache(root)
+                try:
+                    self.assertEqual(wait_preview(cache, clip)['state'], 'ready')
+                    reference = root / 'reference.mp4'
+                    conservative_render(clip, reference)
+                    self.assertEqual(video_bytes(cache.paths(clip)[1]), video_bytes(reference))
+                    proc = open_continuation(clip)
+                    self.assertIn(b'ftyp', proc.communicate(timeout=15)[0][:32])
+                    self.assertEqual(proc.returncode, 0)
+                finally:
+                    cache.close()
+            probes = [call for call in processes.call_args_list if Path(call.args[0][0]).stem == 'ffprobe']
+            self.assertEqual(len(probes), 1)
 
     def test_fast_seek_keeps_b_frame_and_audio_offset_alignment(self):
         with TemporaryDirectory() as folder:
