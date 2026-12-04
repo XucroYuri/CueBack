@@ -1019,40 +1019,43 @@ class HostAllowlistContracts(unittest.TestCase):
 
 
 class ScanQueueContracts(unittest.TestCase):
-    def test_a_second_library_waits_behind_one_worker(self):
+    @settings(max_examples=32, deadline=None)
+    @given(requests=st.lists(st.integers(min_value=0, max_value=3), min_size=1, max_size=16))
+    @example(requests=[0, 1, 1, 0, 2, 2])
+    def test_pending_scan_requests_run_once_in_first_submission_order(self, requests):
         with TemporaryDirectory() as temp:
             root = Path(temp).resolve()
-            media = root / 'films'
-            media.mkdir()
-            (media / 'scene.mp4').write_bytes(b'queue-fixture')
-            config = root / 'team.json'
-            config.write_text(json.dumps({'roots': [str(root)], 'users': [
-                {'name': 'admin', 'token_sha256': digest('queue-token'),
-                 'libraries': ['*'], 'manage': True},
-            ]}), encoding='utf-8')
-            app = Application(root / 'data', config)
-            entered, release = Event(), Event()
-            calls = []
+            with closing(Application(root / 'data')) as app:
+                libraries = {}
+                for index in dict.fromkeys(requests):
+                    path = root / f'films-{index}'
+                    path.mkdir()
+                    libraries[index] = app.catalog.add_library(str(path))['id']
+                first = libraries[requests[0]]
+                entered, release = Event(), Event()
+                calls = []
 
-            def blocked(library_id, encoder=None):
-                calls.append(library_id)
-                entered.set()
-                self.assertTrue(release.wait(5))
+                def blocked(library_id, **_scan_options):
+                    calls.append(library_id)
+                    entered.set()
+                    if not release.wait(5):
+                        raise TimeoutError('test did not release the scan worker')
 
-            try:
                 with patch.object(app.catalog, 'scan', side_effect=blocked):
-                    first = app.catalog.add_library(str(media))['id']
-                    second = app.catalog.add_library(str(root))['id']
+                    try:
+                        app.scan(first)
+                        self.assertTrue(entered.wait(5))
+                        for index in requests[1:]:
+                            app.scan(libraries[index])
+                        self.assertEqual(calls, [first])
+                    finally:
+                        release.set()
+                    app.executor.submit(lambda: None).result(timeout=5)
+                    expected = list(libraries.values())
+                    self.assertEqual(calls, expected)
                     app.scan(first)
-                    self.assertTrue(entered.wait(5))
-                    app.scan(second)
-                    with app.lock:
-                        reported = {library_id: 'scanning' for library_id in app.queued}
-                    self.assertEqual(reported, {first: 'scanning', second: 'scanning'})
-                    self.assertEqual(calls, [first])
-            finally:
-                release.set()
-                app.close()
+                    app.executor.submit(lambda: None).result(timeout=5)
+                    self.assertEqual(calls, expected + [first])
 
 
 class SymlinkContracts(unittest.TestCase):
