@@ -59,6 +59,10 @@ jobs:
         run: node tests/ui_team_onboarding.mjs
       - name: Exercise team member access in Chrome
         run: node tests/ui_team_members.mjs
+      - name: Exercise team accounts and keys in Chrome
+        run: node tests/ui_accounts.mjs
+      - name: Exercise library pagination in Chrome
+        run: node tests/ui_browse.mjs
 
   windows:
     runs-on: windows-2025

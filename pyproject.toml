@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cueback"
-version = "0.1.0"
+version = "0.1.2"
 description = "Local and shared film library with time-coded search and bounded clip playback"
 requires-python = ">=3.10"
 readme = "README.md"

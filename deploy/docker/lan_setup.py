@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import csv
 from contextlib import ExitStack
+import getpass
 import hashlib
 import io
 import ipaddress
@@ -20,14 +21,22 @@ import sys
 from string import Template
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
+import warnings
 
 
 HERE = Path(__file__).resolve().parent
+PREFLIGHT_RUNNER = "from runpy import run_path; run_path('/etc/cueback/lan_preflight.py', run_name='__main__')"
 
 
 def value(text):
     if not text or not text.isprintable():
         raise ValueError('请填写非空且没有控制字符的值。')
+    return text
+
+
+def username(text):
+    if not (1 <= len(text) <= 64 and text.isprintable() and text == text.strip()):
+        raise ValueError('用户名须为 1 到 64 个可显示字符，首尾不能有空白。')
     return text
 
 
@@ -37,10 +46,21 @@ def numeric(text, maximum):
     return int(text)
 
 
+_LAN_NETWORKS = tuple(map(ipaddress.ip_network, ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7')))
+
+
+def _lan_ip(address):
+    return address.is_loopback or (address.version == 4 and address.is_link_local) or any(
+        address in network for network in _LAN_NETWORKS)
+
+
 def literal_ip(text):
     if '%' in text:
         raise ValueError('请选择可绑定的无区域标识 IP 地址。')
-    return str(ipaddress.ip_address(text))
+    address = ipaddress.ip_address(text)
+    if not _lan_ip(address):
+        raise ValueError('请选择回环或实际内网网卡地址。通过 HTTPS 反代时可绑定回环地址。')
+    return str(address)
 
 
 def public_origin(text, bind):
@@ -61,10 +81,14 @@ def public_origin(text, bind):
                 not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) for label in labels)):
             raise ValueError(problem) from None
         loopback = host.rstrip('.') == 'localhost' or host.rstrip('.').endswith('.localhost')
+        if parts.scheme == 'http' and not loopback:
+            raise ValueError('可信内网 HTTP 请填写实际内网 IP。使用域名时请配置 HTTPS 反代。') from None
     else:
         if ip.is_unspecified or ip.is_multicast:
             raise ValueError('公开网址须填写可到达的主机 IP 或 DNS 名称。')
         loopback = ip.is_loopback
+        if parts.scheme == 'http' and not _lan_ip(ip):
+            raise ValueError('公开地址请使用 HTTPS。可信内网可直接使用实际内网 IP。')
         host = f'[{ip}]' if ip.version == 6 else str(ip)
     if loopback and not ipaddress.ip_address(bind).is_loopback:
         raise ValueError('同事的浏览器需要服务器的 IP 或 DNS 名称，回环网址只用于回环绑定的本机验证。')
@@ -114,14 +138,20 @@ def media_probe(text):
 def collect(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--non-interactive', action='store_true', help='从参数和默认值取值，缺项时报错')
+    parser.add_argument('--admin-password-stdin', action='store_true', help='从标准输入读取一行管理员初始密码')
+    parser.add_argument('--admin-recovery-token', action='store_true', help='另外保存可用于旧客户端的管理员令牌')
     fields = {'output-dir': '新部署目录', 'image': '已导入的本地镜像 tag', 'bind-ip': 'Docker 主机绑定 IP',
               'port': '主机发布端口', 'public-url': '同事访问的 HTTP/HTTPS 来源', 'media-dir': '已挂载的媒体根目录',
               'media-probe': '可选，媒体根目录内的已知非空文件（相对路径）', 'model-file': '外置 .litertlm 权重',
               'data-dir': '独立的持久数据目录', 'uid': '容器非 root UID', 'gid': '容器非 root GID',
-              'admin-name': '首位管理员名称', 'member-name': '首位普通成员名称'}
+              'admin-name': '首位管理员用户名', 'member-name': '兼容旧部署，额外创建指定名称的令牌成员并保存管理员恢复令牌'}
     for flag, label in fields.items():
         parser.add_argument('--' + flag, help=label)
     args = parser.parse_args(argv)
+    if args.admin_password_stdin:
+        if sys.stdin.isatty():
+            raise ValueError('--admin-password-stdin 需要从私有文件或管道重定向标准输入。交互终端可直接按提示隐藏输入。')
+        args.non_interactive = True  # Reserve all of stdin for the password.
 
     def ask(flag, validate=value, default=None):
         argument = getattr(args, flag.replace('-', '_'))
@@ -156,14 +186,9 @@ def collect(argv=None):
     args.data = ask('data-dir', lambda s: host_path(s, 'data'), args.output.with_name(args.output.name + '-data'))
     args.uid = ask('uid', lambda s: numeric(s, 4294967294), os.geteuid() or 10001)
     args.gid = ask('gid', lambda s: numeric(s, 4294967294), os.getegid() or 10001)
-    args.admin_name = ask('admin-name', default='admin')
-
-    def member(s):
-        if s == args.admin_name:
-            raise ValueError('普通成员和管理员须使用不同名称。')
-        return value(s)
-
-    args.member_name = ask('member-name', member, 'member' if args.admin_name != 'member' else 'reader')
+    args.admin_name = ask('admin-name', username, default='admin')
+    if args.member_name is not None and value(args.member_name) == args.admin_name:
+        raise ValueError('普通成员和管理员须使用不同名称。')
     for first, second in ((args.output, args.data), (args.output, args.media), (args.data, args.media),
                           (args.output, args.model), (args.data, args.model)):
         if first == second or first in second.parents or second in first.parents:
@@ -171,12 +196,49 @@ def collect(argv=None):
     return args
 
 
+def initial_password(args):
+    def checked(password):
+        try:
+            if len(password) >= 8 and len(password.encode('utf-8')) <= 1024:
+                return password
+        except UnicodeEncodeError:
+            pass
+        raise ValueError('密码至少需要 8 个字符，UTF-8 编码不能超过 1024 字节。')
+
+    if args.admin_password_stdin:
+        return checked(sys.stdin.readline(1026).rstrip('\r\n'))
+    if not args.non_interactive and sys.stdin.isatty():
+        try:
+            with warnings.catch_warnings():
+                # getpass normally falls back to echoed input on unsupported terminals.
+                warnings.simplefilter('error', getpass.GetPassWarning)
+                while True:
+                    password = getpass.getpass('管理员初始密码（至少 8 个字符，回车自动生成）：')
+                    if not password:
+                        break
+                    try:
+                        checked(password)
+                    except ValueError as exc:
+                        print(exc, file=sys.stderr)
+                        continue
+                    if password == getpass.getpass('再次输入管理员初始密码：'):
+                        return password
+                    print('两次输入的密码不同，请重新输入。', file=sys.stderr)
+        except getpass.GetPassWarning:
+            print('终端无法隐藏输入，已自动生成初始密码。', file=sys.stderr)
+    return secrets.token_urlsafe(18)
+
+
 def docker(*args, stdin=None):
-    proc = subprocess.run(['docker', *args], input=stdin or '', text=True, capture_output=True)
+    stream = subprocess.DEVNULL if stdin is not None else subprocess.PIPE
+    proc = subprocess.run(['docker', *args], input=stdin or '', text=True, stdout=stream, stderr=stream)
     if proc.returncode:
+        if stdin is not None:
+            # Discard the seed process's output, even on failure.
+            raise ValueError('创建首位账号失败。请核对镜像包含 cueback.accounts.hash_password，并检查暂存目录的挂载权限。')
         detail = (proc.stderr.strip() or proc.stdout.strip() or f'退出码 {proc.returncode}').splitlines()
         raise ValueError('Docker 操作失败。' + '\n'.join(detail[-8:]))
-    return proc.stdout.strip()
+    return (proc.stdout or '').strip()
 
 
 def check_host(args):
@@ -227,6 +289,30 @@ def write_file(path, text, mode=0o600):
         stream.write(text)
 
 
+def add_legacy_token(user, login):
+    token = secrets.token_urlsafe(32)
+    user['token_sha256'] = hashlib.sha256(token.encode()).hexdigest()
+    login['token'] = token
+
+
+def seed_accounts(args, logins):
+    url = args.public_url + '/'
+    password = initial_password(args)
+    admin = {'name': args.admin_name, 'libraries': ['*'], 'manage': True}
+    login = {'url': url, 'name': args.admin_name, 'password': password}
+    if args.admin_recovery_token or args.member_name is not None:
+        add_legacy_token(admin, login)
+    write_file(logins / 'admin.json', json.dumps(login, indent=2, ensure_ascii=False) + '\n')
+    users = [admin]
+    if args.member_name is not None:
+        member = {'name': args.member_name, 'libraries': [], 'manage': False, 'workspace_grants': True}
+        login = {'url': url, 'name': args.member_name}
+        add_legacy_token(member, login)
+        write_file(logins / 'member.json', json.dumps(login, indent=2, ensure_ascii=False) + '\n')
+        users.append(member)
+    return {'team': {'roots': ['/media'], 'users': users}, 'admin_password': password}
+
+
 def mount(path, target):
     # Docker's --mount uses CSV quoting, including for paths containing commas.
     stream = io.StringIO()
@@ -274,20 +360,10 @@ def setup(args):
         logins.mkdir(mode=0o700)
         if any(stat.S_IMODE(directory.stat().st_mode) != 0o700 for directory in (staging, work, logins)):
             raise ValueError('请选择支持 0700 私有目录的部署文件系统。')
-        users = []
-        for role, name in (('admin', args.admin_name), ('member', args.member_name)):
-            token = secrets.token_urlsafe(32)
-            login = {'url': args.public_url + '/', 'name': name, 'token': token}
-            write_file(logins / (role + '.json'), json.dumps(login, indent=2, ensure_ascii=False) + '\n')
-            user = {'name': name, 'token_sha256': hashlib.sha256(token.encode()).hexdigest(),
-                    'libraries': ['*'] if role == 'admin' else [], 'manage': role == 'admin'}
-            if role == 'member':
-                user['workspace_grants'] = True
-            users.append(user)
 
         values = dict(project=project, image=args.image, identity=identity, media=str(args.media),
                       model=str(args.model), data=str(args.data), port=str(args.port), bind_ip=args.bind_ip,
-                      public_url=args.public_url, media_probe=args.probe)
+                      public_url=args.public_url, media_probe=args.probe, preflight_runner=PREFLIGHT_RUNNER)
         # JSON double-quoted strings are YAML scalars. Escape Compose's own interpolation too.
         rendered = template.substitute({k: json.dumps(v, ensure_ascii=False).replace('$', '$$') for k, v in values.items()})
         compose_file = work / 'compose.yaml'
@@ -304,12 +380,12 @@ def setup(args):
             seed_mounts += ['--mount', mount(transfer, '/run/cueback-seed')]
             stack.callback(remove_empty_if_present, transfer / 'storage')
 
-        # Only hashes enter the container. The image user creates its own readable config
-        # and private data directory using the daemon's actual host UID/GID mappings.
-        docker('run', '--rm', '-i', '--pull=never', '--network=none', '--read-only', '--cap-drop=ALL',
-               '--security-opt=no-new-privileges', '--user', identity, *seed_mounts, '--entrypoint', 'python',
-               args.image, '-B', '/etc/cueback/lan_preflight.py', 'seed',
-               stdin=json.dumps({'roots': ['/media'], 'users': users}))
+        # Keep the image working directory on sys.path so seed can import cueback.accounts.
+        # Only stdin carries the password. The seed never mounts the host login files.
+        docker('run', '--rm', '-i', '--pull=never', '--network=none', '--log-driver=none', '--read-only',
+               '--cap-drop=ALL', '--security-opt=no-new-privileges', '--user', identity, *seed_mounts,
+               '--entrypoint', 'python', args.image, '-B', '-c', PREFLIGHT_RUNNER, 'seed',
+               stdin=json.dumps(seed_accounts(args, logins)))
         mapped = (auth / 'team.json').stat()
         for directory in (auth, transfer):
             if directory is None:
@@ -341,7 +417,9 @@ def setup(args):
     print(result)
     print(f'实例 {project}\n启动：cd {shlex.quote(str(args.output))} && docker compose up -d --wait')
     print(f'团队浏览器网址：{args.public_url}/')
-    print(f'管理员和普通成员的独立登录文件分别为 {args.output}/credentials/admin.json 和 {args.output}/credentials/member.json')
+    print(f'管理员的用户名和初始密码已保存到 {args.output}/credentials/admin.json（0600）。登录网页后可创建成员账号。')
+    if args.member_name is not None:
+        print(f'兼容成员的登录文件已保存到 {args.output}/credentials/member.json（0600）。')
 
 
 def main():

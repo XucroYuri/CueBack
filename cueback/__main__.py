@@ -71,7 +71,8 @@ def serve(args):
                 stack.callback(signal.signal, sig, previous)
         app = Application(args.data_dir.expanduser().resolve(), args.team_config,
                           model_path=model_path or None, separate_query_model=separate_query_model,
-                          vector_index=args.vector_index == 'usearch')
+                          vector_index=args.vector_index == 'usearch',
+                          scan_interval=args.scan_interval if args.scan_interval is not None else (900 if args.team_config else 0))
         stack.callback(app.close)
         if stopping:
             return
@@ -103,6 +104,8 @@ def main():
                      help='额外加载同权重的独立查询模型，允许建库和查询并行。默认共享一个模型。')
     cmd.add_argument('--vector-index', choices=('exact', 'usearch'), default='exact',
                      help='语义候选检索方式，默认精确搜索。USearch 可选，失败时回退。')
+    cmd.add_argument('--scan-interval', type=int, metavar='SECONDS',
+                     help='自动检查已登记片库的间隔，团队默认 900 秒，个人默认关闭。0 为关闭。')
     cmd.add_argument('--team-config', type=Path)
     cmd.add_argument('--public-url', help='对外访问的 HTTPS 或局域网 HTTP 地址')
     cmd.add_argument('--cert', type=Path)

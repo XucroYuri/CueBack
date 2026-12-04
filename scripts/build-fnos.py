@@ -69,16 +69,22 @@ def build_media(cache, output, image, jobs, offline):
         raise RuntimeError('Built FFmpeg must provide the libx264 encoder.')
 
 
-def package(stage, cache, media):
-    shutil.copytree(DEPLOY / 'package', stage, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
-    app = stage / 'app'
+def stage_sources(stage):
+    ignore = shutil.ignore_patterns('__pycache__', '*.pyc')
+    shutil.copytree(DEPLOY / 'package', stage, ignore=ignore)
     for command in (stage / 'cmd').iterdir():
         command.chmod(0o755)
+    app = stage / 'app'
+    shutil.copytree(ROOT / 'cueback', app / 'cueback', ignore=ignore)
+    return app
+
+
+def package(stage, cache, media):
+    app = stage_sources(stage)
     icons = ROOT / 'desktop' / 'src-tauri' / 'icons'
     shutil.copyfile(DEPLOY / 'ICON.PNG', stage / 'ICON.PNG')
     shutil.copyfile(icons / '128x128@2x.png', stage / 'ICON_256.PNG')
 
-    shutil.copytree(ROOT / 'cueback', app / 'cueback', ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
     subprocess.run(['tar', '-xf', cache / 'python-3.12.15.tar.gz', '-C', app], check=True)
     bundle = app / 'python'
     site = bundle / 'lib' / 'python3.12' / 'site-packages'

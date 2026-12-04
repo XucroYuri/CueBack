@@ -8,7 +8,7 @@
       },
       {
         "type": "tips",
-        "helpText": "已有部署可编辑应用配置目录中的 server.json 和 team.json，再提交本页检查。服务参数需停止再启动，团队权限按请求读取。"
+        "helpText": "管理员登录 CueBack 工作台即可创建成员并分配片库。部署配置位于应用配置目录的 server.json 和 team.json。更改服务参数后请检查配置，停止再启动。"
       },
       {
         "type": "switch",

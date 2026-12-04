@@ -1,0 +1,48 @@
+name: 团队试用反馈
+description: 报告在网页、Agent、建库或部署中遇到的具体问题
+title: "[试用] "
+body:
+  - type: markdown
+    attributes:
+      value: 请不要提交令牌、密码、密钥、私有片名、字幕、原片路径或真实媒体。优先用脱敏截图和最小测试样片复现。
+  - type: dropdown
+    id: area
+    attributes:
+      label: 出现在哪个环节？
+      options:
+        - 成员登录和权限
+        - 网页浏览、搜索和播放
+        - Agent、CLI 或 Skill
+        - 首次部署或升级
+        - 建库、更新和扫描
+        - 性能和并发
+        - 检索质量
+        - 其他
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: CueBack 版本或提交号
+      description: 在部署说明或维护者提供的版本记录中查找。
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 服务端及客户端环境
+      description: 包括飞牛或 Docker、客户端系统、浏览器或 Agent 名称；不要填写私网 IP 和私有路径。
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 怎样重现？
+      description: 按发生顺序写操作、实际结果和期望结果。
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 可公开的验证信息
+      description: 性能问题可写并发数、素材总时长和等待时间；查询问题可提供不含隐私的描述和片段时间。

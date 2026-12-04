@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the actual extracted .fpk as an unprivileged account in offline Debian 12."""
+"""Test the fnOS package or current source with its bundled runtime in offline Debian 12."""
 
 import argparse
 import fcntl
@@ -9,6 +9,8 @@ import json
 import math
 import os
 from pathlib import Path
+import runpy
+import secrets
 import socket
 import ssl
 import struct
@@ -67,9 +69,25 @@ def container_check():
     data.mkdir()
     log = work / 'lifecycle.log'
     authorized = f'{media}:/models:/fixtures:{data}'
-    env = dict(os.environ, TRIM_APPDEST='/package/target', TRIM_UID=str(os.getuid()),
-               TRIM_TEMP_LOGFILE=str(log), TRIM_DATA_ACCESSIBLE_PATHS=authorized,
-               CUEBACK_MODEL='/incorrect-inherited-weight.litertlm')
+    env = dict(os.environ, TRIM_UID=str(os.getuid()), TRIM_TEMP_LOGFILE=str(log),
+               TRIM_DATA_ACCESSIBLE_PATHS=authorized, CUEBACK_MODEL='/incorrect-inherited-weight.litertlm')
+    sys.path.insert(0, env['TRIM_APPDEST'])
+    from cueback.accounts import valid_password_hash, verify_password
+
+    token = secrets.token_urlsafe(32)
+    digest = sha256(token.encode()).hexdigest()
+    admin = {'wizard_admin_sha256': digest.upper()}
+    username = '片库管理员 🧰'
+    marker = secrets.token_urlsafe(18)
+    password = f' 归档☁ :$() {marker} '
+    member_password = secrets.token_urlsafe(18)
+    mismatch = secrets.token_urlsafe(18)
+    protected = tuple(value.encode() for value in (token, marker, member_password, mismatch))
+    credentials = {'wizard_admin_username': username, 'wizard_admin_password': password,
+                   'wizard_admin_password_confirm': password}
+
+    def assert_private(content):
+        assert not any(secret in content for secret in protected), 'Plaintext credential found'
 
     def app_dirs(name):
         etc, var = [work / name / folder for folder in ('etc', 'var')]
@@ -81,6 +99,9 @@ def container_check():
     def run(script, *args, status=0, message=None, **variables):
         outcome = subprocess.run([f'/package/cmd/{script}', *args], env=env | variables, capture_output=True,
                                  text=True, timeout=75)
+        output = (outcome.stdout + outcome.stderr).encode() + (log.read_bytes() if log.exists() else b'')
+        assert_private(output)
+        assert digest.encode() not in output.lower(), 'Credential digest found in lifecycle output'
         assert outcome.returncode == status, (script, args, outcome.stderr, outcome.returncode)
         if message:
             assert message in outcome.stderr and message in log.read_text(), (message, outcome.stderr)
@@ -91,24 +112,41 @@ def container_check():
         candidate.write_text(json.dumps(value), encoding='utf-8')
         candidate.replace(path)
 
-    token = json.loads(run('main', 'team-token'))
-    admin = {'wizard_admin_sha256': token['token_sha256'].upper()}
-    assert token['token_sha256'] == sha256(token['token'].encode()).hexdigest()
-    etc, var = app_dirs('legacy')
+    def password_config(path, *, both=False):
+        assert path.stat().st_mode & 0o777 == 0o600
+        content = path.read_bytes()
+        assert_private(content)
+        row, = json.loads(content)['users']
+        encoded = row.pop('password_hash')
+        assert valid_password_hash(encoded) and encoded.startswith('scrypt$')
+        assert verify_password(password, encoded)
+        expected = {'name': username, 'libraries': ['*'], 'manage': True}
+        if both:
+            expected['token_sha256'] = digest
+        assert row == expected
+        return encoded
+
+    etc, var = app_dirs('password')
     # install_init runs before the bundled interpreter is available.
-    run('install_init', status=1, message='token_sha256', TRIM_APPDEST='')
-    run('install_init', TRIM_APPDEST='', **admin)
-    run('install_callback', **admin)
-    run('install_callback', wizard_host='203.0.113.7', wizard_admin_sha256='f' * 64)
-    server, team_path = etc / 'server.json', etc / 'team.json'
-    original = {path: path.read_bytes() for path in (server, team_path)}
-    config = json.loads(original[server])
-    team = json.loads(original[team_path])
-    assert config['host'] == '127.0.0.1' and config['port'] == 8312
-    assert team['roots'] == [] and team['users'][0]['token_sha256'] == token['token_sha256']
-    assert token['token'] not in team_path.read_text()
-    assert all(path.stat().st_mode & 0o777 == 0o600 for path in original)
-    run('main', 'status', status=3)
+    run('install_init', status=1, message='管理员密码', TRIM_APPDEST='')
+    run('install_init', status=1, message='确认密码', TRIM_APPDEST='',
+        wizard_admin_password=password, **admin)
+    run('install_init', status=1, message='64 位十六进制', TRIM_APPDEST='', wizard_admin_sha256='invalid')
+    run('install_init', TRIM_APPDEST='', **credentials)
+    for fields, message in (
+        ({'wizard_admin_password_confirm': ''}, '确认密码'),
+        ({'wizard_admin_password_confirm': mismatch}, '不一致'),
+        ({'wizard_admin_username': ' ' + username}, '名称须为'),
+        ({'wizard_admin_username': '甲' * 65}, '名称须为'),
+        ({'wizard_admin_password': 'short', 'wizard_admin_password_confirm': 'short'}, '密码至少'),
+        ({'wizard_admin_password': marker + '归' * 342,
+          'wizard_admin_password_confirm': marker + '归' * 342}, '1024 字节'),
+    ):
+        run('install_callback', status=1, message=message, **(admin | credentials | fields))
+        assert not list(etc.iterdir())
+    output = run('install_callback', **credentials)
+    assert output.strip() == '服务启动后的入口为 http://127.0.0.1:8312'
+    installed_password = password_config(etc / 'team.json')
 
     port = 8312
     connect_host = '127.0.0.1'
@@ -116,7 +154,7 @@ def container_check():
     tls = None
 
     def request(path, body=None, *, status=200, authenticate=True, headers=None):
-        opts = {'Authorization': f'Bearer {token["token"]}'} if authenticate else {}
+        opts = {'Authorization': f'Bearer {token}'} if authenticate else {}
         payload = None
         if body is not None:
             payload = json.dumps(body).encode()
@@ -126,6 +164,8 @@ def container_check():
             conn.request('GET' if body is None else 'POST', path, payload, opts | (headers or {}))
             response = conn.getresponse()
             result = response.read()
+            assert_private(result)
+            assert_private(response.headers.as_bytes())
             if response.headers.get_content_type() == 'application/json':
                 result = json.loads(result)
             assert response.status == status, (path, response.status)
@@ -142,7 +182,43 @@ def container_check():
             time.sleep(0.2)
         raise TimeoutError(check.__name__)
 
+    def login(body, *, status=200, headers=None):
+        response, _ = request('/api/session', body, status=status, authenticate=False, headers=headers)
+        cookie = response.get('Set-Cookie', '')
+        return cookie, {'Cookie': cookie.split(';', 1)[0]}
+
+    login_fields = {'name': username, 'password': password}
+    accounts_url = '/api/team/accounts'
     try:
+        run('main', 'start', **credentials)
+        pid, *_ = json.loads((var / 'control/service.json').read_bytes())
+        assert_private(Path(f'/proc/{pid}/environ').read_bytes())
+        login(login_fields | {'password': password.strip()}, status=401)
+        login(login_fields | {'name': 'wrong account'}, status=401)
+        cookie, session = login(login_fields)
+        assert 'HttpOnly' in cookie and 'SameSite=Strict' in cookie
+        assert request('/api/capabilities', authenticate=False, headers=session)[1]['can_manage']
+        request('/api/capabilities', status=401)
+        password_files = {path: path.read_bytes() for path in (etc / 'team.json', etc / 'server.json')}
+        run('upgrade_init')
+        run('upgrade_callback', **(admin | credentials | {'wizard_admin_password': mismatch}))
+        assert all(path.read_bytes() == contents for path, contents in password_files.items())
+        run('main', 'start')
+        login(login_fields)
+        run('main', 'stop')
+
+        etc, var = app_dirs('legacy')
+        run('install_init', TRIM_APPDEST='', **admin)
+        run('install_callback', **admin)
+        run('install_callback', wizard_host='203.0.113.7', **(credentials | {'wizard_admin_sha256': 'f' * 64}))
+        server, team_path = etc / 'server.json', etc / 'team.json'
+        original = {path: path.read_bytes() for path in (server, team_path)}
+        config = json.loads(original[server])
+        team = json.loads(original[team_path])
+        assert config['host'] == '127.0.0.1' and config['port'] == 8312
+        assert team == {'roots': [], 'users': [{'name': 'admin', 'token_sha256': digest, 'libraries': ['*'], 'manage': True}]}
+        assert all(path.stat().st_mode & 0o777 == 0o600 for path in original)
+        run('main', 'status', status=3)
         run('main', 'start')
         run('main', 'start')
         run('main', 'status')
@@ -166,7 +242,7 @@ def container_check():
         partial, _ = app_dirs('restore-server')
         server_bytes = b'\n' + original[server]
         (partial / 'server.json').write_bytes(server_bytes)
-        run('install_callback', status=1, message='token_sha256')
+        run('install_callback', status=1, message='管理员密码')
         assert (partial / 'server.json').read_bytes() == server_bytes and not (partial / 'team.json').exists()
         run('install_callback', wizard_media_root=media, **admin)
         assert json.loads((partial / 'team.json').read_bytes()) == team
@@ -177,7 +253,7 @@ def container_check():
         write(server, config | {'host': '0.0.0.0', 'public_url': 'http://127.0.0.1:8312', 'allow_insecure_lan': True})
         run('config_callback')
         run('main', 'start')
-        cookie = request('/api/session', {'token': token['token']}, authenticate=False)[0]['Set-Cookie']
+        cookie, _ = login({'token': token})
         assert 'HttpOnly' in cookie and 'Secure' not in cookie
         run('main', 'stop')
 
@@ -191,8 +267,7 @@ def container_check():
         # Test the backend contract used by an HTTPS reverse proxy.
         request('/', headers={'Host': f'{external_host}:{port}'})
         request('/', status=403, headers={'Host': 'other.test'})
-        cookie = request('/api/session', {'token': token['token']}, authenticate=False,
-                         headers={'Host': f'{external_host}:{port}'})[0]['Set-Cookie']
+        cookie, _ = login({'token': token}, headers={'Host': f'{external_host}:{port}'})
         assert 'Secure' in cookie
         run('main', 'stop')
 
@@ -205,14 +280,14 @@ def container_check():
                 port = pick.getsockname()[1]
             public_url = f'http://[{connect_host}]:{port}' if family == socket.AF_INET6 else f'http://{connect_host}:{port}'
             assert public_url in run('install_callback', wizard_network_mode='lan', wizard_host=connect_host,
-                                     wizard_port=str(port), wizard_media_root=media, **admin)
+                                     wizard_port=str(port), wizard_media_root=media, **credentials)
             assert public_url in run('main', 'entrypoint')
             assert json.loads((etc / 'server.json').read_text())['allow_insecure_lan'] is True
             assert json.loads((etc / 'team.json').read_text())['roots'] == [media]
             run('main', 'start')
-            request('/api/capabilities')
-            cookie = request('/api/session', {'token': token['token']}, authenticate=False)[0]['Set-Cookie']
+            cookie, session = login(login_fields)
             assert 'Secure' not in cookie
+            assert request('/api/capabilities', authenticate=False, headers=session)[1]['can_manage']
             loopback = '::1' if family == socket.AF_INET6 else '127.0.0.1'
             with socket.socket(family) as other:
                 assert other.connect_ex((loopback, port)) != 0
@@ -220,10 +295,10 @@ def container_check():
 
         etc, var = app_dirs('new-deployment')
         server, team_path = etc / 'server.json', etc / 'team.json'
+
         def rejected(message, **fields):
-            run('install_callback', status=1, message=message, **(admin | fields))
+            run('install_callback', status=1, message=message, **(credentials | fields))
             assert not list(etc.iterdir()) and not (var / 'data').exists()
-            assert token['token'] not in log.read_text() and token['token_sha256'] not in log.read_text().lower()
 
         for address in ('0.0.0.0', '::', '203.0.113.7', '224.0.0.1', '::ffff:8.8.8.8', '127.0.0.1'):
             rejected('可信内网 HTTP 需要', wizard_network_mode='lan', wizard_host=address)
@@ -262,7 +337,7 @@ def container_check():
             port = pick.getsockname()[1]
         public_url = f'https://127.0.0.1:{port}'
         tls = ssl.create_default_context(cafile='/fixtures/cert.pem')
-        fields = dict(admin, wizard_network_mode='https', wizard_host='0.0.0.0', wizard_port=str(port),
+        fields = dict(admin | credentials, wizard_network_mode='https', wizard_host='0.0.0.0', wizard_port=str(port),
                       wizard_public_url=public_url, wizard_tls_cert='/fixtures/cert.pem',
                       wizard_tls_key='/fixtures/key.pem', wizard_data_dir=str(data), wizard_media_root=media,
                       wizard_model=str(model) if model.is_file() else '')
@@ -275,9 +350,15 @@ def container_check():
         assert not server.exists() and not team_path.exists()
         staged = etc / '.first-install'
         assert staged.stat().st_mode & 0o777 == 0o700
-        assert (staged / 'team.json').stat().st_mode & 0o777 == 0o600
+        deferred_password = password_config(staged / 'team.json', both=True)
+        assert deferred_password != installed_password
+        assert set(path.name for path in staged.iterdir()) == {'team.json', 'server.json', 'deferred'}
+        for path in staged.iterdir():
+            assert_private(path.read_bytes())
         assert public_url in run('main', 'entrypoint')
-        run('install_callback', wizard_model='/incorrect.litertlm')
+        run('install_init', TRIM_APPDEST='')
+        run('install_callback', wizard_model='/incorrect.litertlm', **(credentials | {'wizard_admin_password': mismatch}))
+        assert password_config(staged / 'team.json', both=True) == deferred_password
         run('config_callback', status=1, message='未获授权')
         run('main', 'start', status=1, message='未获授权')
         run('main', 'status', status=3)
@@ -295,6 +376,7 @@ def container_check():
         assert not staged.exists() and not list(data.iterdir())
         direct = json.loads(server.read_text())
         team = json.loads(team_path.read_text())
+        assert password_config(team_path, both=True) == deferred_password
         assert direct['model'] == fields['wizard_model'] and direct['data_dir'] == str(data)
         assert direct['port'] == port and direct['allow_insecure_lan'] is False and team['roots'] == [media]
         with socket.socket() as busy:
@@ -304,16 +386,17 @@ def container_check():
             run('main', 'status', status=3)
             assert not list(data.iterdir())
         assert public_url in run('main', 'start')
-        request('/api/session', {'token': token['token']}, status=403, authenticate=False,
-                headers={'Origin': 'https://other.test'})
-        cookie = request('/api/session', {'token': token['token']}, authenticate=False)[0]['Set-Cookie']
+        login(login_fields, status=403, headers={'Origin': 'https://other.test'})
+        cookie, session = login(login_fields)
         assert 'Secure' in cookie and 'SameSite=Strict' in cookie
-        session = {'Cookie': cookie.split(';', 1)[0]}
+        _, legacy_session = login({'token': token})
+        assert request('/api/account', authenticate=False, headers=legacy_session)[1]['account']['name'] == username
         caps = request('/api/capabilities', authenticate=False, headers=session)[1]
         assert caps['mode'] == 'team' and caps['can_manage'] and caps['model_enabled'] == model.is_file()
         assert bool(caps['model_fingerprint']) == model.is_file()
         assert b'CueBack' in request('/', authenticate=False)[1]
         assert request('/app.js', authenticate=False)[1]
+        assert accounts_url.encode() in request('/accounts.js', authenticate=False)[1]
         request('/api/libraries', {'path': '/fixtures'}, status=403)
         library_id = request('/api/libraries', {'path': media}, status=201)[1]['library']['id']
 
@@ -346,18 +429,32 @@ def container_check():
         _, stream = request(clip['continue_url'])
         assert b'moof' in stream
 
-        restricted = json.loads(run('main', 'team-token'))
-        restricted_row = {'name': 'reader', 'token_sha256': restricted['token_sha256'], 'libraries': [], 'manage': False}
+        member_credentials = {'name': '剪辑成员', 'password': member_password}
+        config_before = team_path.read_bytes()
+        created = request(accounts_url, member_credentials, authenticate=False, headers=session, status=201)[1]
+        assert created['account']['name'] == member_credentials['name'] and created['account']['has_password']
+        assert request(accounts_url, authenticate=False, headers=session)[1]['accounts']
+        assert team_path.read_bytes() == config_before
+        _, member_session = login(member_credentials)
+        assert request('/api/libraries', authenticate=False, headers=member_session)[1]['libraries'] == []
+        request(accounts_url, authenticate=False, headers=member_session, status=403)
+
+        reader_token = secrets.token_urlsafe(32)
+        protected += (reader_token.encode(),)
+        restricted_row = {'name': 'reader', 'token_sha256': sha256(reader_token.encode()).hexdigest(),
+                          'libraries': [], 'manage': False}
         write(team_path, team | {'users': team['users'] + [restricted_row]})
-        reader = {'Authorization': f'Bearer {restricted["token"]}'}
+        reader = {'Authorization': f'Bearer {reader_token}'}
         assert request('/api/libraries', headers=reader)[1]['libraries'] == []
         request(clip['source_url'], status=404, headers=reader)
         restricted_row['workspace_grants'] = True
         write(team_path, team | {'users': team['users'] + [restricted_row]})
         members_url = f'/api/libraries/{library_id}/members'
-        before = request(members_url)[1]
-        request(members_url, {'revision': before['revision'], 'granted': ['reader']})
+        before = request(members_url, authenticate=False, headers=session)[1]
+        request(members_url, {'revision': before['revision'], 'granted': ['reader', member_credentials['name']]},
+                authenticate=False, headers=session)
         assert request('/api/libraries', headers=reader)[1]['libraries'][0]['id'] == library_id
+        assert request('/api/libraries', authenticate=False, headers=member_session)[1]['libraries'][0]['id'] == library_id
 
         run('main', 'stop')
         run('main', 'status', status=3)
@@ -375,18 +472,26 @@ def container_check():
             restart_results = request('/api/search', {'query': query, 'library_ids': [library_id]})[1]['results']
             assert restart_results[0]['id'] == result['id']
         assert request('/api/libraries', headers=reader)[1]['libraries'][0]['id'] == library_id
+        _, member_session = login(member_credentials)
+        assert request('/api/libraries', authenticate=False, headers=member_session)[1]['libraries'][0]['id'] == library_id
         current = request(members_url)[1]
         request(members_url, {'revision': current['revision'], 'granted': []})
         request(clip['source_url'], status=404, headers=reader)
+        request(clip['source_url'], status=404, authenticate=False, headers=member_session)
         restricted_row['libraries'] = [library_id]
         write(team_path, team | {'users': team['users'] + [restricted_row]})
         assert request('/api/libraries', headers=reader)[1]['libraries'][0]['id'] == library_id
         write(team_path, team)
         request('/api/capabilities', status=401, headers=reader)
+        run('main', 'stop')
+        for path in work.rglob('*'):
+            if path.is_file():
+                assert_private(path.read_bytes())
         print(json.dumps({'uid': os.getuid(), 'python': sys.version.split()[0], 'litert': version('litert-lm-api'),
                           'glibc': os.confstr('CS_GNU_LIBC_VERSION'), 'model_fingerprint': caps['model_fingerprint'],
                           'media_count': library['asset_count'], 'first_install': ['loopback', 'proxy', 'lan4', 'lan6', 'https'],
-                          'legacy_upgrade': True, 'partial_restore': True, 'deferred_grant': True,
+                          'password_install_and_upgrade': True, 'legacy_upgrade': True, 'partial_restore': True,
+                          'deferred_grant': True, 'web_member_creation': True, 'credentials_private': True,
                           'invalid_config_rollback': True, 'interrupted_publish_retry': True,
                           'search_top': result['title'], 'search_kind': result['kind'],
                           'preview_range': len(content), 'source_range': len(prefix),
@@ -394,7 +499,11 @@ def container_check():
     except BaseException:
         for path in (work / 'lifecycle.log', var / 'control/service.log'):
             if path.is_file():
-                print(f'{path}\n' + '\n'.join(path.read_text(errors='replace').splitlines()[-15:]), file=sys.stderr)
+                content = path.read_bytes()
+                for secret in (*protected, digest.encode(), digest.upper().encode()):
+                    content = content.replace(secret, b'[redacted]')
+                detail = '\n'.join(content.decode(errors='replace').splitlines()[-15:])
+                print(f'{path}\n{detail}', file=sys.stderr)
         raise
     finally:
         run('uninstall_init')
@@ -403,24 +512,42 @@ def container_check():
 
 def host_check(args):
     model = args.model.resolve(strict=True) if args.model else None
-    with TemporaryDirectory(prefix='smoke-', dir=ARTIFACTS) as folder:
+    archive = args.fpk.resolve(strict=True)
+    with TemporaryDirectory(prefix='cueback-fnos-smoke-') as folder:
         root = Path(folder)
         package, fixtures = root / 'package', root / 'fixtures'
-        package.mkdir()
         fixtures.mkdir()
-        subprocess.run(['tar', '-xf', args.fpk.resolve(strict=True), '-C', package], check=True)
-        (package / 'target').mkdir()
-        subprocess.run(['tar', '-xf', package / 'app.tgz', '-C', package / 'target'], check=True)
+        if args.source:
+            # Reuse the installed media tools and runtime while staging the same source as the builder.
+            stage_sources = runpy.run_path(str(ROOT / 'scripts' / 'build-fnos.py'))['stage_sources']
+            target = stage_sources(package)
+            subprocess.run(['tar', '-xf', archive, '-C', root, 'app.tgz'], check=True)
+            subprocess.run(['tar', '-xf', root / 'app.tgz', '-C', target, 'python'], check=True)
+        else:
+            package.mkdir()
+            subprocess.run(['tar', '-xf', archive, '-C', package], check=True)
+            target = package / 'target'
+            target.mkdir()
+            subprocess.run(['tar', '-xf', package / 'app.tgz', '-C', target], check=True)
         assert (package / 'cmd' / 'main').stat().st_mode & 0o111
-        assert not list((package / 'target').rglob('*.litertlm'))
+        assert not list(target.rglob('*.litertlm'))
         for name in ('install', 'config'):
             steps = json.loads((package / 'wizard' / name).read_bytes())
+            fields = {}
             for step in steps:
                 assert set(step) == {'stepTitle', 'items'}
                 for field in step['items']:
                     assert field['type'] in ('text', 'password', 'select', 'switch', 'tips')
                     if field['type'] != 'tips':
-                        assert field['field'].startswith('wizard_')
+                        key = field['field']
+                        assert key.startswith('wizard_') and key not in fields
+                        fields[key] = field
+            if name == 'install':
+                assert fields['wizard_admin_username']['type'] == 'text'
+                assert 'wizard_admin_sha256' not in fields
+                for key in ('wizard_admin_password', 'wizard_admin_password_confirm'):
+                    assert fields[key]['type'] == 'password' and 'initValue' not in fields[key]
+                    assert any(rule.get('required') is True for rule in fields[key]['rules'])
         media = fixtures / '团队 媒体'
         media.mkdir()
         (fixtures / 'linked-media').symlink_to(media.name, target_is_directory=True)
@@ -428,7 +555,7 @@ def host_check(args):
         (fixtures / 'invalid.litertlm').write_bytes(b'no LiteRT header')
         secret = fixtures / 'secret.litertlm'
         secret.touch(mode=0)
-        ffmpeg = package / 'target/python/bin/ffmpeg'
+        ffmpeg = target / 'python/bin/ffmpeg'
         image = root / 'frame.ppm'
         audio = root / 'tone.wav'
         for color, pixel, hz in [('red', b'\xff\x00\x00', 440), ('blue', b'\x00\x00\xff', 880)]:
@@ -447,13 +574,16 @@ def host_check(args):
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         uid, gid = os.getuid(), os.getgid()
         if uid == 0:
-            # Root-run CI needs only the scratch fixtures to be readable after setuid.
+            # Source files can be owner-readable only. Match the simulated package user in CI.
             uid = gid = 65534
-            os.chown(fixtures / 'key.pem', uid, gid)
-        python = '/package/target/python/bin/python3.12'
+            for tree in (package, fixtures):
+                for path in (tree, *tree.rglob('*')):
+                    os.chown(path, uid, gid, follow_symlinks=False)
+        appdest = f'/package/{target.name}'
+        python = f'{appdest}/python/bin/python3.12'
         base = ['docker', 'run', '--rm', '--pull', 'never', '--network', 'none', '--read-only',
-                '--volume', f'{package}:/package:ro']
-        rejected = subprocess.run(base + ['--env', 'TRIM_APPDEST=/package/target', '--entrypoint', '/package/cmd/main',
+                '--volume', f'{package}:/package:ro', '--env', f'TRIM_APPDEST={appdest}']
+        rejected = subprocess.run(base + ['--entrypoint', '/package/cmd/main',
                                           args.image, 'status'], capture_output=True, check=False)
         assert rejected.returncode == 1 and '专用用户'.encode() in rejected.stderr
         extras = ['--volume', f'{model}:/models/embeddinggemma-2.litertlm:ro'] if model else []
@@ -468,6 +598,7 @@ def host_check(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--fpk', type=Path, default=ARTIFACTS / 'cueback-team-x86_64.fpk')
+    parser.add_argument('--source', action='store_true', help='Stage current source and reuse the specified FPK runtime.')
     parser.add_argument('--model', type=Path)
     parser.add_argument('--image', default='debian:bookworm-slim')
     parser.add_argument('--inside', action='store_true', help=argparse.SUPPRESS)

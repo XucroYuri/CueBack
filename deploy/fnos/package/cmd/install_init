@@ -1,16 +1,26 @@
 #!/bin/sh
+set +x
 set -eu
 
-# A restored installation may already have its team configuration.
-if [ -n "${TRIM_PKGETC:-}" ] && { [ -e "$TRIM_PKGETC/team.json" ] || [ -L "$TRIM_PKGETC/team.json" ]; }; then
+# The package interpreter becomes available in install_callback. Skip the prompt
+# when the account was already restored or staged pending a directory grant.
+if [ -n "${TRIM_PKGETC:-}" ] && { [ -e "$TRIM_PKGETC/team.json" ] || [ -L "$TRIM_PKGETC/team.json" ] || [ -d "$TRIM_PKGETC/.first-install" ]; }; then
     exit 0
 fi
-value=${wizard_admin_sha256:-}
-case "$value" in
-    ''|*[!0123456789abcdefABCDEF]*) ;;
-    *) [ "${#value}" -ne 64 ] || exit 0 ;;
+
+# Use presence markers here. Only the package's Python validator needs the values.
+case "${wizard_admin_password:+p}${wizard_admin_password_confirm:+c}" in
+    pc) exit 0 ;;
+    p|c) message='请填写管理员密码和确认密码。' ;;
+    '')
+        value=${wizard_admin_sha256:-}
+        case "$value" in
+            ''|*[!0123456789abcdefABCDEF]*) ;;
+            *) [ "${#value}" -ne 64 ] || exit 0 ;;
+        esac
+        message='请填写管理员密码和确认密码。旧环境文件可使用 64 位十六进制的 wizard_admin_sha256 摘要。'
+        ;;
 esac
-message='请在安装向导中填写管理员 token_sha256（64 位十六进制）。'
 printf '%s\n' "$message" >&2
 if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
     printf '%s\n' "$message" > "$TRIM_TEMP_LOGFILE"

@@ -22,6 +22,7 @@ try:
 except ImportError:
     np = None
 
+import cueback.catalog as catalog_module
 import cueback.vector_index as vector_index
 from cueback.catalog import Catalog, _signature, _stat
 
@@ -94,8 +95,7 @@ def _backend():
     return vector_index._Backend(Index=FakeIndex, numpy=np, version="fake-usearch-1")
 
 
-@unittest.skipIf(np is None, "numpy is needed by the optional USearch backend")
-class VectorIndexTests(unittest.TestCase):
+class _TestCatalog(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -107,15 +107,16 @@ class VectorIndexTests(unittest.TestCase):
         self.cache = self.base / "cache"
         self.encoder = Encoder()
 
-    def add_asset(self, relpath="movie.mp4", content=b"video"):
-        path = self.root / relpath
+    def add_asset(self, relpath="movie.mp4", content=b"video", *, library=None):
+        root, library_id = library or (self.root, self.library_id)
+        path = root / relpath
         path.write_bytes(content)
         asset_id = "asset-" + relpath.replace("/", "-")
         with closing(sqlite3.connect(self.catalog._database)) as db, db:
             db.execute("PRAGMA foreign_keys=ON")
             db.execute(
                 "INSERT INTO assets VALUES (?,?,?,?,?,?,?,?)",
-                (asset_id, self.library_id, relpath, path.stem, "revision-1",
+                (asset_id, library_id, relpath, path.stem, "revision-1",
                  _signature(_stat(path)), "subtitle-1", 16000),
             )
         return asset_id
@@ -138,6 +139,9 @@ class VectorIndexTests(unittest.TestCase):
                 )
         return [f"{prefix}-{index}" for index in range(len(vectors))]
 
+
+@unittest.skipIf(np is None, "numpy is needed by the optional USearch backend")
+class VectorIndexTests(_TestCatalog):
     def test_missing_usearch_returns_exact_catalog_results(self):
         calls = []
 
@@ -449,6 +453,235 @@ with _file_lock(Path(sys.argv[1])):
             self.assertFalse(acquired.exists())
         self.assertEqual(child.wait(5), 0)
         self.assertTrue(acquired.exists())
+
+
+@unittest.skipIf(np is None, "numpy is needed by the optional USearch backend")
+class BackgroundCandidateTests(_TestCatalog):
+    def setUp(self):
+        super().setUp()
+        self.backend = patch.object(vector_index, "_load_backend", return_value=(_backend(), None))
+        self.backend.start()
+        self.addCleanup(self.backend.stop)
+        self.provider = vector_index.LiveCandidates(self.catalog._database, background=True)
+        self.drained = threading.Event()
+        drain = self.provider._drain
+
+        def signal_drain():
+            try:
+                drain()
+            finally:
+                self.drained.set()
+
+        worker = patch.object(self.provider, "_drain", side_effect=signal_drain)
+        worker.start()
+        self.addCleanup(worker.stop)
+        self.addCleanup(self.provider.close)
+
+    def ranked(self, *libraries):
+        with patch.object(catalog_module, "_ranked_rows", wraps=catalog_module._ranked_rows) as rank:
+            results = self.catalog.search("query", list(libraries or (self.library_id,)), 1, self.encoder,
+                                          candidate_index=self.provider)
+        candidates = [call.args[3:] for call in rank.call_args_list]
+        self.assertEqual(len(candidates), 1)
+        return [result["id"] for result in results], candidates[0]
+
+    def add_private_library(self):
+        root = self.base / "private"
+        root.mkdir()
+        library = self.catalog.add_library(str(root))["id"]
+        self.add_vectors(self.add_asset("private.mp4", library=(root, library)), [[1, 0, 0, 0]], prefix="private")
+        return library
+
+    def wait_drained(self):
+        self.assertTrue(self.drained.wait(5), "worker did not finish")
+        self.drained.clear()
+
+    def test_first_request_uses_exact_scope_and_queues_one_background_build(self):
+        self.add_vectors(self.add_asset(), [[1, 0, 0, 0], [0, 1, 0, 0]])
+        private = self.add_private_library()
+        entered, release = threading.Event(), threading.Event()
+        query_thread = threading.current_thread()
+        build = vector_index._build_live_index
+
+        def blocked_build(db, library, *args, **kwargs):
+            entered.set()
+            self.assertIsNot(threading.current_thread(), query_thread)
+            self.assertEqual(library, self.library_id)
+            with self.assertRaises(sqlite3.OperationalError):
+                db.execute("DELETE FROM main.models")
+            self.assertTrue(release.wait(5))
+            return build(db, library, *args, **kwargs)
+
+        with patch.object(vector_index, "_build_live_index", side_effect=blocked_build) as build_mock:
+            try:
+                self.assertEqual(self.ranked(), (["clip-0"], ()))
+                self.assertTrue(entered.wait(5))
+                for _ in range(3):
+                    self.assertEqual(self.ranked(), (["clip-0"], ()))
+                    self.provider.enqueue(self.library_id, FINGERPRINT)
+            finally:
+                release.set()
+            self.wait_drained()
+            self.assertEqual(build_mock.call_count, 1)
+        self.assertNotIn((private, FINGERPRINT), self.provider._indexes)
+        self.assertEqual(self.ranked(), (["clip-0"], ((1, 2),)))
+
+    def test_prewarm_replaces_a_build_from_a_stale_snapshot(self):
+        self.add_vectors(self.add_asset(), [[1, 0, 0, 0], [0, 1, 0, 0]])
+        entered, release = threading.Event(), threading.Event()
+        old_build = vector_index._build_live_index
+
+        def blocked_build(*args, **kwargs):
+            index = old_build(*args, **kwargs)
+            if not entered.is_set():
+                entered.set()
+                self.assertTrue(release.wait(5))
+            return index
+
+        with patch.object(vector_index, "_build_live_index", side_effect=blocked_build) as build_mock:
+            try:
+                self.provider.enqueue(self.library_id, FINGERPRINT)
+                self.assertTrue(entered.wait(5))
+                with closing(self.catalog._connect()) as old:
+                    old.execute("BEGIN")
+                    catalog_module._search_scope(old, [self.library_id])
+                    with closing(self.catalog._connect()) as writer, writer:
+                        writer.executemany("UPDATE vectors SET embedding=? WHERE clip_id=?", (
+                            (struct.pack("<4f", 0, 1, 0, 0), "clip-0"),
+                            (struct.pack("<4f", 1, 0, 0, 0), "clip-1"),
+                        ))
+                    self.assertIsNone(self.provider.window_ids(old, FINGERPRINT, self.encoder.query, 1))
+                    self.provider.enqueue(self.library_id, FINGERPRINT)
+                    self.assertEqual(self.ranked(), (["clip-1"], ()))
+            finally:
+                release.set()
+            self.wait_drained()
+            self.assertEqual(build_mock.call_count, 2)
+        self.assertEqual(self.ranked(), (["clip-1"], ((2, 1),)))
+
+    def test_native_memory_over_budget_falls_back_without_requeueing(self):
+        self.add_vectors(self.add_asset(), [[1, 0, 0, 0]] * (vector_index._LIVE_BATCH + 1))
+        with patch.object(FakeIndex, "memory_usage", vector_index._LIVE_MAX_BYTES + 1, create=True):
+            with patch.object(FakeIndex, "add", autospec=True, side_effect=FakeIndex.add) as add:
+                self.assertEqual(self.ranked(), (["clip-0"], ()))
+                self.wait_drained()
+                self.assertEqual(add.call_count, 1)
+            self.assertFalse(self.provider._indexes)
+            with patch.object(self.provider, "_build_job", wraps=self.provider._build_job) as build:
+                self.assertEqual(self.ranked(), (["clip-0"], ()))
+                self.provider.enqueue(self.library_id, FINGERPRINT)
+                self.assertFalse(self.provider._draining)
+                build.assert_not_called()
+        with closing(self.catalog._connect()) as db, db:
+            db.execute("UPDATE assets SET revision='revision-2'")
+        self.provider.enqueue(self.library_id, FINGERPRINT)
+        self.wait_drained()
+        hits, (keys,) = self.ranked()
+        self.assertEqual(hits, ["clip-0"])
+        self.assertEqual(keys, tuple(range(1, vector_index._LIVE_MIN_CANDIDATES + 1)))
+
+    def test_multi_library_budget_keeps_warm_graph_and_falls_back_for_entire_scope(self):
+        self.add_vectors(self.add_asset(), [[1, 0, 0, 0]])
+        private = self.add_private_library()
+        self.provider.enqueue(self.library_id, FINGERPRINT)
+        self.wait_drained()
+        with patch.object(vector_index, "_LIVE_MAX_BYTES", vector_index._LIVE_INDEX_OVERHEAD * 2):
+            self.assertEqual(self.ranked(self.library_id, private), (["clip-0"], ()))
+            self.wait_drained()
+            self.assertEqual(self.ranked(self.library_id, private), (["clip-0"], ()))
+            self.assertFalse(self.provider._draining)
+            self.assertEqual(self.ranked(), (["clip-0"], ((1,),)))
+            # The smaller scope fits once the other graph can be evicted.
+            self.provider.enqueue(private, FINGERPRINT)
+            self.wait_drained()
+            self.assertEqual(self.ranked(private), (["private-0"], ((2,),)))
+            self.assertNotIn((self.library_id, FINGERPRINT), self.provider._indexes)
+
+    def test_worker_failure_preserves_other_libraries_and_recovers_after_a_write(self):
+        self.add_vectors(self.add_asset(), [[1, 0, 0, 0]])
+        private = self.add_private_library()
+        with closing(self.catalog._connect()) as db, db:
+            db.execute("UPDATE vectors SET embedding=? WHERE clip_id='private-0'", (b"bad",))
+        self.provider.enqueue(private, FINGERPRINT)
+        self.provider.enqueue(self.library_id, FINGERPRINT)
+        self.wait_drained()
+        self.assertNotIn((private, FINGERPRINT), self.provider._indexes)
+        self.assertEqual(self.ranked(), (["clip-0"], ((1,),)))
+        with closing(self.catalog._connect()) as db, db:
+            db.execute("UPDATE vectors SET embedding=? WHERE clip_id='private-0'", (struct.pack("<4f", 1, 0, 0, 0),))
+        self.provider.enqueue(private, FINGERPRINT)
+        self.wait_drained()
+        with patch.object(FakeIndex, "search", return_value=FakeMatches([1], [0])):
+            self.assertEqual(self.ranked(private), (["private-0"], ()))
+        self.assertNotIn((private, FINGERPRINT), self.provider._indexes)
+        self.assertEqual(self.ranked(private), (["private-0"], ()))
+        self.assertFalse(self.provider._draining)
+
+    def test_missing_backend_loads_once_in_the_worker_and_leaves_queries_exact(self):
+        self.add_vectors(self.add_asset(), [[1, 0, 0, 0]])
+        threads = []
+
+        def unavailable():
+            threads.append(threading.current_thread())
+            return None, "not installed"
+
+        with patch.object(vector_index, "_load_backend", side_effect=unavailable) as load:
+            self.assertEqual(self.ranked(), (["clip-0"], ()))
+            self.wait_drained()
+            self.assertEqual(self.ranked(), (["clip-0"], ()))
+            self.provider.enqueue(self.library_id, FINGERPRINT)
+            self.assertFalse(self.provider._draining)
+            load.assert_called_once_with()
+        self.assertIsNot(threads[0], threading.current_thread())
+
+    def test_close_cancels_waiting_jobs_and_discards_an_active_build(self):
+        self.add_vectors(self.add_asset(), [[1, 0, 0, 0]])
+        private = self.add_private_library()
+        entered, release, closed = (threading.Event() for _ in range(3))
+        build = vector_index._build_live_index
+
+        def blocked_build(*args, **kwargs):
+            index = build(*args, **kwargs)
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return index
+
+        def close():
+            self.provider.close()
+            closed.set()
+
+        with patch.object(vector_index, "_build_live_index", side_effect=blocked_build) as build_mock:
+            try:
+                self.provider.enqueue(self.library_id, FINGERPRINT)
+                self.assertTrue(entered.wait(5))
+                observer = self.provider._observer
+                self.provider.enqueue(private, FINGERPRINT)
+                thread = threading.Thread(target=close, daemon=True)
+                thread.start()
+                self.addCleanup(thread.join, 5)
+                self.assertTrue(self.provider._closed.wait(5))
+                self.assertFalse(closed.is_set())
+                self.assertEqual(self.ranked(), (["clip-0"], ()))
+            finally:
+                release.set()
+            self.assertTrue(closed.wait(5))
+            self.assertEqual(build_mock.call_count, 1)
+        self.assertFalse(self.provider._indexes)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            observer.execute("SELECT 1")
+
+    @unittest.skipUnless(importlib.util.find_spec("usearch"), "requires native USearch")
+    def test_native_prewarm_serves_current_window_candidates(self):
+        self.backend.stop()
+        self.add_vectors(self.add_asset(), [[1, 0, 0, 0], [0, 1, 0, 0]] + [[-1, 0, 0, 0]] * 70)
+        private = self.add_private_library()
+        self.provider.enqueue(private, FINGERPRINT)
+        self.provider.enqueue(self.library_id, FINGERPRINT)
+        self.wait_drained()
+        hits, (keys,) = self.ranked()
+        self.assertEqual(hits, ["clip-0"])
+        self.assertEqual(len(keys), vector_index._LIVE_MIN_CANDIDATES)
+        self.assertLessEqual(set(keys), set(range(1, 73)))
 
 
 @unittest.skipUnless(

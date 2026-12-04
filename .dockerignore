@@ -3,7 +3,7 @@
 !Dockerfile
 !.dockerignore
 !cueback/*.py
-!cueback/web/style.css
-!cueback/web/index.html
-!cueback/web/app.js
+!cueback/web/*.css
+!cueback/web/*.html
+!cueback/web/*.js
 !deploy/docker/requirements.lock

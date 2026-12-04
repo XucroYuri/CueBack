@@ -16,12 +16,15 @@
   const scans = new Set();
   const accountChanges = typeof BroadcastChannel === 'function' ? new BroadcastChannel('cueback-session') : null;
   let currentView = '', session = 0, capabilityRequest = 0, libraryRequest = 0, queryRequest = null;
+  let browsePage = null;
   let memberEditor = null;
   let scanTimer, preparation, pendingPlay = null, emptyAction, retryFavorite;
   let focusOrigin, previewOrigin, focusScroll, previewResultsY = 0;
   let trimContext = null, trimOrigin = null, trimRequest = 0, trimSubmitting = false, trimController = null;
   let folderMode = 'path', folderPage, folderRequest, folderStack = [], rootOffsets = [], libraryOpening = 0;
   const player = { video: null, mode: 'clip', phase: 'idle', muted: false, error: '' };
+  const accountsUI = window.CueBackAccounts.init({ api, state, lockSession, reconnectAccount,
+    announceAccountChange: () => accountChanges?.postMessage('changed'), refreshCapabilities: loadCapabilities });
 
   function text(id, value) {
     const node = $(id);
@@ -83,9 +86,20 @@
     const parts = Array.isArray(clip.evidence) ? clip.evidence : [clip.evidence];
     return parts.map((item) => typeof item === 'string' ? item : item?.text || item?.description || item?.quote).filter(Boolean).join('；') || '未提供命中依据';
   }
-  const kinds = { subtitle: '字幕', subtitles: '字幕', dialogue: '台词', title: '片名', filename: '片名', visual: '画面', video: '画面', audio: '声音', speech: '语音', semantic: '语义', model: '模型', note: '笔记', metadata: '影片信息', window: '画面窗口', manual: '手动调整' };
+  const kinds = { subtitle: '字幕', subtitles: '字幕', dialogue: '台词', title: '片名', filename: '片名', visual: '画面', video: '画面', audio: '声音', speech: '语音', semantic: '语义候选', model: '模型', note: '笔记', metadata: '影片信息', window: '画面窗口', manual: '手动调整' };
   const libraryStates = { ready: '可检索', idle: '空闲', empty: '尚未入库', new: '待扫描', registered: '待扫描', unscanned: '待扫描', scanning: '扫描中', indexing: '索引中', queued: '已排队', pending: '等待处理', error: '扫描失败', failed: '扫描失败', missing: '目录缺失', offline: '离线' };
-  function libraryName(id) { return state.libraries.find((lib) => String(lib.id) === String(id))?.name || '片库'; }
+  function displayLibraryName(lib) {
+    const duplicates = state.libraries.filter((item) => item.name === lib.name);
+    if (duplicates.length < 2) return lib.name;
+    const id = String(lib.id);
+    let length = 6;
+    while (length < id.length && duplicates.some((item) => item !== lib && String(item.id).startsWith(id.slice(0, length)))) length++;
+    return `${lib.name} · ${id.slice(0, length)}`;
+  }
+  function libraryName(id) {
+    const lib = state.libraries.find((item) => String(item.id) === String(id));
+    return lib ? displayLibraryName(lib) : '片库';
+  }
   function working(lib) { return ['scanning', 'indexing', 'queued', 'pending'].includes(lib.status); }
   function sourceUrl(raw) {
     if (typeof raw !== 'string' || !raw.trim()) return '';
@@ -138,6 +152,7 @@
     closeTrimDialog();
     releaseVideo();
     pendingPlay = null;
+    browsePage = null;
     state.groups = [];
     state.clips = new Map();
     state.group = state.clip = null;
@@ -149,6 +164,7 @@
   }
   function lockSession() {
     if (state.locked) return;
+    accountsUI.resetSession();
     rememberView();
     state.locked = true;
     session++;
@@ -213,7 +229,7 @@
     }
   }
   async function connect() {
-    const ticket = session;
+    const ticket = session, initialRequest = queryRequest;
     state.stage = 'boot';
     state.problem = '';
     renderWorkspace();
@@ -221,7 +237,7 @@
       if (!await loadCapabilities()) return;
       renderWorkspace();
       await Promise.all([loadLibraries(), loadFavorites()]);
-      if (ticket !== session) return;
+      if (ticket !== session || queryRequest !== initialRequest) return;
       state.stage = 'idle';
       renderWorkspace();
       if (state.libraries.length) search(state.query);
@@ -236,6 +252,7 @@
   }
   function canManageMembers() { return state.caps?.mode === 'team' && state.caps.can_manage === true; }
   function renderLibraries() {
+    accountsUI.sync();
     const list = $('library-list');
     const active = document.activeElement;
     const activeId = active?.dataset.lib;
@@ -246,12 +263,18 @@
       const selected = !state.favoritesView && state.scope.has(id);
       const row = element('div', 'library-row');
       const status = libraryStates[lib.status] || lib.status;
-      const choose = makeButton('library-select', `${lib.name}，${status}，限定检索范围`);
+      const name = displayLibraryName(lib);
+      const choose = makeButton('library-select', `${name}，${status}，限定检索范围`);
       choose.dataset.lib = id;
       choose.setAttribute('aria-pressed', String(selected));
-      choose.title = lib.name;
+      choose.title = name;
       const words = element('span');
-      words.append(element('strong', '', lib.name), element('small', '', `${status}　${lib.asset_count} 部 / ${lib.clip_count} 段`));
+      words.append(element('strong', '', name), element('small', '', `${status}　${lib.asset_count} 部 / ${lib.clip_count} 段`));
+      const progress = lib.scan_progress;
+      if (working(lib) && Number.isInteger(progress?.files_done) && progress.files_seen > 0) {
+        const windows = Number.isInteger(progress.windows_total) ? ` · 当前 ${progress.windows_done}/${progress.windows_total} 窗` : '';
+        words.append(element('small', '', `已处理 ${progress.files_done} 部${windows}`));
+      }
       choose.append(icon(selected ? 'check' : 'folder'), words);
       row.append(choose);
       if (state.caps?.can_scan ?? state.caps?.can_manage) {
@@ -322,7 +345,8 @@
         previousScope !== [...state.scope].sort().join('\n') ||
         (wasLoaded && (previousLibraries.size !== state.libraries.length || state.libraries.some((lib) => {
           const prior = previousLibraries.get(String(lib.id));
-          return !prior || (!working(lib) && (working(prior) || prior.asset_count !== lib.asset_count));
+          const metadataReady = prior?.scan_progress?.phase === 'discovering' && lib.scan_progress?.phase === 'embedding';
+        return !prior || (!state.groups.length && metadataReady) || (!working(lib) && (working(prior) || prior.asset_count !== lib.asset_count));
         })));
       if (changed) {
         if (state.libraries.length) {
@@ -330,11 +354,15 @@
           else search(state.query);
         } else {
           queryRequest?.abort();
+          queryRequest = null;
           state.stage = 'idle';
           clearResults();
         }
       }
-      if (scanning) scanTimer = setTimeout(loadLibraries, 2200);
+      if (document.visibilityState !== 'hidden') {
+        const retrying = state.libraries.some((lib) => Number.isFinite(lib.scan_retry_at));
+        scanTimer = setTimeout(loadLibraries, scanning ? 2200 : retrying ? 5000 : 45_000);
+      }
     } catch (error) {
       if (ticket !== session || sequence !== libraryRequest) return;
       state.libraryError = message(error);
@@ -358,10 +386,10 @@
     scans.add(id);
     renderLibraries();
     try {
-      await api(`/api/libraries/${encodeURIComponent(id)}/scan`, { method: 'POST' });
+      const job = await api(`/api/libraries/${encodeURIComponent(id)}/scan`, { method: 'POST' });
       if (ticket !== session) return;
       const lib = state.libraries.find((item) => String(item.id) === id);
-      if (lib) lib.status = 'scanning';
+      if (lib) lib.status = job.status === 'queued' ? 'queued' : 'scanning';
       libraryNote(`已提交「${libraryName(id)}」的扫描。大库首次扫描可能需要较长时间。`);
       renderWorkspace();
       clearTimeout(scanTimer);
@@ -374,10 +402,10 @@
   }
   function showLogin(switching = false) {
     text('login-title', switching ? $('switch-account').textContent : '登录团队服务');
-    const switchCopy = state.caps?.can_manage ? '请输入接下来要使用的账号的访问令牌。' : '请使用你自己的管理员访问令牌。没有管理员令牌时，请联系给你分配访问权限的人。';
-    text('login-copy', switching ? switchCopy : '首次连接请使用管理员分配给你的访问令牌。个人工作区请从桌面助手重新打开。');
+    text('login-copy', switching ? '输入要切换的团队账号。' : '使用管理员开通的用户名和密码进入团队片库。');
     $('token').value = '';
     text('login-error', '');
+    accountsUI.prepareLogin(switching);
     dialogOpen($('login-dialog'));
   }
   function openAccess() {
@@ -742,9 +770,74 @@
     state.groups = [...groups.values()];
     state.clips = clips;
   }
+  function resultLibraryIds() {
+    return state.libraries.map((lib) => String(lib.id)).filter((id) => !state.scope.size || state.scope.has(id)).sort();
+  }
+  async function requestBrowsePage(libraryIds, cursor, signal) {
+    const data = await api('/api/browse', { method: 'POST', body: { library_ids: libraryIds, limit: 60, cursor }, signal });
+    if (!Array.isArray(data?.results) || (data.next_cursor !== null &&
+        (typeof data.next_cursor !== 'string' || !data.next_cursor || data.next_cursor === cursor || !data.results.length))) {
+      throw new Error('服务没有返回有效的影片列表。');
+    }
+    const clips = data.results.map((item) => clipRecord(item));
+    if (clips.some((clip) => !libraryIds.includes(String(clip.library_id)))) {
+      throw new Error('服务返回了当前范围外的影片。');
+    }
+    return { clips, cursor: data.next_cursor };
+  }
+  async function reloadBrowseScope(controller) {
+    applyView('results', false);
+    writeHistory('replaceState', false);
+    clearResults();
+    state.stage = 'loading';
+    renderWorkspace();
+    await refreshLibraries();
+    if (queryRequest === controller && !controller.signal.aborted) {
+      if (state.libraries.length && state.caps) search('');
+      else {
+        state.stage = 'idle';
+        renderWorkspace();
+      }
+    }
+  }
+  async function loadMoreFilms() {
+    const page = browsePage;
+    if (!page?.cursor || page.loading || state.locked || state.stage !== 'results' || state.query ||
+        state.favoritesView || state.onlySaved) return;
+    const controller = new AbortController();
+    queryRequest = controller;
+    const ticket = session;
+    const active = () => browsePage === page && queryRequest === controller && !controller.signal.aborted && ticket === session;
+    const button = $('browse-more');
+    const cursor = page.cursor;
+    let firstRow;
+    page.loading = true;
+    page.error = '';
+    renderBrowseControls();
+    try {
+      const data = await requestBrowsePage(page.libraryIds, cursor, controller.signal);
+      if (!active()) return;
+      firstRow = appendBrowseFilms(data.clips, page);
+      page.cursor = data.cursor;
+    } catch (error) {
+      if (!active()) return;
+      if ([400, 403, 409].includes(error.status)) return reloadBrowseScope(controller);
+      page.error = `加载影片失败。${message(error)}`;
+    } finally {
+      if (active()) {
+        const moveFocus = document.activeElement === button;
+        page.loading = false;
+        renderWorkspace();
+        if (moveFocus && !page.error) {
+          if (firstRow) firstRow.focus();
+          else if (!page.cursor) $('browse-note').focus({ preventScroll: true });
+        }
+      }
+    }
+  }
   async function search(query) {
     query = query.trim();
-    if (state.locked || !state.libraries.length) return;
+    if (state.locked || !state.caps || !state.libraries.length) return;
     rememberView();
     const previous = state.clip?.key;
     queryRequest?.abort();
@@ -758,16 +851,23 @@
     state.problem = '';
     clearResults();
     renderWorkspace();
-    const libraryIds = state.libraries.filter((lib) => !state.scope.size || state.scope.has(String(lib.id))).map((lib) => lib.id);
+    const libraryIds = resultLibraryIds();
     try {
-      const data = await api('/api/search', { method: 'POST', body: { query, library_ids: libraryIds, limit: 60 }, signal: controller.signal });
-      if (queryRequest !== controller || controller.signal.aborted || ticket !== session) return;
-      if (!Array.isArray(data?.results)) throw new Error('服务没有返回有效的检索结果。');
-      groupResults(data.results);
+      if (query) {
+        const data = await api('/api/search', { method: 'POST', body: { query, library_ids: libraryIds, limit: 60 }, signal: controller.signal });
+        if (queryRequest !== controller || controller.signal.aborted || ticket !== session) return;
+        if (!Array.isArray(data?.results)) throw new Error('服务没有返回有效的检索结果。');
+        groupResults(data.results);
+      } else {
+        const { clips, cursor } = await requestBrowsePage(libraryIds, null, controller.signal);
+        if (queryRequest !== controller || controller.signal.aborted || ticket !== session) return;
+        browsePage = { libraryIds, cursor, assetIds: new Set(), loading: false, error: '' };
+        addBrowseFilms(clips, browsePage);
+      }
       state.stage = 'results';
       displayResults(previous, true);
     } catch (error) {
-      if (controller.signal.aborted || ticket !== session) return;
+      if (queryRequest !== controller || controller.signal.aborted || ticket !== session) return;
       state.stage = 'error';
       state.problem = message(error);
       renderWorkspace();
@@ -800,7 +900,7 @@
       displayResults(previous, true);
       if (narrow.matches) goPanel('results');
     } catch (error) {
-      if (controller.signal.aborted || ticket !== session) return;
+      if (queryRequest !== controller || controller.signal.aborted || ticket !== session) return;
       state.stage = 'error';
       state.problem = message(error);
       renderWorkspace();
@@ -815,6 +915,46 @@
   function filmMeta(clip) {
     return libraryName(clip.library_id);
   }
+  function candidateRow(group) {
+    const row = $('candidate-template').content.firstElementChild.cloneNode(true);
+    row.dataset.film = group.key;
+    return row;
+  }
+  function paintCandidate(row, group) {
+    const rep = representative(group);
+    row.dataset.clip = rep.key;
+    row.setAttribute('aria-current', String(group.key === state.group?.key));
+    row.querySelector('.candidate-title').textContent = rep.title;
+    row.querySelector('.candidate-meta').textContent = `${filmMeta(rep)}　${allowedHits(group).length} 段${state.favoritesView ? '收藏' : '命中'}`;
+    row.querySelector('.evidence').textContent = evidence(rep);
+    row.title = `预览${rep.title}，${code(rep.start_ms)} 至 ${code(rep.end_ms)}`;
+    paintRow(row, rep);
+  }
+  function addBrowseFilms(clips, page) {
+    const groups = [];
+    for (const clip of clips) {
+      const id = String(clip.asset_id);
+      if (page.assetIds.has(id) || state.clips.has(clip.key)) continue;
+      page.assetIds.add(id);
+      state.clips.set(clip.key, clip);
+      groups.push({ key: clip.film, first: clip, hits: [clip] });
+    }
+    state.groups.push(...groups);
+    return groups;
+  }
+  function appendBrowseFilms(clips, page) {
+    const fragment = document.createDocumentFragment();
+    for (const group of addBrowseFilms(clips, page)) {
+      if (!allowedHits(group).length) continue;
+      const row = candidateRow(group);
+      paintCandidate(row, group);
+      fragment.append(row);
+    }
+    const first = fragment.firstElementChild;
+    $('result-list').append(fragment);
+    if (first) watchRows();
+    return first;
+  }
   function displayResults(previous, restore = false) {
     const list = $('result-list');
     const activeFilm = document.activeElement?.closest('.candidate')?.dataset.film;
@@ -826,11 +966,7 @@
     const group = desiredGroup || visible[0];
     const clip = group && (desiredGroup && (!state.onlySaved || state.favorites?.has(desired.key)) ? desired : representative(group));
     const fragment = document.createDocumentFragment();
-    for (const item of visible) {
-      const row = $('candidate-template').content.firstElementChild.cloneNode(true);
-      row.dataset.film = item.key;
-      fragment.append(row);
-    }
+    for (const item of visible) fragment.append(candidateRow(item));
     list.replaceChildren(fragment);
     if (clip) selectClip(clip);
     else {
@@ -860,17 +996,8 @@
     state.clip = clip;
     state.group = state.groups.find((group) => group.key === clip.film);
     selectionByFilm.set(clip.film, clip.key);
-    for (const row of $('result-list').children) {
-      const group = state.groups.find((item) => item.key === row.dataset.film);
-      const rep = representative(group);
-      row.dataset.clip = rep.key;
-      row.setAttribute('aria-current', String(group.key === clip.film));
-      row.querySelector('.candidate-title').textContent = rep.title;
-      row.querySelector('.candidate-meta').textContent = `${filmMeta(rep)}　${allowedHits(group).length} 段${state.favoritesView ? '收藏' : '命中'}`;
-      row.querySelector('.evidence').textContent = evidence(rep);
-      row.title = `预览${rep.title}，${code(rep.start_ms)} 至 ${code(rep.end_ms)}`;
-      paintRow(row, rep);
-    }
+    const groups = new Map(state.groups.map((group) => [group.key, group]));
+    for (const row of $('result-list').children) paintCandidate(row, groups.get(row.dataset.film));
     if (filmChanged || !$('hit-list').children.length) {
       const fragment = document.createDocumentFragment();
       for (const hit of state.group.hits) {
@@ -1125,6 +1252,19 @@
     text('connection-state', modelStatus);
     dialogOpen($('connection-dialog'));
   }
+  function renderBrowseControls() {
+    const page = browsePage;
+    const visible = state.stage === 'results' && !state.onlySaved && !!page && !!state.groups.length;
+    const busy = visible && page.loading;
+    $('result-list').setAttribute('aria-busy', String(state.stage === 'loading' || busy));
+    $('browse-controls').hidden = !visible;
+    const button = $('browse-more');
+    button.hidden = !visible || !page.cursor;
+    button.setAttribute('aria-disabled', String(busy));
+    text('browse-more', busy ? '正在加载影片…' : page?.error ? '重试加载更多影片' : '加载更多影片');
+    $('browse-note').dataset.tone = page?.error ? 'error' : '';
+    text('browse-note', !visible ? '' : page.error || (busy ? '正在加载下一页。' : page.cursor ? '' : '已显示全部可用影片'));
+  }
   function renderWorkspace() {
     const caps = state.caps;
     $('connection-open').hidden = caps?.mode !== 'team';
@@ -1137,21 +1277,21 @@
     $('favorite-filter').disabled = !state.favorites || state.stage !== 'results' || state.favoritesView;
     $('favorite-filter').hidden = state.favoritesView;
     $('favorite-filter').setAttribute('aria-pressed', String(state.onlySaved));
-    $('result-list').setAttribute('aria-busy', String(state.stage === 'loading'));
+    renderBrowseControls();
     text('result-count', '');
-    if (state.locked) showEmpty('登录后访问片库', '使用管理员分配的团队令牌连接片库。', 'library', () => showLogin(), '登录团队服务');
+    if (state.locked) showEmpty('登录后访问片库', '使用团队用户名和密码登录。', 'library', () => showLogin(), '登录团队服务');
     else if (state.stage === 'offline') showEmpty('无法连接服务', state.problem, 'info', connect, '重新连接');
     else if (state.stage === 'boot') showEmpty(caps ? '正在读取片库' : '正在连接服务', '', 'folders');
     else if (state.libraryError && !state.librariesLoaded) showEmpty('片库读取失败', state.libraryError, 'info', loadLibraries, '重试');
     else if (!state.libraries.length && caps?.can_manage) showEmpty('添加第一个片库', caps.mode === 'team' ? '选择服务允许的文件夹。添加后会自动扫描，完成索引后即可检索。' : '添加存放视频的文件夹，完成扫描后即可检索。', 'folders', openLibrary, '添加片库');
-    else if (!state.libraries.length) showEmpty('当前账号还没有可访问的片库', '请联系给你分配令牌的管理员，为此账号开放片库。', 'folders', openAccess, '查看片库权限');
-    else if (state.stage === 'loading') showEmpty(state.favoritesView ? '正在读取收藏' : '正在查找片段', state.favoritesView ? '' : state.query, 'search');
-    else if (state.stage === 'error') showEmpty(state.favoritesView ? '收藏读取失败' : '检索失败', state.problem, 'info', state.favoritesView ? showFavorites : () => search(state.query), '重试');
+    else if (!state.libraries.length) showEmpty('当前账号还没有可访问的片库', '请联系片库管理员，为你的账号开放需要使用的片库。', 'folders', openAccess, '查看片库权限');
+    else if (state.stage === 'loading') showEmpty(state.favoritesView ? '正在读取收藏' : state.query ? '正在查找片段' : '正在读取影片', state.favoritesView ? '' : state.query, 'search');
+    else if (state.stage === 'error') showEmpty(state.favoritesView ? '收藏读取失败' : state.query ? '检索失败' : '影片读取失败', state.problem, 'info', state.favoritesView ? showFavorites : () => search(state.query), '重试');
     else if (state.stage !== 'results') showEmpty('开始检索片段', '在上方输入线索，候选将按原片归组。', 'film');
     else {
       const visible = state.groups.filter((group) => allowedHits(group).length);
       const count = visible.reduce((total, group) => total + allowedHits(group).length, 0);
-      text('result-count', state.favoritesView ? `${visible.length} 部影片，${count} 段收藏${state.unavailableFavorites ? `，${state.unavailableFavorites} 段暂不可用` : ''}` : state.query ? `${visible.length} 部影片，${count} 段命中` : `${visible.length} 部影片`);
+      text('result-count', state.favoritesView ? `${visible.length} 部影片，${count} 段收藏${state.unavailableFavorites ? `，${state.unavailableFavorites} 段暂不可用` : ''}` : state.query ? `${visible.length} 部影片，${count} 段命中` : `${browsePage?.cursor && !state.onlySaved ? '已加载 ' : ''}${visible.length} 部影片`);
       if (!state.groups.length && state.favoritesView) showEmpty('还没有可播放的收藏', state.unavailableFavorites ? `${state.unavailableFavorites} 段收藏的原片或版本暂不可用。` : '在片段预览中点击「收藏片段」，下次可从这里打开。', 'bookmark');
       else if (!state.groups.length) {
         if (!showLibraryProgress(scope)) {
@@ -1165,6 +1305,10 @@
   }
   function toggleFilter() {
     if (!state.favorites || state.stage !== 'results') return;
+    if (browsePage?.loading) {
+      queryRequest.abort();
+      browsePage.loading = false;
+    }
     rememberView();
     state.onlySaved = !state.onlySaved;
     displayResults(state.clip?.key, true);
@@ -1537,6 +1681,7 @@
   $('members-dialog').addEventListener('cancel', (event) => { event.preventDefault(); closeMembers(); });
   $('members-dialog').addEventListener('close', () => { if (!$('members-dialog').open) closeMembers(); });
   $('empty-action').addEventListener('click', () => emptyAction?.());
+  $('browse-more').addEventListener('click', loadMoreFilms);
   $('favorite-filter').addEventListener('click', toggleFilter);
   $('favorite-retry').addEventListener('click', () => retryFavorite?.());
   $('save').addEventListener('click', () => setFavorite(state.clip, !state.favorites?.has(state.clip?.key)));
@@ -1617,27 +1762,20 @@
     }
   });
   function reconnectAccount() {
+    accountsUI.resetSession();
     if (!state.locked) lockSession();
     $('token').value = ''; $('login-dialog').close();
     state.locked = false; session++;
     return connect();
   }
   accountChanges?.addEventListener('message', ({ data }) => {
-    if (data === 'changed' && state.caps?.mode === 'team') reconnectAccount();
+    if (data === 'changed' && (state.caps?.mode === 'team' || state.locked)) reconnectAccount();
   });
-  $('login-form').addEventListener('submit', async (event) => {
-    event.preventDefault();
-    const token = $('token').value.trim(), button = event.target.querySelector('[type="submit"]');
-    if (!token || button.disabled) return;
-    button.disabled = true; text('login-error', '正在登录…');
-    try {
-      await api('/api/session', { method: 'POST', body: { token }, login: true });
-      accountChanges?.postMessage('changed');
-      await reconnectAccount();
-    } catch (error) { text('login-error', message(error)); $('token').focus(); }
-    finally { button.disabled = false; }
-  });
+  $('login-form').addEventListener('submit', accountsUI.submitLogin);
   $('keys-open').addEventListener('click', () => dialogOpen($('keys-dialog')));
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && state.caps) loadLibraries();
+  });
   document.querySelectorAll('[data-close]').forEach((button) => {
     const dialog = button.closest('dialog');
     button.addEventListener('click', dialog === $('members-dialog') ? closeMembers : () => dialog.close());

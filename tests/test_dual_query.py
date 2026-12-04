@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import signal
 import sys
+from time import monotonic, sleep
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 import unittest
@@ -48,6 +49,16 @@ def team_server(app):
         finally:
             server.shutdown()
             thread.join()
+
+
+def wait_for_job(app, job_id, predicate):
+    deadline = monotonic() + 4
+    while monotonic() < deadline:
+        job = app.scan_jobs.get(job_id)
+        if predicate(job):
+            return job
+        sleep(0.025)
+    raise AssertionError('The scan job did not reach the expected state')
 
 
 class DualQueryTests(unittest.TestCase):
@@ -108,7 +119,7 @@ class DualQueryTests(unittest.TestCase):
             text = '两人正在交谈'
             with team_server(app) as request:
                 try:
-                    request(f'/api/libraries/{building}/scan', {}, user='admin', status=202)
+                    job = request(f'/api/libraries/{building}/scan', {}, user='admin', status=202)
                     self.assertTrue(entered.wait(4))
                     caps = request('/api/capabilities')
                     self.assertEqual(caps['query_model_mode'], 'separate')
@@ -124,10 +135,10 @@ class DualQueryTests(unittest.TestCase):
                     query.encode_query.assert_called_once_with(text)
                     query.encode_clip.assert_not_called()
                     scan.encode_query.assert_not_called()
-                    self.assertIn(building, app.queued)
+                    self.assertEqual(app.scan_jobs.get(job['job_id'])['status'], 'running')
                 finally:
                     release.set()
-            app.executor.submit(lambda: None).result(timeout=4)
+            wait_for_job(app, job['job_id'], lambda row: row['status'] == 'succeeded')
             self.assertEqual({row['id']: row['status'] for row in app.catalog.libraries()}[building], 'ready')
         scan.close.assert_called_once_with()
         query.close.assert_called_once_with()
@@ -148,9 +159,9 @@ class DualQueryTests(unittest.TestCase):
             scan.encode_clip.side_effect = query.encode_query.side_effect = failure
             err = io.StringIO()
             with team_server(app) as request, redirect_stderr(err):
-                app.scan(building)
+                job = app.scan(building)
                 request('/api/search', {'query': '人物对视', 'library_ids': [ready]}, status=500)
-                app.executor.submit(lambda: None).result(timeout=4)
+                wait_for_job(app, job['id'], lambda row: row['error'] is not None)
             self.assertIn('视频模型编码失败', err.getvalue())
             self.assertIn('语义查询模型编码失败', err.getvalue())
             self.assertNotIn(str(self.weights), err.getvalue())

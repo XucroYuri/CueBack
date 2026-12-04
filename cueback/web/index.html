@@ -6,6 +6,8 @@
   <meta name="color-scheme" content="dark">
   <title>CueBack 闪回 · 影视片段检索</title>
   <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="./accounts.css">
+  <script src="./accounts.js" defer></script>
   <script src="./app.js" defer></script>
 </head>
 <body data-panel="results">
@@ -74,7 +76,14 @@
       <div class="split">
         <section class="candidates" aria-labelledby="results-heading">
           <div class="section-heading"><div class="heading-stack"><h2 id="results-heading">候选影片</h2><p id="result-count" class="subtle" role="status"></p></div><button class="filter-btn" id="favorite-filter" type="button" aria-pressed="false" aria-label="仅看本次结果中已收藏的片段" title="仅看本次结果中已收藏的片段" disabled><svg aria-hidden="true"><use href="#i-bookmark"/></svg>仅看收藏</button></div>
-          <div class="list-scroll" id="results-scroll"><div id="result-list" aria-label="按原片分组的检索结果"></div><div id="results-empty" class="list-empty"><span class="empty-glyph"><svg aria-hidden="true"><use id="empty-icon" href="#i-search"/></svg></span><h3 id="empty-title">正在连接服务</h3><p id="empty-detail"></p><button id="empty-action" class="outline-btn" type="button" hidden></button></div></div>
+          <div class="list-scroll" id="results-scroll">
+            <div id="result-list" aria-label="按原片分组的检索结果"></div>
+            <div id="results-empty" class="list-empty"><span class="empty-glyph"><svg aria-hidden="true"><use id="empty-icon" href="#i-search"/></svg></span><h3 id="empty-title">正在连接服务</h3><p id="empty-detail"></p><button id="empty-action" class="outline-btn" type="button" hidden></button></div>
+            <div id="browse-controls" class="browse-controls" hidden>
+              <button id="browse-more" class="outline-btn" type="button" aria-controls="result-list">加载更多影片</button>
+              <p id="browse-note" class="subtle" role="status" tabindex="-1"></p>
+            </div>
+          </div>
         </section>
         <section class="inspector" aria-labelledby="preview-heading">
           <div class="section-heading inspector-heading"><h2 id="preview-heading">片段预览</h2><button type="button" id="focus-open" class="plain-btn" disabled><svg aria-hidden="true"><use href="#i-expand"/></svg>专注播放</button></div>

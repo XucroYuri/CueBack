@@ -4,15 +4,15 @@ CueBack 团队服务使用本地片源和外置的 EmbeddingGemma 2 740M 权重�
 
 ## 在新局域网首次配置
 
-在存放媒体和权重、运行 Docker 引擎的机器上执行。需要 Python 3、Docker Compose v2 和已导入的 CueBack 团队服务镜像。先确定宿主机绑定 IP、空闲端口和同事在浏览器中实际使用的网址。管理员可给容器指定有相应媒体读取权限的数值 UID/GID，两者皆须非零。普通 Linux 用户执行助手时，默认沿用该用户的 UID/GID。以 root 执行时，零值默认切换到 `10001`。Docker 的 rootless 或用户命名空间须按映射后的宿主机身份开放媒体和权重的访问权限。
+在存放媒体和权重、运行 Docker 引擎的机器上执行。需要 Python 3、Docker Compose v2，以及与发布包同版、支持密码账号的本地 CueBack 团队服务镜像。先确定宿主机绑定 IP、空闲端口和同事在浏览器中实际使用的网址。管理员可给容器指定有相应媒体读取权限的数值 UID/GID，两者皆须非零。普通 Linux 用户执行助手时，默认沿用该用户的 UID/GID。以 root 执行时，零值默认切换到 `10001`。Docker 的 rootless 或用户命名空间须按映射后的宿主机身份开放媒体和权重的访问权限。
 
-在发布包目录中运行以下命令，并按提示输入路径和账号名。也可在仓库用完整路径调用 [首次配置助手](../deploy/docker/lan_setup.py)。
+在发布包目录中运行以下命令，按提示填写路径和首位管理员的用户名（默认 `admin`）。最后在终端隐藏输入并确认初始密码。密码至少 8 个字符，UTF-8 编码至多 1024 字节。直接按回车可让助手生成密码。首次部署只需要一个管理员，普通成员由管理员登录网页后创建。[首次配置助手](../deploy/docker/lan_setup.py)
 
 ```sh
 python3 -B lan_setup.py
 ```
 
-自动化调用可用 `--non-interactive`。以下以已经导入的 `cueback-team-server:release-tag` 为例，替换为包中发布的 tag、本机地址和实际路径。`--media-probe` 可指定媒体根下一个已知非空的文件，用于检查挂载内容及打开权限。`--output-dir` 必须是新路径，`--data-dir` 可以是新路径或专用空目录，这两个路径的上级目录须已存在。
+自动化调用可用 `--non-interactive`，助手默认生成初始密码。自动化已有初始密码时，追加 `--admin-password-stdin < /path/to/private-password-file`，从私有文件或管道读取一行。以下以已经导入的 `cueback-team-server:release-tag` 为例，替换为包中发布的 tag、本机地址和实际路径。`--media-probe` 可指定媒体根下一个已知非空的文件，用于检查挂载内容及打开权限。`--output-dir` 必须是新路径，`--data-dir` 可以是新路径或专用空目录，这两个路径的上级目录须已存在。
 
 ```sh
 python3 -B lan_setup.py --non-interactive \
@@ -21,10 +21,10 @@ python3 -B lan_setup.py --non-interactive \
   --media-dir /srv/team-media --media-probe '试看片/测试素材.mp4' \
   --model-file /srv/models/embeddinggemma-2-740m.litertlm \
   --bind-ip 192.168.20.15 --port 8312 --public-url http://192.168.20.15:8312 \
-  --uid 10001 --gid 10001 --admin-name 管理员 --member-name 普通成员
+  --uid 10001 --gid 10001 --admin-name 管理员
 ```
 
-HTTPS 反代入口使用 `--bind-ip 127.0.0.1 --public-url https://cueback.example.org`，把代理上游指向 Docker 主机的发布端口。输入网址应使用站点根路径，端口若为协议默认值会规范化。直连 HTTP 只在可信局域网使用，客户端实际访问的主机名和端口须与公开网址一致。回环绑定时，`http://127.0.0.1:端口/` 适用于本机验收。若使用全地址绑定，须填写同事可访问的具体 IP 或域名。请在未设置其他项目的 `COMPOSE_FILE`、`COMPOSE_PROJECT_NAME` 等覆盖项的终端中运行。[HTTPS 反向代理](#https-反向代理)
+HTTPS 反代入口使用 `--bind-ip 127.0.0.1 --public-url https://cueback.example.org`，把代理上游指向 Docker 主机的发布端口。输入网址应使用站点根路径，端口若为协议默认值会规范化。直连 HTTP 只在可信局域网使用，客户端实际访问的主机名和端口须与公开网址一致。回环绑定时，`http://127.0.0.1:端口/` 适用于本机验收。配置助手仅绑定回环或本机私有网卡地址。通过域名访问时，使用客户端信任的 HTTPS 入口。请在未设置其他项目的 `COMPOSE_FILE`、`COMPOSE_PROJECT_NAME` 等覆盖项的终端中运行。[HTTPS 反向代理](#https-反向代理)
 
 助手分配独立 Compose 项目名，检查端口和已有容器的挂载，拒绝覆盖部署目录或采用已有业务数据。容器预检使用配置中的非 root 用户、相同的媒体、权重、认证和数据挂载，并在禁网临时容器里实际加载模型。它查看媒体根的一层目录入口，并按需打开指定探针文件，用临时数据库检查数据挂载支持 SQLite WAL 和写入读回。预检过程中不会登记或扫描片库。修复路径、ACL 或模型文件后，用相同命令重试即可。启动时会重新核对数据的实例标记和媒体探针。将 SQLite 数据放在目标机的本地持久文件系统，媒体可来自已挂载的 NAS，共享目录可用探针防止掉线后误接入空目录。
 
@@ -37,7 +37,11 @@ docker compose ps
 docker compose run --rm --no-deps -T preflight
 ```
 
-将助手显示的团队浏览器网址分别交给同事。首次管理员和普通成员的令牌分别保存在 `credentials/admin.json` 与 `credentials/member.json`，文件模式为 `0600`，只通过安全渠道交给相应本人。浏览器打开网址后输入各自文件里的 `token`。登录材料保存在宿主机，服务通过认证配置中的 SHA-256 摘要校验令牌。认证目录只读绑定到 `/etc/cueback`，持久目录中的 `storage/` 由容器用户创建并以 `0700` 保存。管理员按需登记 `/media` 下的小目录，再用「成员访问」为普通成员授予具体片库。普通成员可在首次启动后登录，获得授权后即可访问所分配的库。[团队权限说明](team.md)
+管理员从部署目录的 `credentials/admin.json` 读取 `url`、`name` 和 `password`，打开浏览器并用用户名和初始密码登录。助手只在创建实例时保存这份 `0600` 私有文件，终端显示文件路径。初始密码经标准输入交给禁网临时容器内的 `cueback.accounts.hash_password`。服务只读挂载 `/etc/cueback`，其中的 `team.json` 保存密码哈希。持久目录的 `storage/` 由容器用户创建并以 `0700` 保存。
+
+管理员登录网页后在「管理成员」选择「创建成员」，将临时密码通过安全渠道交给本人，再用片库的「成员访问」分配授权。网页创建的账号和片库授权随持久数据保存。[团队权限说明](team.md)
+
+需要兼容旧客户端或保留恢复凭据时，可在首次配置加 `--admin-recovery-token`。同一管理员可用密码登录，也可在登录页选择「使用旧访问令牌」，输入该文件中的 `token`。旧脚本显式传入 `--member-name` 时会额外生成 `credentials/member.json`（`0600`），并保留管理员令牌，原有 `name`、`token` 和 `url` 字段继续可用。
 
 ## 独立查询模型
 
@@ -61,7 +65,7 @@ docker image save --output "$bundle/cueback-team-server.tar" "$image"
 
 ## 独立验收和迁移
 
-本机从源码目录运行 [Docker 首次配置验收](../tests/docker_lan_setup_smoke.py)，指定已导入的镜像与外置权重即可。它复制离线包模板到临时目录，使用独立回环端口、临时数据和一次性登录令牌，覆盖失败重试、已有数据保护、真实挂载、浏览器会话与模型启用。脚本结束时清理该测试项目。
+本机从源码目录运行验收，指定包含账号功能的本地镜像与外置权重。脚本复制离线包模板到临时目录，使用独立回环端口和临时数据，验证隐藏输入、管理员首次密码登录、网页创建成员后的密码登录、管理员恢复令牌和旧成员令牌，以及故障重试、已有数据保护、实际挂载和真实模型加载。脚本结束时清理各测试项目。[Docker 首次配置验收](../tests/docker_lan_setup_smoke.py)
 
 ```sh
 python3 -B tests/docker_lan_setup_smoke.py \
@@ -70,7 +74,7 @@ python3 -B tests/docker_lan_setup_smoke.py \
 
 如将验收脚本一并放进离线包，在目标机可运行 `python3 -B docker_lan_setup_smoke.py --setup-dir . --image 实际发布tag --model 权重路径`。可加 `--uid` 和 `--gid` 检查现场的非 root 身份。
 
-在有 Docker 的 NAS 或 Linux 主机上单独验收时，导入相同镜像，将部署和数据放到独立的新路径，选一个未用端口和单独的少量样片目录，先执行助手和预检，再从第二台局域网设备打开输出的网址。依次验证管理员登录、登记并索引少量样片、授权普通成员，以及普通成员登录检索和播放。最后在该部署目录执行 `docker compose down`，宿主持久目录会保留。完成现场验证后用正式的新部署路径和权限独立配置。
+在有 Docker 的 NAS 或 Linux 主机上单独验收时，导入相同镜像，将部署和数据放到独立的新路径，选一个未用端口和单独的少量样片目录，先执行助手和预检，再从第二台局域网设备打开输出的网址。依次验证管理员用初始密码登录、登记并索引少量样片、从网页创建并授权普通成员，以及普通成员登录检索和播放。最后在该部署目录执行 `docker compose down`，宿主持久目录会保留。完成现场验证后用正式的新部署路径和权限独立配置。
 
 迁移同一实例时，先停止源实例并备份部署目录及整个持久目录，包括 `storage/.cueback-instance`。在目标主机上恢复时保留实例名、认证摘要、数据权限和容器内挂载目标，按目标机器调整生成的 Compose 中的宿主路径、绑定 IP、端口与公开网址。再次运行预检，再启动目标实例，同步把新网址通知同事。若媒体文件系统设备或 inode 身份改变，旧索引和库级授权可能判为离线。对已更换的素材目录，应使用新的容器内目录路径登记、重新索引和授权，已有索引的迁移结果以现场验证为准。[片库根目录身份与授权](team.md)
 
@@ -139,7 +143,7 @@ cueback_compose ps
 
 需要由工作台管理片库访问的成员，在其账号配置上设置 `"workspace_grants": true`。全库管理员登录后从该片库的「成员访问」勾选或移除成员。配置中的 `libraries` 是固定授权。工作台授权保存在数据卷，认证目录可继续只读挂载。
 
-为每位新成员单独生成令牌，沿用上节的私有文件生成方式。更新账号或固定授权时在宿主认证目录准备完整 JSON，检查摘要和片库 ID，设置原有权限，再把临时文件原子替换成 `team.json`。服务重新读取配置，删除令牌摘要后，此令牌对应的后续请求和现有会话即失效。保留用户的 `name` 可以沿用该用户的收藏。浏览器用同源登录 Cookie，API 客户端可在 `Authorization` 请求头发送 `Bearer <token>`。[认证实现](../cueback/access.py)
+新成员可从团队网页创建并由管理员分配片库。手工维护旧配置型账号时，可沿用上节的私有文件生成令牌方式。更新配置型账号或固定授权时在宿主认证目录准备完整 JSON，检查摘要和片库 ID，设置原有权限，再把临时文件原子替换成 `team.json`。服务重新读取配置，删除令牌摘要后，此令牌对应的后续请求和现有会话即失效。保留用户的 `name` 可以沿用该用户的收藏。浏览器用同源登录 Cookie，API 客户端可在 `Authorization` 请求头发送 `Bearer <token>`。[认证实现](../cueback/access.py)
 
 在助手生成的实例目录中使用 `docker compose`，手工 Compose 实例使用前文的 `cueback_compose`。每份持久数据只运行一个服务实例。普通 `down` 保留宿主数据目录或镜像示例的命名卷。备份前等索引完成并执行 `stop`，保存 SQLite 文件、预览缓存和宿主认证配置。更新 FFmpeg、模型或模型运行时后，执行 `up -d --force-recreate --wait` 并重新扫描相关片库。运行中的权重文件保持不变。故障时用 `logs --tail=80 server` 查看模型初始化、授权配置和索引错误。[模型指纹约定](model.md#编码约定)
 

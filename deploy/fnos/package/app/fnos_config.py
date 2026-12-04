@@ -16,6 +16,7 @@ import tempfile
 from urllib.parse import urlsplit
 
 from cueback.access import Access
+from cueback.accounts import checked_name, hash_password
 from cueback.media import inspect_path
 
 DEFAULTS = {
@@ -372,6 +373,27 @@ def finish_pending(etc, var):
     return None
 
 
+def wizard_admin():
+    name = checked_name(os.environ.get('wizard_admin_username', 'admin'))
+    password = os.environ.pop('wizard_admin_password', '')
+    confirmation = os.environ.pop('wizard_admin_password_confirm', '')
+    digest = os.environ.get('wizard_admin_sha256', '')
+    admin = {'name': name, 'libraries': ['*'], 'manage': True}
+    if digest:
+        if not re.fullmatch(r'[a-fA-F0-9]{64}', digest):
+            raise ValueError('旧环境文件的 wizard_admin_sha256 需要 64 位十六进制摘要。')
+        admin['token_sha256'] = digest.lower()
+    if password or confirmation:
+        if not password or not confirmation:
+            raise ValueError('请填写管理员密码和确认密码。')
+        if password != confirmation:
+            raise ValueError('两次输入的管理员密码不一致。')
+        admin['password_hash'] = hash_password(password)
+    elif not digest:
+        raise ValueError('请填写管理员密码和确认密码。旧环境文件可使用 wizard_admin_sha256 摘要。')
+    return admin
+
+
 def initialize(etc, var):
     pending = pending_stage(etc)
     if pending is not None:
@@ -392,14 +414,10 @@ def initialize(etc, var):
         stage = Path(folder) / 'setup'
         stage.mkdir(mode=0o700)
         if 'team.json' in missing:
-            digest = os.environ.get('wizard_admin_sha256', '')
-            if not re.fullmatch(r'[a-fA-F0-9]{64}', digest):
-                raise ValueError('请在安装向导中填写管理员 token_sha256（64 位十六进制）。')
+            admin = wizard_admin()
             raw = os.environ.get('wizard_media_root', '') if fresh else ''
             roots = [str(absolute_path(raw, '媒体根目录'))] if raw else []
-            json_write(stage / 'team.json', {'roots': roots, 'users': [
-                {'name': 'admin', 'token_sha256': digest.lower(), 'libraries': ['*'], 'manage': True},
-            ]})
+            json_write(stage / 'team.json', {'roots': roots, 'users': [admin]})
         if 'server.json' in missing:
             json_write(stage / 'server.json', wizard_server() if fresh else DEFAULTS)
         if fresh:

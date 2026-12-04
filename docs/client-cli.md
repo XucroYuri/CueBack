@@ -37,7 +37,7 @@ cueback status
 cueback libraries
 ```
 
-登录时在隐藏提示符粘贴管理员颁发的团队令牌。非交互登录可用 `cueback login --url https://media.example.org --token-stdin` 接收密钥管理器的标准输出。登录成功后命令用权限为 `0600` 的本地配置文件保存服务源与令牌。Linux 文件位于 `${XDG_CONFIG_HOME:-$HOME/.config}/cueback-client/profile.json`。macOS 文件位于 `~/Library/Application Support/cueback-client/profile.json`。`cueback logout` 清除该配置，服务端账号权限由管理员管理。
+先用用户名密码登录工作台，在「我的账号 → Agent 密钥」生成一把密钥。CLI 登录时在隐藏提示处粘贴该密钥，原有团队令牌也可以使用。非交互登录可用 `cueback login --url https://media.example.org --token-stdin` 接收密钥管理器的标准输出。登录成功后命令用权限为 `0600` 的本地配置文件保存服务源与令牌。Linux 文件位于 `${XDG_CONFIG_HOME:-$HOME/.config}/cueback-client/profile.json`。macOS 文件位于 `~/Library/Application Support/cueback-client/profile.json`。`cueback logout` 清除该配置，服务端账号权限由管理员管理。
 
 自动化执行时也可让密钥管理器同时为该进程注入 `CUEBACK_URL` 与 `CUEBACK_TOKEN`。两者成对覆盖本地配置。在命令历史、Agent 对话和 URL 中均应省略令牌。服务地址由协议、主机和可选端口组成，请直接填写最终入口。CLI 遇到重定向会返回 `redirect`，HTTPS 使用操作系统信任的证书。
 
@@ -77,7 +77,7 @@ cueback trim "$CLIP_ID" --start-ms 1250 --end-ms 2500
 | `play_start_ms` | 预览起点，可能在命中开始之前 |
 | `duration_ms` | 原片时长 |
 
-`preview` 等待服务生成预览，将 MP4 写入尚不存在的文件。可通过返回的 SHA-256 校验下载，通过 `ffprobe` 比较视频时长和 `(end_ms - play_start_ms) / 1000`。`preview_url` 是同源 API 路径，媒体请求仍需鉴权。`trim` 在同一源素材上创建不超过 120 秒的手动区间，返回其独立 ID，可再用它获取预览。
+`preview` 等待服务生成预览，将 MP4 写入尚不存在的文件。可通过返回的 SHA-256 校验下载，通过 `ffprobe` 比较视频时长和 `(end_ms - play_start_ms) / 1000`。`preview_url` 是同源 API 路径，媒体请求仍需鉴权。`trim` 在同一源素材上创建不超过 120 秒的手动区间，返回可用于预览的独立 ID。工作台生成的 Agent 密钥可搜索、查看片段详情及准备、下载预览。需要手动截取时，成员可在已登录的网页工作台保存入出点。
 
 ## 导出 Skill
 

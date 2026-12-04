@@ -19,12 +19,20 @@ MARKER = DATA / '.cueback-instance'
 def seed():
     # Only private staging directories are mounted for this action. Creating these
     # as the service also respects the daemon's user-namespace mappings.
+    from cueback.accounts import hash_password
+
+    payload = json.load(sys.stdin)
+    team = payload['team']
+    team['users'][0]['password_hash'] = hash_password(payload['admin_password'])
     os.umask(0o027)
     with AUTH.open('x', encoding='utf-8') as output:
-        json.dump(json.load(sys.stdin), output, ensure_ascii=False, indent=2)
+        os.fchmod(output.fileno(), 0o640)
+        json.dump(team, output, ensure_ascii=False, indent=2)
         output.write('\n')
     if Path('/run/cueback-seed').is_dir():
-        Path('/run/cueback-seed/storage').mkdir(mode=0o700)
+        storage = Path('/run/cueback-seed/storage')
+        storage.mkdir(mode=0o700)
+        storage.chmod(0o700)
 
 
 def check_media():
@@ -97,6 +105,7 @@ def main():
             if next(entries, None) is not None:
                 raise ValueError('首次配置需要新的空数据目录，已有文件或其他实例标记。')
         DATA.mkdir(mode=0o700)  # Exclusive reservation on operator-prepared storage.
+        DATA.chmod(0o700)
     elif action != 'claim-new':
         raise ValueError('无效的预检操作。')
 

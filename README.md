@@ -30,6 +30,10 @@ NAS 负责加载 EmbeddingGemma 2、建立共享片库的索引和生成片段�
 
 全库管理员可以从工作台添加片库，并在「成员访问」中分配给已启用工作台授权的成员。制作人员在 CueBack Team 或浏览器打开服务地址，输入剧情描述即可比较、播放候选片段。桌面 Agent 通过 `cueback libraries`、`cueback search` 和 `cueback clip` 访问同一服务和片库授权，`cueback skill show` 可查看内置使用说明。可信局域网可显式使用内网 IP 的 HTTP，公网入口使用 HTTPS。[首次连接与手动添加片库](docs/团队首次使用.md) · [团队授权](docs/team.md) · [桌面客户端](docs/desktop-team.md) · [CLI 与 Skill](docs/client-cli.md)
 
+网页和桌面端支持团队用户名与密码。管理员可以在「管理成员」开通账号，片库按成员授权。Agent 用户可从自己的账号页创建专用访问密钥。[账号使用](docs/团队账号.md)
+
+试用反馈请附版本和最少复现步骤。参与迭代时从主线创建个人分支，以独立 PR 提交。[参与开发](CONTRIBUTING.md)
+
 ## 验证
 
 ```sh

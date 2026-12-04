@@ -78,7 +78,7 @@ class WorkspaceGrants:
                                        FROM policy WHERE id=1''', (library,)).fetchone()
         return _fingerprint((library, root_key, epoch, version))
 
-    def members(self, db, users, library, root_key, request=None):
+    def members(self, db, users, library, root_key, request=None, *, validate_only=False):
         revision = self._revision(db, library, root_key)
         members, editable = [], {}
         for row in users:
@@ -102,12 +102,13 @@ class WorkspaceGrants:
             selected = set(request['granted'])
             if len(selected) != len(request['granted']) or not selected.issubset(editable):
                 raise ValueError('只能提交不重复的可编辑成员。')
-            db.execute('DELETE FROM grants WHERE library=?', (library,))
-            db.executemany('INSERT INTO grants(name, credential, library, root_key) VALUES (?, ?, ?, ?)',
-                           ((name, editable[name], library, root_key) for name in selected))
-            db.execute('''INSERT INTO revisions VALUES (?, 1) ON CONFLICT(library)
-                          DO UPDATE SET version=version+1''', (library,))
-            revision = self._revision(db, library, root_key)
+            if not validate_only:
+                db.execute('DELETE FROM grants WHERE library=?', (library,))
+                db.executemany('INSERT INTO grants(name, credential, library, root_key) VALUES (?, ?, ?, ?)',
+                               ((name, editable[name], library, root_key) for name in selected))
+                db.execute('''INSERT INTO revisions VALUES (?, 1) ON CONFLICT(library)
+                              DO UPDATE SET version=version+1''', (library,))
+                revision = self._revision(db, library, root_key)
 
         for member in members:
             if member['name'] in selected:
