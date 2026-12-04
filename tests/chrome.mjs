@@ -68,14 +68,20 @@ export function startChrome(root, {onEvent, timeout = 8000} = {}) {
     return response.result.value;
   }
   async function click(page, selector) {
-    const point = await evaluate(page, `(() => {
-      const node = document.querySelector(${JSON.stringify(selector)});
-      if (!node?.getClientRects().length || node.matches(':disabled')) throw new Error('Unavailable control: ' + ${JSON.stringify(selector)});
-      node.scrollIntoView({block: 'center'});
-      const rect = node.getBoundingClientRect();
-      return {x: rect.x + rect.width / 2, y: rect.y + rect.height / 2};
-    })()`);
     await call('Page.bringToFront', {}, page);
+    const point = await evaluate(page, `(async () => {
+      const selector = ${JSON.stringify(selector)};
+      for (let frame = 0; frame < 30; frame++) {
+        await new Promise(requestAnimationFrame);
+        const node = document.querySelector(selector);
+        if (!node?.getClientRects().length || node.matches(':disabled')) continue;
+        node.scrollIntoView({block: 'center', behavior: 'instant'});
+        const rect = node.getBoundingClientRect();
+        const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
+        if (node.contains(document.elementFromPoint(x, y))) return {x, y};
+      }
+      throw new Error('Control was not hittable: ' + selector);
+    })()`);
     await call('Input.dispatchMouseEvent', {type: 'mousePressed', ...point, button: 'left', clickCount: 1}, page);
     await call('Input.dispatchMouseEvent', {type: 'mouseReleased', ...point, button: 'left', clickCount: 1}, page);
   }
