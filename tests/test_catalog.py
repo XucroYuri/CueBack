@@ -761,7 +761,7 @@ print(json.dumps(catalog.generation(sys.argv[2], sys.argv[3]), ensure_ascii=True
         self.assertGreater(updated["generation"], restored["generation"])
         self.assertEqual(updated["missing_vectors"], 0)
 
-    def test_missing_counts_match_each_library_and_model_after_deletes_and_rollback(self):
+    def test_missing_counts_match_each_library_and_model_after_restore_and_rollback(self):
         other = self.base / 'second-root'
         other.mkdir()
         libraries = [self.lid, self.catalog.add_library(str(other))['id']]
@@ -785,21 +785,34 @@ print(json.dumps(catalog.generation(sys.argv[2], sys.argv[3]), ensure_ascii=True
                                  ORDER BY a.library_id, v.fingerprint, v.clip_id''').fetchall()
             self.assertEqual(len(keys), 8)
             complete = {(lib, fp): 0 for lib in libraries for fp in models}
-            for mask in range(1 << len(keys)):
-                with self.subTest(mask=mask):
-                    missing = complete.copy()
-                    db.execute('BEGIN')
-                    for i, (lib, fp, clip) in enumerate(keys):
-                        if mask & (1 << i):
-                            db.execute('DELETE FROM vectors WHERE clip_id=? AND fingerprint=?', (clip, fp))
-                            missing[lib, fp] += 1
-                    self.assertEqual(counts(), missing)
-                    db.execute('DELETE FROM assets WHERE library_id=?', (self.lid,))
-                    for fp in models:
-                        missing[self.lid, fp] = 0
-                    self.assertEqual(counts(), missing)
-                db.rollback()
-                self.assertEqual(counts(), complete)
+            library_row = db.execute('SELECT * FROM libraries WHERE id=?', (self.lid,)).fetchone()
+            modes = ((1, 'assets'), (1, 'replace'), (1, 'restore'), (0, 'replace'), (0, 'restore'))
+            for foreign_keys, operation in modes:
+                db.execute(f'PRAGMA foreign_keys={foreign_keys}')
+                for mask in range(1 << len(keys)):
+                    with self.subTest(foreign_keys=foreign_keys, operation=operation, mask=mask):
+                        missing = complete.copy()
+                        db.execute('BEGIN')
+                        try:
+                            for i, (lib, fp, clip) in enumerate(keys):
+                                if mask & (1 << i):
+                                    db.execute('DELETE FROM vectors WHERE clip_id=? AND fingerprint=?', (clip, fp))
+                                    missing[lib, fp] += 1
+                            self.assertEqual(counts(), missing)
+                            if foreign_keys:
+                                for fp in models:
+                                    missing[self.lid, fp] = 0
+                            if operation == 'assets':
+                                db.execute('DELETE FROM assets WHERE library_id=?', (self.lid,))
+                            else:
+                                if operation == 'restore':
+                                    db.execute('DELETE FROM libraries WHERE id=?', (self.lid,))
+                                    self.assertEqual(counts(), missing)
+                                db.execute('INSERT OR REPLACE INTO libraries VALUES(?,?,?,?,?,?)', library_row)
+                            self.assertEqual(counts(), missing)
+                        finally:
+                            db.rollback()
+                        self.assertEqual(counts(), complete)
 
     def test_asset_delete_removes_missing_windows_and_changes_index_revision(self):
         self.movie('indexed.mp4')
@@ -1019,7 +1032,7 @@ print(json.dumps(catalog.generation(sys.argv[2], sys.argv[3]), ensure_ascii=True
         self.assertEqual(generation["missing_vectors"], 1)
         self.assertEqual(migrated.search("旧台词", [library_id], 10)[0]["evidence"], "旧台词")
         with closing(sqlite3.connect(database)) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], catalog._GENERATION_SCHEMA_VERSION)
             self.assertEqual(db.execute("SELECT count(*) FROM assets").fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT count(*) FROM clips").fetchone()[0], 3)
             self.assertEqual(db.execute("SELECT count(*) FROM vectors").fetchone()[0], 1)
@@ -1091,13 +1104,47 @@ print(json.dumps(catalog.generation(sys.argv[2], sys.argv[3]), ensure_ascii=True
         generation = migrated.generation(library_id, "migration-model")
         self.assertEqual(generation["missing_vectors"], 1)
         with closing(sqlite3.connect(database)) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], catalog._GENERATION_SCHEMA_VERSION)
             trigger = db.execute(
                 "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='clip_generation_insert'",
             ).fetchone()[0]
             self.assertNotIn("migration_marker", trigger)
             self.assertEqual(db.execute("SELECT count(*) FROM assets").fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT count(*) FROM clips").fetchone()[0], 2)
+
+    def test_version_three_recounts_existing_lanes_and_repairs_the_missing_window(self):
+        source = self.movie()
+        encoder = TestEncoder()
+        self.scan(encoder)
+        with closing(self.connect()) as db, db:
+            lost, retained = db.execute('SELECT clip_id, embedding FROM vectors ORDER BY clip_id').fetchall()
+            db.execute('DELETE FROM vectors WHERE clip_id=?', (lost['clip_id'],))
+            db.execute('UPDATE vector_generations SET missing_vectors=0')
+            db.execute('PRAGMA user_version=3')
+            # An upgrade from v3 should correct counters without reseeding existing lanes.
+            db.execute('''CREATE TRIGGER observe_v3_insert BEFORE INSERT ON vector_generations
+                          BEGIN SELECT RAISE(ABORT, 'unexpected lane insert'); END''')
+        before = self.generation(encoder.fingerprint)
+        self.assertEqual(before['missing_vectors'], 0)
+        self.catalog = Catalog(self.data)
+        recovered = self.generation(encoder.fingerprint)
+        self.assertEqual(recovered['missing_vectors'], 1)
+        for key in ('generation', 'library_generation'):
+            self.assertEqual(recovered[key], before[key])
+        with closing(self.connect()) as db, db:
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 4)
+            db.execute('DROP TRIGGER observe_v3_insert')
+
+        repair = TestEncoder(lambda path, start: [0, 1])
+        with patch('cueback.catalog._media_hash', side_effect=AssertionError('unchanged file rehashed')):
+            state = self.scan(repair)
+        self.assertEqual((state['status'], state['clip_count']), ('ready', 2))
+        self.assertEqual(self.generation(encoder.fingerprint)['missing_vectors'], 0)
+        self.assertTrue(all(clip[0] == source.stem for clip in repair.clips))
+        with closing(self.connect()) as db:
+            vectors = dict(db.execute('SELECT clip_id, embedding FROM vectors'))
+        self.assertEqual(vectors, {retained['clip_id']: retained['embedding'],
+                                   lost['clip_id']: struct.pack('<2f', 0, 1)})
 
     def test_concurrent_processes_do_not_lose_generation_or_missing_updates(self):
         self.movie()

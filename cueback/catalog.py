@@ -26,7 +26,7 @@ _VIDEO = frozenset(".mp4 .m4v .mov .mkv .webm .avi .mpg .mpeg .mpe .m2v .ts .mts
 _SUBTITLE = {".srt", ".vtt"}
 # Self-contained video demuxers. A file submitted as a movie cannot open a playlist's other paths.
 _DEMUXERS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpeg,mpegts,mpegvideo,asf,flv,ogg,mxf"
-_GENERATION_SCHEMA_VERSION = 3
+_GENERATION_SCHEMA_VERSION = 4
 _MANUAL_KIND = "manual"
 _MANUAL_EVIDENCE = "手动选择"
 _MANUAL_MAX_MS = 120_000
@@ -39,6 +39,9 @@ def _missing_windows_sql(library, fingerprint):
                 WHERE a2.library_id={library} AND c2.kind='window'
                   AND NOT EXISTS (SELECT 1 FROM vectors v2
                                   WHERE v2.clip_id=c2.id AND v2.fingerprint={fingerprint}))"""
+
+
+_MISSING_FOR_LANE = _missing_windows_sql("vector_generations.library_id", "vector_generations.fingerprint")
 
 
 def _vector_write_body(*, inserting):
@@ -129,11 +132,12 @@ BEGIN
     ON CONFLICT(library_id) DO UPDATE SET revision=excluded.revision;
 END;
 
+-- A connection with foreign keys disabled can restore a library whose clips still exist.
 CREATE TRIGGER IF NOT EXISTS library_generation_insert AFTER INSERT ON libraries
 BEGIN
     INSERT INTO library_generations(library_id, generation) VALUES(NEW.id, 1)
     ON CONFLICT(library_id) DO UPDATE SET generation=library_generations.generation + 1;
-    UPDATE vector_generations SET generation=generation + 1, missing_vectors=0
+    UPDATE vector_generations SET generation=generation + 1, missing_vectors={_MISSING_FOR_LANE}
     WHERE library_id=NEW.id;
 END;
 
@@ -149,7 +153,7 @@ END;
 CREATE TRIGGER IF NOT EXISTS library_generation_delete AFTER DELETE ON libraries
 BEGIN
     UPDATE library_generations SET generation=generation + 1 WHERE library_id=OLD.id;
-    UPDATE vector_generations SET generation=generation + 1, missing_vectors=0
+    UPDATE vector_generations SET generation=generation + 1, missing_vectors={_MISSING_FOR_LANE}
     WHERE library_id=OLD.id;
 END;
 
@@ -642,25 +646,23 @@ def _migrate_generations(db):
         for name in _GENERATION_TRIGGER_NAMES:
             db.execute(f"DROP TRIGGER IF EXISTS {name}")
         _execute_script(db, _SCHEMA)
-        db.execute("""INSERT OR IGNORE INTO library_generations(library_id, generation)
-                      SELECT id, 1 FROM libraries""")
-        missing = _missing_windows_sql("a.library_id", "v.fingerprint")
-        db.execute(f"""INSERT OR IGNORE INTO vector_generations(
-                          library_id, fingerprint, generation, missing_vectors)
-                      SELECT a.library_id, v.fingerprint, 1, {missing}
-                      FROM vectors v
-                      JOIN clips c ON c.id=v.clip_id
-                      JOIN assets a ON a.id=c.asset_id
-                      WHERE c.kind='window'
-                      GROUP BY a.library_id, v.fingerprint""")
-        # Version 1 kept incremental counters that an INSERT OR REPLACE could
-        # under-count. Reconstruct every known lane from the actual rows.
-        missing = _missing_windows_sql("vector_generations.library_id", "vector_generations.fingerprint")
-        db.execute(f"UPDATE vector_generations SET missing_vectors={missing}")
-        # A restored snapshot retains its revision. Any new write generates a
-        # fresh revision, even when it produces the same numerical generation.
-        db.execute("""INSERT OR IGNORE INTO library_index_revisions(library_id, revision)
-                      SELECT library_id, hex(randomblob(16)) FROM library_generations""")
+        if version < 3:
+            db.execute("""INSERT OR IGNORE INTO library_generations(library_id, generation)
+                          SELECT id, 1 FROM libraries""")
+            missing = _missing_windows_sql("a.library_id", "v.fingerprint")
+            db.execute(f"""INSERT OR IGNORE INTO vector_generations(
+                              library_id, fingerprint, generation, missing_vectors)
+                          SELECT a.library_id, v.fingerprint, 1, {missing}
+                          FROM vectors v
+                          JOIN clips c ON c.id=v.clip_id
+                          JOIN assets a ON a.id=c.asset_id
+                          WHERE c.kind='window'
+                          GROUP BY a.library_id, v.fingerprint""")
+        # Earlier triggers could clear a library's counters while its windows still existed.
+        db.execute(f"UPDATE vector_generations SET missing_vectors={_MISSING_FOR_LANE}")
+        if version < 3:
+            db.execute("""INSERT OR IGNORE INTO library_index_revisions(library_id, revision)
+                          SELECT library_id, hex(randomblob(16)) FROM library_generations""")
         db.execute(f"PRAGMA user_version={_GENERATION_SCHEMA_VERSION}")
 
 
