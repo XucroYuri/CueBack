@@ -108,10 +108,10 @@ class HistoricalRegressions(unittest.TestCase):
                     self.assertEqual(file_signature(inspect_path(alias)), expected)
             fields = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
             original = inspect_path(source)
+            reader = media if hasattr(catalog, '_open_verified_file') else catalog
             for field in fields:
                 changed = SimpleNamespace(**{key: getattr(original, key) + (key == field) for key in fields})
-                metadata = Mock(side_effect=[original, changed])
-                with patch.object(catalog, 'inspect_handle', metadata), patch.object(media, 'inspect_handle', metadata), \
+                with patch.object(reader, 'inspect_handle', side_effect=[original, changed]), \
                      self.assertRaises(FileNotFoundError):
                     catalog._media_hash(source, expected)
             source.write_bytes(data + b'!')
