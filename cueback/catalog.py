@@ -26,19 +26,23 @@ _VIDEO = frozenset(".mp4 .m4v .mov .mkv .webm .avi .mpg .mpeg .mpe .m2v .ts .mts
 _SUBTITLE = {".srt", ".vtt"}
 # Self-contained video demuxers. A file submitted as a movie cannot open a playlist's other paths.
 _DEMUXERS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpeg,mpegts,mpegvideo,asf,flv,ogg,mxf"
-_GENERATION_SCHEMA_VERSION = 4
+_GENERATION_SCHEMA_VERSION = 5
 _MANUAL_KIND = "manual"
 _MANUAL_EVIDENCE = "手动选择"
 _MANUAL_MAX_MS = 120_000
 _CATALOG_CLIP_PROTOCOL = 1
 
 
+def _without_vector_sql(clip, fingerprint):
+    return f"""NOT EXISTS (SELECT 1 FROM vectors v2
+                          WHERE v2.clip_id={clip} AND v2.fingerprint={fingerprint})"""
+
+
 def _missing_windows_sql(library, fingerprint):
     """Count windows without a vector. The operands are SQL expressions or bind placeholders."""
     return f"""(SELECT count(*) FROM clips c2 JOIN assets a2 ON a2.id=c2.asset_id
                 WHERE a2.library_id={library} AND c2.kind='window'
-                  AND NOT EXISTS (SELECT 1 FROM vectors v2
-                                  WHERE v2.clip_id=c2.id AND v2.fingerprint={fingerprint}))"""
+                  AND {_without_vector_sql('c2.id', fingerprint)})"""
 
 
 _MISSING_FOR_LANE = _missing_windows_sql("vector_generations.library_id", "vector_generations.fingerprint")
@@ -168,6 +172,12 @@ CREATE TRIGGER IF NOT EXISTS asset_generation_insert AFTER INSERT ON assets
 BEGIN
     UPDATE library_generations SET generation=generation + 1 WHERE library_id=NEW.library_id;
     UPDATE vector_generations SET generation=generation + 1 WHERE library_id=NEW.library_id;
+    -- Windows imported before their asset start contributing once the asset exists.
+    UPDATE vector_generations SET missing_vectors=missing_vectors + (
+        SELECT count(*) FROM clips c WHERE c.asset_id=NEW.id AND c.kind='window'
+          AND {_without_vector_sql('c.id', 'vector_generations.fingerprint')})
+    WHERE library_id=NEW.library_id
+      AND EXISTS (SELECT 1 FROM clips WHERE asset_id=NEW.id AND kind='window');
 END;
 
 CREATE TRIGGER IF NOT EXISTS asset_insert_guard
@@ -219,7 +229,9 @@ BEGIN
     UPDATE library_generations SET generation=generation + 1
     WHERE library_id=(SELECT library_id FROM assets WHERE id=NEW.asset_id);
     UPDATE vector_generations SET generation=generation + 1,
-        missing_vectors=missing_vectors + (CASE WHEN NEW.kind='window' THEN 1 ELSE 0 END)
+        missing_vectors=missing_vectors + (
+            CASE WHEN NEW.kind='window' AND {_without_vector_sql('NEW.id', 'vector_generations.fingerprint')}
+                 THEN 1 ELSE 0 END)
     WHERE library_id=(SELECT library_id FROM assets WHERE id=NEW.asset_id);
 END;
 
@@ -248,12 +260,7 @@ BEGIN
     WHERE library_id=(SELECT library_id FROM assets WHERE id=OLD.asset_id);
     UPDATE vector_generations SET generation=generation + 1,
         missing_vectors=missing_vectors - (
-            CASE WHEN OLD.kind='window'
-                 AND NOT EXISTS (
-                     SELECT 1 FROM vectors v
-                     WHERE v.clip_id=OLD.id
-                       AND v.fingerprint=vector_generations.fingerprint
-                 )
+            CASE WHEN OLD.kind='window' AND {_without_vector_sql('OLD.id', 'vector_generations.fingerprint')}
                  THEN 1 ELSE 0 END)
     WHERE library_id=(SELECT library_id FROM assets WHERE id=OLD.asset_id);
     DELETE FROM clip_delete_guard WHERE clip_id=OLD.id;
@@ -658,7 +665,7 @@ def _migrate_generations(db):
                           JOIN assets a ON a.id=c.asset_id
                           WHERE c.kind='window'
                           GROUP BY a.library_id, v.fingerprint""")
-        # Earlier triggers could clear a library's counters while its windows still existed.
+        # Recount lanes that earlier triggers could miscount during a restore or an out-of-order import.
         db.execute(f"UPDATE vector_generations SET missing_vectors={_MISSING_FOR_LANE}")
         if version < 3:
             db.execute("""INSERT OR IGNORE INTO library_index_revisions(library_id, revision)

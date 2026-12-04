@@ -13,6 +13,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from itertools import permutations
 from pathlib import Path
 from unittest.mock import patch
 
@@ -814,6 +815,65 @@ print(json.dumps(catalog.generation(sys.argv[2], sys.argv[3]), ensure_ascii=True
                             db.rollback()
                         self.assertEqual(counts(), complete)
 
+    def test_missing_count_matches_window_membership_in_every_import_order(self):
+        other_root = self.base / 'other-library'
+        other_root.mkdir()
+        other = self.catalog.add_library(str(other_root))['id']
+        models = ('first-model', 'second-model')
+        windows = [('first-window', 'imported', 'window', 0, 16_000, 'window'),
+                   ('second-window', 'imported', 'window', 8000, 24_000, 'window')]
+        subtitle = ('cue', 'imported', 'subtitle', 0, 1000, 'subtitle')
+        keys = [(clip[0], model) for clip in windows for model in models]
+        blob = struct.pack('<2f', 1, 0)
+
+        with closing(self.default_connect()) as db:
+            db.execute('PRAGMA foreign_keys=OFF')
+            with db:
+                db.executemany('INSERT INTO models VALUES (?,2)', ((model,) for model in models))
+                db.executemany('INSERT INTO vector_generations VALUES (?, ?, 0, 0)',
+                               ((library, model) for library in (self.lid, other) for model in models))
+            empty = {(library, model): 0 for library in (self.lid, other) for model in models}
+
+            def counts():
+                return {(library, model): count for library, model, count in db.execute(
+                    'SELECT library_id,fingerprint,missing_vectors FROM vector_generations')}
+
+            for order in permutations(('asset', 'clips', 'vectors')):
+                for mask in range(1 << len(keys)):
+                    with self.subTest(order=order, mask=mask):
+                        supplied = {key for i, key in enumerate(keys) if mask & (1 << i)}
+                        db.execute('BEGIN')
+                        try:
+                            inserted = set()
+                            for action in order:
+                                if action == 'asset':
+                                    db.execute('INSERT INTO assets VALUES (?,?,?,?,?,?,?,?)',
+                                               ('imported', self.lid, 'imported.mp4', 'imported',
+                                                'revision', 'signature', 'subtitles', 24_000))
+                                elif action == 'clips':
+                                    db.executemany('INSERT INTO clips VALUES (?,?,?,?,?,?)', [*windows, subtitle])
+                                else:
+                                    db.executemany('INSERT INTO vectors VALUES (?,?,?)',
+                                                   ((clip, model, blob) for clip, model in [*sorted(supplied),
+                                                                                         ('cue', models[0])]))
+                                inserted.add(action)
+                                expected = empty.copy()
+                                if {'asset', 'clips'} <= inserted:
+                                    for model in models:
+                                        expected[self.lid, model] = sum(
+                                            'vectors' not in inserted or (clip[0], model) not in supplied
+                                            for clip in windows
+                                        )
+                                self.assertEqual(counts(), expected)
+                            self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
+                            db.execute('DELETE FROM clips WHERE asset_id=?', ('imported',))
+                            self.assertEqual(counts(), empty)
+                            db.executemany('INSERT INTO clips VALUES (?,?,?,?,?,?)', [*windows, subtitle])
+                            self.assertEqual(counts(), expected)
+                        finally:
+                            db.rollback()
+                        self.assertEqual(counts(), empty)
+
     def test_asset_delete_removes_missing_windows_and_changes_index_revision(self):
         self.movie('indexed.mp4')
         self.scan(TestEncoder())
@@ -1132,7 +1192,7 @@ print(json.dumps(catalog.generation(sys.argv[2], sys.argv[3]), ensure_ascii=True
         for key in ('generation', 'library_generation'):
             self.assertEqual(recovered[key], before[key])
         with closing(self.connect()) as db, db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 4)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], catalog._GENERATION_SCHEMA_VERSION)
             db.execute('DROP TRIGGER observe_v3_insert')
 
         repair = TestEncoder(lambda path, start: [0, 1])
@@ -1145,6 +1205,34 @@ print(json.dumps(catalog.generation(sys.argv[2], sys.argv[3]), ensure_ascii=True
             vectors = dict(db.execute('SELECT clip_id, embedding FROM vectors'))
         self.assertEqual(vectors, {retained['clip_id']: retained['embedding'],
                                    lost['clip_id']: struct.pack('<2f', 0, 1)})
+
+    def test_version_four_migration_recounts_windows_imported_before_assets(self):
+        encoder = TestEncoder()
+        self.movie()
+        self.scan(encoder)
+        asset = ('imported', self.lid, 'imported.mp4', 'imported', 'r', 'sig', 'sub', 1000)
+        clip = ('imported-clip', asset[0], 'window', 0, 1000, 'window')
+        with closing(self.default_connect()) as db, db:
+            db.execute('PRAGMA foreign_keys=OFF')
+            db.execute('DROP TRIGGER asset_generation_insert')
+            db.execute('''CREATE TRIGGER asset_generation_insert AFTER INSERT ON assets
+                          BEGIN
+                              UPDATE library_generations SET generation=generation+1 WHERE library_id=NEW.library_id;
+                              UPDATE vector_generations SET generation=generation+1 WHERE library_id=NEW.library_id;
+                          END''')
+            db.execute('INSERT INTO clips VALUES (?,?,?,?,?,?)', clip)
+            db.execute('INSERT INTO assets VALUES (?,?,?,?,?,?,?,?)', asset)
+            db.execute('PRAGMA user_version=4')
+            self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
+        self.assertEqual(self.generation(encoder.fingerprint)['missing_vectors'], 0)
+        self.catalog = Catalog(self.data)
+        self.assertEqual(self.generation(encoder.fingerprint)['missing_vectors'], 1)
+        with closing(self.default_connect()) as db, db:
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 5)
+            db.execute('DELETE FROM assets WHERE id=?', (asset[0],))
+            db.execute('INSERT INTO clips VALUES (?,?,?,?,?,?)', clip)
+            db.execute('INSERT INTO assets VALUES (?,?,?,?,?,?,?,?)', asset)
+        self.assertEqual(self.generation(encoder.fingerprint)['missing_vectors'], 1)
 
     def test_concurrent_processes_do_not_lose_generation_or_missing_updates(self):
         self.movie()
