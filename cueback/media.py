@@ -446,22 +446,33 @@ class PreviewCache:
             raise RuntimeError('无法生成此媒体的预览，请检查源片和 FFmpeg 编码器。')
 
     def _trim(self, keep):
-        files = sorted(self.root.glob('*.mp4'), key=lambda f: f.stat().st_mtime)
-        total = sum(f.stat().st_size for f in self.root.iterdir() if f.is_file())
-        for movie in files:
-            if total <= self.limit:
-                break
+        total, movies = 0, {}
+        with os.scandir(self.root) as entries:
+            for entry in entries:
+                try:
+                    info = entry.stat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    total += info.st_size
+                if os.path.normcase(entry.name).endswith('.mp4'):
+                    movies[entry.name] = info.st_mtime
+        if total <= self.limit:
+            return
+        for name in sorted(movies, key=movies.__getitem__):
+            movie = self.root / name
             if movie == keep:
                 continue
             for path in (movie, movie.with_suffix('.jpg')):
-                if path.parent.resolve() != self.root.resolve() or not path.is_file():
-                    continue
                 try:
-                    size = path.stat().st_size
-                    path.unlink()
-                    total -= size
-                except PermissionError:  # Windows may still have an open playback handle.
+                    info = path.stat()
+                    if stat.S_ISREG(info.st_mode):
+                        path.unlink()
+                        total -= info.st_size
+                except (FileNotFoundError, PermissionError):  # Windows playback may hold an open handle.
                     pass
+            if total <= self.limit:
+                break
 
     def close(self):
         self.pool.shutdown(wait=True, cancel_futures=True)

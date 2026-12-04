@@ -1,4 +1,6 @@
 from array import array
+from contextlib import closing
+from itertools import accumulate, permutations, product
 from pathlib import Path
 import json
 from subprocess import run, check_output, PIPE, DEVNULL
@@ -23,6 +25,61 @@ def wait_preview(cache, clip, timeout=20):
             return state
         sleep(.05)
     return state
+
+
+class PreviewCacheBudgetTests(unittest.TestCase):
+    def test_trimming_evicts_an_oldest_prefix_of_pairs_and_preserves_the_new_preview(self):
+        sizes = {'a.mp4': 4, 'a.jpg': 2, 'b.mp4': 7, 'c.mp4': 6, 'c.jpg': 3, 'extra.bin': 2}
+        movies = ('a.mp4', 'b.mp4', 'c.mp4')
+        total = sum(sizes.values())
+        cases = product(permutations(movies), movies, (0, 8, 13, total - 1, total, total + 1))
+        for order, keep, limit in cases:
+            with self.subTest(order=order, keep=keep, limit=limit), TemporaryDirectory() as folder, \
+                 closing(PreviewCache(Path(folder).resolve(), byte_limit=limit)) as cache:
+                for name, size in sizes.items():
+                    (cache.root / name).write_bytes(bytes(size))
+                staging = cache.root / 'rendering'
+                staging.mkdir()
+                (staging / 'waiting.mp4').write_bytes(bytes(total + 1))
+                for age, name in enumerate(order, 1):
+                    os.utime(cache.root / name, (1_700_000_000 + age,) * 2)
+
+                pairs = [(name, Path(name).with_suffix('.jpg').name) for name in order if name != keep]
+                totals = accumulate((sum(sizes.get(entry, 0) for entry in pair) for pair in pairs), initial=0)
+                cutoff = next((i for i, removed in enumerate(totals) if total - removed <= limit), len(pairs))
+                evicted = {entry for pair in pairs[:cutoff] for entry in pair}
+                self.assertEqual(cache.root.resolve().parent, Path(folder).resolve())
+                cache._trim(cache.root / keep)
+                self.assertEqual({entry.name for entry in cache.root.iterdir()},
+                                 (sizes.keys() - evicted) | {'rendering'})
+                self.assertEqual((staging / 'waiting.mp4').stat().st_size, total + 1)
+
+    def test_a_failed_unlink_does_not_reduce_the_reported_cache_size(self):
+        with TemporaryDirectory() as folder, closing(PreviewCache(Path(folder).resolve(), byte_limit=10)) as cache:
+            busy, removable, keep = (cache.root / f'{name}.mp4' for name in ('busy', 'old', 'new'))
+            for age, movie in enumerate((busy, removable, keep), 1):
+                movie.write_bytes(b'film')
+                movie.with_suffix('.jpg').write_bytes(b'jp')
+                os.utime(movie, (1_700_000_000 + age,) * 2)
+            unlink = Path.unlink
+
+            def unlink_if_available(path):
+                if path == busy:
+                    raise PermissionError('playback still has the preview open')
+                return unlink(path)
+
+            with patch.object(Path, 'unlink', unlink_if_available):
+                cache._trim(keep)
+            self.assertEqual(set(cache.root.iterdir()), {busy, keep, keep.with_suffix('.jpg')})
+
+    @unittest.skipUnless(os.name == 'posix', 'uses a dangling symlink as an unavailable cache entry')
+    def test_missing_cache_entry_does_not_abort_cleanup(self):
+        with TemporaryDirectory() as folder, closing(PreviewCache(Path(folder).resolve())) as cache:
+            keep = cache.root / 'current.mp4'
+            keep.write_bytes(b'current preview')
+            (cache.root / 'unavailable.mp4').symlink_to(cache.root / 'absent')
+            cache._trim(keep)
+            self.assertEqual(keep.read_bytes(), b'current preview')
 
 
 def conservative_render(clip, path):
