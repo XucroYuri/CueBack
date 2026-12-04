@@ -225,6 +225,41 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(self.hits("秘密备注"), [])
         self.assertEqual(self.hits("越界对白"), [])
 
+    def test_browse_keeps_global_order_and_skips_stale_media_before_the_limit(self):
+        other = self.base / 'second-library'
+        hidden = self.base / 'hidden-library'
+        other.mkdir()
+        hidden.mkdir()
+        libraries = {root: self.catalog.add_library(str(root))['id'] for root in (self.root, other, hidden)}
+        obsolete = self.root / '00 obsolete.mp4'
+        expected = []
+        with patch.object(catalog, '_duration_ms', return_value=24_000):
+            for root, titles in ((self.root, ('00 obsolete', 'Same Title', '雨')),
+                                 (other, ('Same Title', 'Zebra', '🎥')),
+                                 (hidden, ('00 hidden',))):
+                for title in titles:
+                    name = f'{title}.mp4'
+                    (root / name).write_bytes(b'indexed media')
+                    if root != hidden and root / name != obsolete:
+                        expected.append((title, catalog._id(libraries[root], name), libraries[root]))
+                (root / f'{titles[-1]}.srt').write_text(
+                    '1\n00:00:00,000 --> 00:00:01,000\nSubtitle at zero\n', encoding='utf-8',
+                )
+                self.catalog.scan(libraries[root])
+
+        obsolete.write_bytes(b'a replacement with a different size')
+        encoder = TestEncoder()
+        for max_merge_libraries in (1, 32):
+            with self.subTest(max_merge_libraries=max_merge_libraries), \
+                 patch.object(catalog, '_MAX_BROWSE_MERGE_LIBRARIES', max_merge_libraries):
+                scope = [libraries[other], self.lid, libraries[other]]
+                for limit in (1, 3, 20):
+                    hits = self.catalog.search('  ', scope, limit, encoder)
+                    self.assertEqual([(hit['title'], hit['asset_id'], hit['library_id']) for hit in hits],
+                                     sorted(expected)[:limit])
+                    self.assertTrue(all(hit['kind'] == 'window' and hit['start_ms'] == 0 for hit in hits))
+        self.assertEqual(encoder.queries, [])
+
     def test_variable_frame_timestamps_and_nonzero_origin(self):
         # Five presentations at 0, 0.25, 1, 2.25, 4 seconds, plus one 0.25 s frame duration.
         movie(self.root / "节奏.mp4", "1.25", offset=7,
@@ -636,6 +671,40 @@ print(json.dumps(catalog.generation(sys.argv[2], sys.argv[3]), ensure_ascii=True
             db.execute("UPDATE libraries SET scan_token='token-only', status='scanning' WHERE id=?",
                        (self.lid,))
         self.assertEqual(self.catalog.generation(self.lid, encoder.fingerprint), before)
+
+    def test_opening_an_existing_catalog_adds_the_browse_index_without_changing_epochs(self):
+        self.movie()
+        self.scan(TestEncoder())
+        before = self.generation()
+        hits = self.catalog.search('', [self.lid], 5)
+        with closing(self.connect()) as db, db:
+            schema_version = db.execute('PRAGMA user_version').fetchone()[0]
+            db.execute('DROP INDEX IF EXISTS asset_browse')
+        self.assertEqual(self.catalog.search('', [self.lid], 5), hits)
+
+        reopened = Catalog(self.data)
+        with closing(reopened._connect()) as db:
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], schema_version)
+            columns = [row['name'] for row in db.execute('PRAGMA index_info(asset_browse)')]
+            self.assertEqual(columns, ['library_id', 'title', 'id'])
+        self.assertEqual(reopened.generation(self.lid, 'test-v1'), before)
+        self.assertEqual(reopened.search('', [self.lid], 5), hits)
+
+    def test_catalog_can_browse_a_read_only_snapshot_without_the_optional_index(self):
+        class ReadOnlyCatalog(Catalog):
+            def _connect(self):
+                db = sqlite3.connect(self._database.as_uri() + '?mode=ro', uri=True)
+                db.row_factory = sqlite3.Row
+                return db
+
+        self.movie()
+        self.scan()
+        expected = self.catalog.search('', [self.lid], 5)
+        self.assertEqual(len(expected), 1)
+        with closing(self.connect()) as db, db:
+            db.execute('DROP INDEX IF EXISTS asset_browse')
+        read_only = ReadOnlyCatalog(self.data)
+        self.assertEqual(read_only.search('', [self.lid], 5), expected)
 
     def test_subtitle_and_source_changes_are_monotonic_and_atomic(self):
         source = self.movie()

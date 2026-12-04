@@ -357,12 +357,21 @@ SELECT l.id, l.name, l.path, l.status,
         WHERE a.library_id = l.id) AS clip_count
 FROM libraries l
 """
-_RESULT = """
+_CLIP_COLUMNS = """
 SELECT c.id, a.library_id, a.id AS asset_id, a.revision, a.title,
        c.start_ms, c.end_ms, a.duration_ms, c.evidence, c.kind,
        l.path AS root, a.relpath, a.file_sig
+"""
+_RESULT = _CLIP_COLUMNS + """
 FROM clips c JOIN assets a ON a.id = c.asset_id JOIN libraries l ON l.id = a.library_id
 """
+_BROWSE_LIBRARY = _CLIP_COLUMNS + """
+FROM assets a
+CROSS JOIN clips c ON c.asset_id = a.id AND c.kind = 'window' AND c.start_ms = 0
+CROSS JOIN libraries l ON l.id = a.library_id
+WHERE a.library_id = ?
+"""
+_MAX_BROWSE_MERGE_LIBRARIES = 32
 _LOCKS = weakref.WeakValueDictionary()
 _LOCK_GUARD = threading.Lock()
 
@@ -986,6 +995,17 @@ def _select_results(rows, query, limit):
     return results
 
 
+def _browse_rows(db):
+    libraries = tuple(row[0] for row in db.execute(
+        'SELECT id FROM scope LIMIT ?', (_MAX_BROWSE_MERGE_LIBRARIES + 1,)))
+    if 0 < len(libraries) <= _MAX_BROWSE_MERGE_LIBRARIES:
+        # SQLite merges the sorted index scans as the result selector consumes rows.
+        sources = ' UNION ALL '.join([_BROWSE_LIBRARY] * len(libraries))
+        return db.execute(sources + ' ORDER BY title, asset_id', libraries)
+    return db.execute(_RESULT + """ WHERE a.library_id IN (SELECT id FROM scope)
+                      AND c.kind='window' AND c.start_ms=0 ORDER BY a.title,a.id""")
+
+
 class Catalog:
     def __init__(self, data_dir: Path):
         directory = Path(data_dir).expanduser().resolve()
@@ -994,6 +1014,11 @@ class Catalog:
         with _lock_for(self._database), closing(self._connect()) as db:
             db.execute("PRAGMA journal_mode=WAL")
             _migrate_generations(db)
+            try:
+                db.execute("CREATE INDEX IF NOT EXISTS asset_browse ON assets(library_id, title, id)")
+            except sqlite3.OperationalError:
+                # Read-only snapshots can browse without this optional index.
+                pass
 
     def _connect(self):
         db = sqlite3.connect(self._database, timeout=30)
@@ -1174,18 +1199,15 @@ class Catalog:
             db.execute("BEGIN")
             db.execute("CREATE TEMP TABLE scope (id TEXT PRIMARY KEY)")
             for library_id in dict.fromkeys(library_ids):
-                lib = db.execute("SELECT path,status FROM libraries WHERE id=?", (library_id,)).fetchone()
+                lib = db.execute("SELECT path,status,root_key FROM libraries WHERE id=?", (library_id,)).fetchone()
                 if lib is None:
                     raise KeyError(library_id)
                 root_info = _root_info(Path(lib['path']))
-                if lib['status'] != 'offline' and root_info is not None:
-                    stored = db.execute('SELECT root_key FROM libraries WHERE id=?', (library_id,)).fetchone()
-                    if stored and stored['root_key'] == _root_key(root_info):
-                        db.execute('INSERT INTO scope VALUES (?)', (library_id,))
+                if lib['status'] != 'offline' and root_info is not None and lib['root_key'] == _root_key(root_info):
+                    db.execute('INSERT INTO scope VALUES (?)', (library_id,))
             if not query:
-                rows = db.execute(_RESULT + """ WHERE a.library_id IN (SELECT id FROM scope)
-                                  AND c.kind='window' AND c.start_ms=0 ORDER BY a.title,a.id""")
-                return _select_results(rows, query, limit)
+                with closing(_browse_rows(db)) as rows:
+                    return _select_results(rows, query, limit)
             model_query = None
             if encoder is not None:
                 fingerprint = _fingerprint(encoder)
