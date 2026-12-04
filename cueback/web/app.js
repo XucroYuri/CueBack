@@ -252,6 +252,10 @@
       choose.title = lib.name;
       const words = element('span');
       words.append(element('strong', '', lib.name), element('small', '', `${status}　${lib.asset_count} 部 / ${lib.clip_count} 段`));
+      if (lib.encoding_windows?.total) {
+        const { completed, total } = lib.encoding_windows;
+        words.append(element('small', '', `本片编码 ${completed} / ${total} 窗`));
+      }
       choose.append(icon(selected ? 'check' : 'folder'), words);
       row.append(choose);
       if (state.caps?.can_scan ?? state.caps?.can_manage) {

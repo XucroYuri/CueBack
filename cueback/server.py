@@ -283,6 +283,7 @@ class Application:
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='cueback-index')
         self.lock = Lock()
         self.queued = {}
+        self.window_counts = {}
         self.failed_scans = set()
         self.streams = BoundedSemaphore(4)
         self.login_slots = BoundedSemaphore(4)
@@ -298,6 +299,10 @@ class Application:
         return sqlite3.connect(self.favorites, timeout=10)
 
     def scan(self, library_id):
+        def record_windows(completed, total):
+            with self.lock:
+                self.window_counts[library_id] = {'completed': completed, 'total': total}
+
         def run():
             with self.lock:
                 self.queued[library_id] = 'scanning'
@@ -309,13 +314,14 @@ class Application:
                         raise KeyError(library_id)
                     with self.directories.checked(Path(library['path'])):
                         pass
-                self.catalog.scan(library_id, encoder=self.encoder)
+                self.catalog.scan(library_id, encoder=self.encoder, on_windows=record_windows)
             except Exception as exc:
                 failed = True
                 print(f'索引任务失败 {library_id}: {exc}', file=sys.stderr, flush=True)
             finally:
                 with self.lock:
                     self.queued.pop(library_id)
+                    self.window_counts.pop(library_id, None)
                     if failed:
                         self.failed_scans.add(library_id)
         with self.lock:
@@ -619,6 +625,8 @@ class Handler(BaseHTTPRequestHandler):
                     for row in libraries:
                         if row['id'] in self.app.queued:
                             row['status'] = self.app.queued[row['id']]
+                            if row['id'] in self.app.window_counts:
+                                row['encoding_windows'] = self.app.window_counts[row['id']]
                         elif row['id'] in self.app.failed_scans and row['status'] != 'offline':
                             row['status'] = 'error'
                         if self.app.access.config:

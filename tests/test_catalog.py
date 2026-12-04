@@ -440,7 +440,9 @@ class CatalogTests(unittest.TestCase):
                         db.executemany('DELETE FROM vectors WHERE clip_id=? AND fingerprint=?',
                                        [(row['id'], encoder.fingerprint) for row in missing])
                     encoder.clips.clear()
-                    self.catalog.scan(self.lid, encoder)
+                    progress = []
+                    self.catalog.scan(self.lid, encoder, on_windows=lambda done, total: progress.append((done, total)))
+                    self.assertEqual(progress, [(done, len(missing)) for done in range(len(missing) + 1)])
                     self.assertEqual([start for _, start, _ in encoder.clips], [row['start_ms'] for row in missing])
                     self.assertEqual([tuple(row) for row in db.execute(sql, (encoder.fingerprint,))], original)
                     self.assertEqual(self.catalog.generation(self.lid, encoder.fingerprint)['missing_vectors'], 0)
@@ -478,6 +480,34 @@ class CatalogTests(unittest.TestCase):
             with self.assertRaisesRegex(ModelError, "runtime unavailable"):
                 self.hits("a", retry)
             self.assertEqual(len(self.hits("", retry)), 2)
+
+    def test_catalog_is_browsable_while_first_film_is_encoding(self):
+        for name in ('a', 'b', 'c'):
+            (self.root / (name + '.mp4')).write_bytes(name.encode())
+        entered, release = threading.Event(), threading.Event()
+
+        def slow(path, start):
+            entered.set()
+            if not release.wait(10):
+                raise RuntimeError('encoder wait timed out')
+            return [1, 0]
+
+        encoder = TestEncoder(slow)
+        with patch('cueback.catalog._duration_ms', return_value=1000), ThreadPoolExecutor(1) as pool:
+            future = pool.submit(self.catalog.scan, self.lid, encoder)
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual([row['title'] for row in self.hits()], ['a', 'b', 'c'])
+                self.assertEqual(self.hits('c')[0]['kind'], 'title')
+                # An asset changed after discovery must not inherit the previously queued revision.
+                (self.root / 'b.mp4').write_bytes(b'updated between phases')
+            finally:
+                release.set()
+            with self.assertRaises(CatalogError):
+                future.result(timeout=5)
+        self.assertEqual([name for name, *_ in encoder.clips], ['a', 'c'])
+        self.assertEqual([row['title'] for row in self.hits()], ['a', 'c'])
+        self.assertEqual(self.catalog.libraries()[0]['status'], 'error')
 
     def test_slow_encoder_allows_other_libraries_to_publish_and_readers_to_browse(self):
         second = self.base / "第二库"

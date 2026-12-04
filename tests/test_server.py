@@ -408,7 +408,8 @@ class TeamDirectoryTests(LocalServerTest):
     def test_scan_failure_is_reported_and_retry_recovers(self):
         entered, proceed = Event(), Event()
 
-        def fail_scan(library_id, **kwargs):
+        def fail_scan(library_id, *, on_windows, **kwargs):
+            on_windows(2, 5)
             entered.set()
             if not proceed.wait(10):
                 raise RuntimeError('test timed out')
@@ -429,10 +430,17 @@ class TeamDirectoryTests(LocalServerTest):
                 with self.team_req('/api/libraries', 'POST', {'path': str(self.child)}) as response:
                     library = json.load(response)['library']
                 self.assertTrue(entered.wait(5))
-                self.assertEqual(read_status(), 'scanning')
+                with self.team_req('/api/libraries') as response:
+                    row, = json.load(response)['libraries']
+                self.assertEqual(row['status'], 'scanning')
+                self.assertEqual(row['encoding_windows'], {'completed': 2, 'total': 5})
+                with self.team_req('/api/libraries', role='viewer') as response:
+                    self.assertEqual(json.load(response)['libraries'], [])
             finally:
                 proceed.set()
             wait_status('error')
+            with self.team_req('/api/libraries') as response:
+                self.assertNotIn('encoding_windows', json.load(response)['libraries'][0])
         with self.team_req(f"/api/libraries/{library['id']}/scan", 'POST') as response:
             self.assertEqual(response.status, 202)
         wait_status('ready')

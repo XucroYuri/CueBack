@@ -726,11 +726,11 @@ def _ensure_vector_generation(db, library_id, fingerprint):
                    (library_id, fingerprint, library_id, fingerprint))
 
 
-def _index_file(db, library_id, token, root, source, sidecars, encoder):
+def _index_file(db, library_id, token, root, source, sidecars):
     relpath = source.relative_to(root).as_posix()
     asset_id = _id(library_id, relpath)
     with db:
-        db.execute("INSERT INTO seen VALUES (?)", (asset_id,))
+        db.execute("INSERT INTO seen(id) VALUES (?)", (asset_id,))
     old = db.execute("SELECT * FROM assets WHERE id=?", (asset_id,)).fetchone()
     file_sig = _signature(_stat(source))
     sub_sig = _subtitle_signature(sidecars)
@@ -767,8 +767,7 @@ def _index_file(db, library_id, token, root, source, sidecars, encoder):
             raise CatalogError("素材在扫描期间发生变化")
         with _publication(db, library_id, token):
             db.execute("UPDATE assets SET file_sig=? WHERE id=?", (file_sig, asset_id))
-    if encoder is not None:
-        _index_vectors(db, library_id, token, asset_id, source, file_sig, encoder)
+    return asset_id, file_sig
 
 
 def _fingerprint(encoder) -> str:
@@ -811,7 +810,7 @@ def _encode_clip(encoder, source, start, end, file_sig):
     return _encode(encoder, "encode_clip", source, start, end)
 
 
-def _index_vectors(db, library_id, token, asset_id, source, file_sig, encoder):
+def _index_vectors(db, library_id, token, asset_id, source, file_sig, encoder, on_windows):
     fingerprint = _fingerprint(encoder)
     _ensure_vector_generation(db, library_id, fingerprint)
     # Snapshot only missing intervals into TEMP, releasing the main read snapshot before inference.
@@ -821,13 +820,16 @@ def _index_vectors(db, library_id, token, asset_id, source, file_sig, encoder):
                                 WHERE asset_id=? AND kind='window' AND NOT EXISTS (
                                     SELECT 1 FROM vectors v WHERE v.clip_id=c.id AND v.fingerprint=?)
                                 ORDER BY c.start_ms""", (asset_id, fingerprint)).rowcount
+    if on_windows is not None:
+        on_windows(0, missing)
     if not missing:
         return
     model = db.execute("SELECT dimensions FROM models WHERE fingerprint=?", (fingerprint,)).fetchone()
     dimensions = model[0] if model else None
     with db:
         db.execute("DELETE FROM staged_vectors")
-        for clip_id, start, end in db.execute('SELECT clip_id,start_ms,end_ms FROM missing_windows ORDER BY rowid'):
+        intervals = db.execute('SELECT clip_id,start_ms,end_ms FROM missing_windows ORDER BY rowid')
+        for completed, (clip_id, start, end) in enumerate(intervals, start=1):
             if _signature(_stat(source)) != file_sig:
                 raise CatalogError("素材在编码期间发生变化")
             unit = _encode_clip(encoder, source, start, end, file_sig)
@@ -837,6 +839,8 @@ def _index_vectors(db, library_id, token, asset_id, source, file_sig, encoder):
                 raise ModelError("同一模型指纹产生了不同维数的向量")
             data = struct.pack(f"<{dimensions}f", *unit)
             db.execute("INSERT INTO staged_vectors VALUES (?,?)", (clip_id, data))
+            if on_windows is not None:
+                on_windows(completed, missing)
     if _signature(_stat(source)) != file_sig:
         raise CatalogError("素材在编码期间发生变化")
     with _publication(db, library_id, token):
@@ -1106,7 +1110,7 @@ class Catalog:
 
     get_generation = generation
 
-    def scan(self, library_id: str, encoder=None) -> dict:
+    def scan(self, library_id: str, encoder=None, *, on_windows=None) -> dict:
         if not isinstance(library_id, str):
             raise ValueError("片库 ID 无效")
         with _lock_for(self._database, library_id), closing(self._connect()) as db:
@@ -1117,7 +1121,7 @@ class Catalog:
             token = uuid.uuid4().hex
             with db:
                 db.execute("UPDATE libraries SET scan_token=? WHERE id=?", (token, library_id))
-            db.executescript("""CREATE TEMP TABLE seen (id TEXT PRIMARY KEY);
+            db.executescript("""CREATE TEMP TABLE seen (id TEXT PRIMARY KEY, relpath TEXT, file_sig TEXT);
                               CREATE TEMP TABLE staged_clips AS SELECT * FROM clips WHERE 0;
                               CREATE UNIQUE INDEX temp.staged_id ON staged_clips(id);
                               CREATE TEMP TABLE missing_windows (clip_id TEXT, start_ms INTEGER, end_ms INTEGER);
@@ -1133,7 +1137,11 @@ class Catalog:
                         if _root_key(_stat(root, directory=True)) != _root_key(initial):
                             raise OSError("片库根目录在扫描期间发生变化")
                         try:
-                            _index_file(db, library_id, token, root, source, sidecars, encoder)
+                            asset_id, file_sig = _index_file(db, library_id, token, root, source, sidecars)
+                            if encoder is not None:
+                                with db:
+                                    db.execute('UPDATE seen SET relpath=?,file_sig=? WHERE id=?',
+                                               (source.relative_to(root).as_posix(), file_sig, asset_id))
                         except _Superseded:
                             raise
                         except (OSError, CatalogError) as exc:
@@ -1145,6 +1153,28 @@ class Catalog:
                 except OSError as exc:
                     error = error or exc
                     error_count += 1
+            # The TEMP table records only metadata that was successfully published. Read it in
+            # discovery order; inference holds no main-database read snapshot between assets.
+            if encoder is not None and initial is not None:
+                for asset_id, relpath, file_sig in db.execute(
+                    'SELECT id,relpath,file_sig FROM seen WHERE relpath IS NOT NULL ORDER BY rowid'
+                ):
+                    current = _root_info(root)
+                    if current is None or _root_key(current) != row['root_key']:
+                        complete = False
+                        error = error or CatalogError('片库根目录在编码期间发生变化')
+                        error_count += 1
+                        break
+                    source = root / relpath
+                    try:
+                        if _signature(_stat(source)) != file_sig:
+                            raise CatalogError('素材在等待编码时发生变化')
+                        _index_vectors(db, library_id, token, asset_id, source, file_sig, encoder, on_windows)
+                    except _Superseded:
+                        raise
+                    except (OSError, CatalogError) as exc:
+                        error = error or exc
+                        error_count += 1
             current = _root_info(root)
             online = initial and current and _root_key(current) == _root_key(initial)
             # A disconnected mount can leave an empty directory at the same pathname.
