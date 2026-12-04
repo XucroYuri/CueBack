@@ -19,13 +19,11 @@ from contextlib import closing, contextmanager
 from fractions import Fraction
 from pathlib import Path
 
-from .media import executable, file_signature, inspect_handle, inspect_path
+from .media import _input_args, executable, file_signature, inspect_handle, inspect_path, pin_source
 
 
 _VIDEO = frozenset(".mp4 .m4v .mov .mkv .webm .avi .mpg .mpeg .mpe .m2v .ts .mts .m2ts .wmv .asf .flv .3gp .3g2 .ogv .vob .mxf".split())
 _SUBTITLE = {".srt", ".vtt"}
-# Self-contained video demuxers. A file submitted as a movie cannot open a playlist's other paths.
-_DEMUXERS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpeg,mpegts,mpegvideo,asf,flv,ogg,mxf"
 _GENERATION_SCHEMA_VERSION = 3
 _MANUAL_KIND = "manual"
 _MANUAL_EVIDENCE = "手动选择"
@@ -477,15 +475,15 @@ def _number(value):
         return None
 
 
-def _duration_ms(path: Path) -> int:
+def _duration_ms(path: Path, *, expected_file_sig=None) -> int:
     fields = ("format=format_name,start_time,duration:stream=codec_type,start_pts,start_time,"
               "time_base,duration_ts,duration:stream_disposition=attached_pic")
     try:
-        probe = subprocess.run(
-            [executable("ffprobe"), "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", _DEMUXERS,
-             "-show_entries", fields, "-of", "json", str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, check=True, timeout=90,
-        )
+        with pin_source({'path': path, 'file_sig': expected_file_sig}) as (source, options):
+            command = [executable('ffprobe'), '-v', 'error', '-show_entries', fields, '-of', 'json',
+                       *_input_args(source['path'])]
+            probe = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   check=True, timeout=90, **{'stdin': subprocess.DEVNULL, **options})
         data = json.loads(probe.stdout)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         raise CatalogError(f"ffprobe 无法读取 {path.name}") from exc
@@ -737,9 +735,7 @@ def _index_file(db, library_id, token, root, source, sidecars, encoder):
     same_file = old is not None and old["file_sig"] == file_sig
     revision = old["revision"] if same_file else _media_hash(source, file_sig)
     new_revision = old is None or old["revision"] != revision
-    if new_revision and _signature(_stat(source)) != file_sig:
-        raise CatalogError("素材在扫描期间发生变化")
-    duration_ms = _duration_ms(source) if new_revision else old["duration_ms"]
+    duration_ms = _duration_ms(source, expected_file_sig=file_sig) if new_revision else old["duration_ms"]
     if new_revision or sub_sig != old["subtitle_sig"]:
         # Only TEMP receives writes while reading subtitles or generating windows.
         with db:

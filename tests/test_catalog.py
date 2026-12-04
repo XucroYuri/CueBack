@@ -240,6 +240,46 @@ class CatalogTests(unittest.TestCase):
         clip, = self.hits()
         self.assertEqual(clip["duration_ms"], 4000)
 
+    @unittest.skipUnless(os.name == 'posix', 'requires directory rename with an open media handle')
+    def test_probe_uses_the_indexed_file_when_its_directory_temporarily_moves(self):
+        original = movie(self.root / 'film.mp4', '2')
+        replacement = self.base / 'replacement'
+        parked = self.base / 'parked'
+        replacement.mkdir()
+        movie(replacement / original.name, '9')
+        self.assertTrue(all(path.parent == self.base and path.resolve() == path
+                            for path in (self.root, replacement, parked)))
+        signature = catalog._signature(catalog._stat(original))
+        revision = catalog._media_hash(original, signature)
+        run = subprocess.run
+
+        def swap_during_probe(command, **options):
+            self.assertEqual(Path(command[0]).stem, 'ffprobe')
+            self.root.rename(parked)
+            replacement.rename(self.root)
+            try:
+                return run(command, **options)
+            finally:
+                self.root.rename(replacement)
+                parked.rename(self.root)
+
+        with patch.object(catalog.subprocess, 'run', side_effect=swap_during_probe) as probe:
+            self.assertEqual(self.catalog.scan(self.lid)['status'], 'ready')
+        probe.assert_called_once()
+        clip, = self.hits()
+        self.assertEqual((clip['revision'], clip['duration_ms']), (revision, 2000))
+        self.assertEqual(catalog._signature(catalog._stat(original)), signature)
+
+    def test_duration_probe_rejects_a_source_changed_before_opening(self):
+        source = self.root / 'film.mp4'
+        source.write_bytes(b'original')
+        signature = catalog._signature(catalog._stat(source))
+        source.write_bytes(b'different revision')
+        with patch.object(catalog.subprocess, 'run') as probe:
+            with self.assertRaises(CatalogError):
+                catalog._duration_ms(source, expected_file_sig=signature)
+            probe.assert_not_called()
+
     def test_persistence_subtitle_edits_and_source_replacement(self):
         source = movie(self.root / "长镜头.mp4", "4.5")
         sub = source.with_suffix(".srt")
@@ -390,7 +430,7 @@ class CatalogTests(unittest.TestCase):
             return [6, 8] if path.stem == "短片" else [1, 0]
 
         encoder = TestEncoder(encode)
-        with patch("cueback.catalog._duration_ms", lambda path: 48000 if path.stem == "长片" else 6000):
+        with patch("cueback.catalog._duration_ms", lambda path, **_: 48000 if path.stem == "长片" else 6000):
             self.catalog.scan(self.lid, encoder)
             self.catalog.scan(oid, encoder)
         self.assertEqual(self.hits("两人缓慢靠拢"), [])
