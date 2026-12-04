@@ -1,4 +1,5 @@
 from array import array
+from contextlib import closing
 from pathlib import Path
 import json
 from subprocess import run, check_output, PIPE, DEVNULL
@@ -460,6 +461,37 @@ class MediaBoundaryTests(unittest.TestCase):
                 self.assertGreater(peak(tail),1024)
             finally:
                 cache.close()
+
+
+class PreviewSubmissionTests(unittest.TestCase):
+    def test_failed_submission_allows_retry_without_running_the_rejected_render(self):
+        for failure in ('submit', '_adjust_thread_count'):
+            with self.subTest(failure=failure), TemporaryDirectory() as folder, \
+                 closing(PreviewCache(Path(folder).resolve())) as cache:
+                clip = {'id': 'fixture', 'revision': 'revision', 'play_start_ms': 0, 'end_ms': 1200}
+                key, movie, poster = cache.paths(clip)
+                old_error = (monotonic() - 16, 'previous render error')
+                cache.errors[key] = old_error
+
+                def finish(source, render_key, output, still):
+                    with cache.lock:
+                        output.write_bytes(b'movie')
+                        still.write_bytes(b'poster')
+                        cache.pending.pop(render_key, None)
+                        cache.errors.pop(render_key, None)
+
+                with patch.object(cache, '_render', side_effect=finish) as render:
+                    with patch.object(cache.pool, failure, side_effect=RuntimeError('injected submission failure')):
+                        with self.assertRaisesRegex(RuntimeError, 'injected submission failure'):
+                            cache.prepare(clip)
+                    self.assertNotIn(key, cache.pending)
+                    self.assertEqual(cache.errors[key], old_error)
+                    self.assertEqual(cache.prepare(clip), {'state': 'preparing'})
+                    cache.pool.shutdown(wait=True)
+                    render.assert_called_once_with(clip, key, movie, poster)
+                self.assertEqual(cache.prepare(clip), {'state': 'ready'})
+                self.assertEqual(cache.pending, {})
+                self.assertNotIn(key, cache.errors)
 
 
 if __name__=='__main__': unittest.main()

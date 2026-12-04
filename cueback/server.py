@@ -25,8 +25,8 @@ from . import __version__
 from .access import Access, digest
 from .catalog import Catalog, _id, _LIBRARY, _root_key
 from .grants import StaleGrants
-from .media import (PreviewCache, _kernel32, _windows_final_path, _windows_handle_metadata, _windows_open, _windows_path,
-                    file_signature, inspect_handle, inspect_path, open_continuation)
+from .media import (PreviewCache, _kernel32, _submit_locked, _windows_final_path, _windows_handle_metadata,
+                    _windows_open, _windows_path, file_signature, inspect_handle, inspect_path, open_continuation)
 
 
 class APIError(Exception):
@@ -299,17 +299,12 @@ class Application:
         return sqlite3.connect(self.favorites, timeout=10)
 
     def scan(self, library_id):
-        accepted = False
-
         def record_windows(completed, total):
             with self.lock:
                 self.window_counts[library_id] = {'completed': completed, 'total': total}
 
         def run():
             with self.lock:
-                # submit() can enqueue the callback before worker startup fails.
-                if not accepted:
-                    return
                 self.queued[library_id] = 'scanning'
             failed = False
             try:
@@ -333,11 +328,10 @@ class Application:
             if library_id not in self.queued:
                 self.queued[library_id] = 'queued'
                 try:
-                    self.executor.submit(run)
+                    _submit_locked(self.executor, self.lock, run)
                 except BaseException:
                     del self.queued[library_id]
                     raise
-                accepted = True
                 self.failed_scans.discard(library_id)
             return self.queued[library_id]
 

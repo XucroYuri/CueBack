@@ -360,6 +360,21 @@ def open_continuation(clip: dict) -> subprocess.Popen:
         raise
 
 
+def _submit_locked(executor, lock, callback, *args):
+    """Submit work while the caller holds lock to protect its queue state."""
+    accepted = False
+
+    def run():
+        # ThreadPoolExecutor can enqueue work before worker startup raises.
+        with lock:
+            if not accepted:
+                return
+        return callback(*args)
+
+    executor.submit(run)
+    accepted = True
+
+
 class PreviewCache:
     def __init__(self, directory: Path, byte_limit: int = 2 * 1024**3):
         self.root = directory / 'previews-v3'
@@ -389,7 +404,11 @@ class PreviewCache:
             if len(self.pending) >= 32:
                 return {'state': 'preparing'}
             self.pending[key] = True
-            self.pool.submit(self._render, clip.copy(), key, movie, poster)
+            try:
+                _submit_locked(self.pool, self.lock, self._render, clip.copy(), key, movie, poster)
+            except BaseException:
+                del self.pending[key]
+                raise
         return {'state': 'preparing'}
 
     def _render(self, clip, key, movie, poster):
