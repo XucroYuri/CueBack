@@ -1,6 +1,5 @@
 """Exercise the installed standalone executable against a local team service."""
 
-from contextlib import contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -12,26 +11,14 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread
 import unittest
 
 from cueback.access import digest
 from cueback.server import Application, Server
+from tests.http_fixture import running
 
 
 ROOT = Path(__file__).resolve().parent.parent
-
-
-@contextmanager
-def running(server):
-    thread = Thread(target=server.serve_forever, kwargs={'poll_interval': .02}, daemon=True)
-    thread.start()
-    try:
-        yield server
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
 
 
 class QuietHandler(BaseHTTPRequestHandler):

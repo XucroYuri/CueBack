@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 from http.client import HTTPConnection
 import json
 import os
@@ -9,12 +9,13 @@ from pathlib import Path
 import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Barrier, Thread
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
 from cueback.access import Access, digest
-from cueback.server import Application, Server
+from cueback.server import Application
+from tests.http_fixture import serving
 
 
 def account(name, **policy):
@@ -38,8 +39,9 @@ class TeamGrantsTests(unittest.TestCase):
             account('legacy'), account('opt-out', workspace_grants=False), account('wildcard', libraries=['*']),
         ]}
         self.configure()
+        self.service = ExitStack()
+        self.addCleanup(self.service.close)
         self.start(self.config)
-        self.addCleanup(self.stop)
         self.library = self.app.catalog.add_library(str(self.first))['id']
         self.other = self.app.catalog.add_library(str(self.second))['id']
         self.users['fixed']['libraries'] = [self.library]
@@ -53,15 +55,7 @@ class TeamGrantsTests(unittest.TestCase):
 
     def start(self, config, data=None):
         self.app = Application(data or self.root / 'data', config)
-        self.server = Server(('127.0.0.1', 0), self.app)
-        self.thread = Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True)
-        self.thread.start()
-
-    def stop(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join()
-        self.app.close()
+        self.server = self.service.enter_context(serving(self.app))
 
     def request(self, route, body=None, *, actor='admin', cookie=None, method=None, raw=None, headers=None, port=None):
         fields = dict(headers or {})
@@ -167,7 +161,7 @@ class TeamGrantsTests(unittest.TestCase):
         self.api(self.route, status=404)
         self.first.mkdir()
         self.save(['viewer'], page, status=404)
-        self.stop()
+        self.service.close()
         data = self.root / 'personal'
         self.start(None, data)
         _, headers, _ = self.request('/launch?ticket=' + self.app.access.ticket, actor=None)
@@ -216,12 +210,12 @@ class TeamGrantsTests(unittest.TestCase):
 
     def test_restart_opt_out_rotation_deletion_and_identity_reuse(self):
         self.save(['viewer', 'maintainer'])
-        self.stop()
+        self.service.close()
         self.start(self.config)
         self.assertEqual(self.visible(actor='viewer'), {self.library})
         self.users['viewer']['workspace_grants'] = False
         self.configure()
-        self.stop()
+        self.service.close()
         self.start(self.config)  # Observe the opt-out at startup, before this member makes any request.
         self.users['viewer']['workspace_grants'] = True
         self.configure()
@@ -275,10 +269,6 @@ class TeamGrantsTests(unittest.TestCase):
 
     def test_stale_competing_writers_across_server_instances(self):
         page = self.api(self.route)
-        app = Application(self.root / 'data', self.config)
-        server = Server(('127.0.0.1', 0), app)
-        thread = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True)
-        thread.start()
         gate = Barrier(2)
 
         def submit(name, port):
@@ -287,16 +277,10 @@ class TeamGrantsTests(unittest.TestCase):
             status, _, _ = self.request(self.route, req, port=port)
             return name, status
 
-        try:
-            with ThreadPoolExecutor(2) as pool:
-                a = pool.submit(submit, 'viewer', self.server.server_port)
-                b = pool.submit(submit, 'maintainer', server.server_port)
-                outcomes = dict([a.result(), b.result()])
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join()
-            app.close()
+        with serving(Application(self.root / 'data', self.config)) as server, ThreadPoolExecutor(2) as pool:
+            a = pool.submit(submit, 'viewer', self.server.server_port)
+            b = pool.submit(submit, 'maintainer', server.server_port)
+            outcomes = dict([a.result(), b.result()])
         self.assertEqual(sorted(outcomes.values()), [200, 409])
         saved = self.api(self.route)
         for name, status in outcomes.items():

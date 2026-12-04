@@ -9,19 +9,17 @@ import shutil
 import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Thread
 import time
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
-from urllib.parse import urlencode
-from urllib.request import HTTPCookieProcessor, Request, build_opener
+from urllib.request import HTTPCookieProcessor, build_opener
 
 import cueback.catalog as catalog
 from cueback.access import digest
 from cueback.catalog import Catalog
 from cueback.media import executable
-from cueback.server import Application, Server
+from tests.http_fixture import LocalServerTest
 
 
 def movie(path: Path, seconds: float, *, color: str = 'red') -> Path:
@@ -188,40 +186,19 @@ class ManualCatalogTests(unittest.TestCase):
         self.assertEqual(tuple(row), (other_clip['asset_id'], 'window', 0, 16_000, '外部片段'))
 
 
-class ManualServerTests(unittest.TestCase):
+class ManualServerTests(LocalServerTest):
+    request_timeout = 30
+
     def setUp(self):
-        self.tmp = TemporaryDirectory()
-        self.base = Path(self.tmp.name).resolve()
-        self.media = self.base / 'library'
+        super().setUp()
+        self.media = self.root / 'library'
         self.media.mkdir()
         movie(self.media / 'scene.mp4', 4)
         (self.media / 'scene.srt').write_text(
             '1\n00:00:01,000 --> 00:00:02,000\n窗边的两人慢慢靠近\n',
             encoding='utf-8',
         )
-        self.app = Application(self.base / 'data')
-        self.server = Server(('127.0.0.1', 0), self.app)
-        self.thread = Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        self.url = self.server.public_url
-        self.client = build_opener(HTTPCookieProcessor(CookieJar()))
-        self.client.open(self.url + '/launch?' + urlencode({'ticket': self.app.access.ticket})).read()
-
-    def tearDown(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join()
-        self.app.close()
-        self.tmp.cleanup()
-
-    def req(self, route, method='GET', body=None, headers=None, client=None):
-        data = json.dumps(body).encode() if body is not None else None
-        hdr = {'Content-Type': 'application/json'} if data else {}
-        hdr.update(headers or {})
-        return (client or self.client).open(
-            Request(self.url + route, data=data, method=method, headers=hdr),
-            timeout=30,
-        )
+        self.start_server()
 
     def expect_error(self, route, method, body, status, client=None):
         with self.assertRaises(HTTPError) as raised:
@@ -290,7 +267,7 @@ class ManualServerTests(unittest.TestCase):
         self.assertEqual(ranged.status, 206)
         self.assertEqual(len(ranged.read()), 16)
         movie_bytes = self.req(clip['preview_url']).read()
-        preview = self.base / 'preview.mp4'
+        preview = self.root / 'preview.mp4'
         preview.write_bytes(movie_bytes)
         probe = json.loads(subprocess.check_output([
             executable('ffprobe'), '-v', 'error', '-show_entries', 'format=duration',
@@ -323,7 +300,7 @@ class ManualServerTests(unittest.TestCase):
             {'query': '慢慢靠近', 'library_ids': [library['id']]},
         ))['results']
 
-        second = self.base / 'second'
+        second = self.root / 'second'
         second.mkdir()
         shutil.copy2(self.media / 'scene.mp4', second / 'scene.mp4')
         shutil.copy2(self.media / 'scene.srt', second / 'scene.srt')
@@ -332,9 +309,9 @@ class ManualServerTests(unittest.TestCase):
         granted_source, = self.app.catalog.search('慢慢靠近', [second_id], 10)
 
         token = 'limited-team-token-123'
-        config = self.base / 'team.json'
+        config = self.root / 'team.json'
         config.write_text(json.dumps({
-            'roots': [str(self.base)],
+            'roots': [str(self.root)],
             'users': [{
                 'name': 'limited',
                 'token_sha256': digest(token),

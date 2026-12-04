@@ -5,11 +5,9 @@ from contextlib import contextmanager
 from http.cookiejar import CookieJar
 import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from threading import Event, Thread
+from threading import Event
 from urllib.error import HTTPError
-from urllib.parse import urlencode
-from urllib.request import HTTPCookieProcessor, Request, build_opener
+from urllib.request import HTTPCookieProcessor, build_opener
 import json
 import subprocess
 import time
@@ -17,7 +15,8 @@ import unittest
 from unittest.mock import patch
 
 from cueback.access import digest
-from cueback.server import Application, Server, byte_range
+from cueback.server import byte_range
+from tests.http_fixture import LocalServerTest
 
 
 def windows_short_path(path):
@@ -31,31 +30,15 @@ def windows_short_path(path):
     return short if os.path.normcase(str(short)) != os.path.normcase(str(path)) else None
 
 
-class LocalServerTest(unittest.TestCase):
-    def req(self,route,method='GET',body=None,headers=None,client=None):
-        data=json.dumps(body).encode() if body is not None else None
-        hdr={'Content-Type':'application/json'} if data else {}
-        hdr.update(headers or {})
-        return (client or self.client).open(Request(self.url+route,data=data,method=method,headers=hdr),timeout=15)
-
-
 class ServerTests(LocalServerTest):
     def setUp(self):
-        self.tmp=TemporaryDirectory(); self.root=Path(self.tmp.name)
+        super().setUp()
         self.media=self.root/'library'; self.media.mkdir()
         subprocess.run(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i','testsrc2=size=320x180:rate=24:duration=5',
                         '-f','lavfi','-i','sine=frequency=440:sample_rate=48000:duration=5',
                         '-c:v','libx264','-threads','1','-pix_fmt','yuv420p','-c:a','aac','-shortest',str(self.media/'scene.mp4')],check=True)
         (self.media/'scene.srt').write_text('1\n00:00:01,000 --> 00:00:03,000\n窗边的两人慢慢靠近\n',encoding='utf-8')
-        self.app=Application(self.root/'data')
-        self.server=Server(('127.0.0.1',0),self.app)
-        self.thread=Thread(target=self.server.serve_forever,daemon=True);self.thread.start()
-        self.url=self.server.public_url
-        self.client=build_opener(HTTPCookieProcessor(CookieJar()))
-        self.client.open(self.url+'/launch?'+urlencode({'ticket':self.app.access.ticket})).read()
-
-    def tearDown(self):
-        self.server.shutdown();self.server.server_close();self.thread.join();self.app.close();self.tmp.cleanup()
+        self.start_server()
 
     def test_launch_is_one_use_and_host_and_origin_are_checked(self):
         self.assertEqual(self.req('/api/capabilities').status,200)
@@ -169,9 +152,7 @@ class ServerTests(LocalServerTest):
 
 class TeamDirectoryTests(LocalServerTest):
     def setUp(self):
-        tmp = TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name).resolve()
+        super().setUp()
         self.media = self.root / '媒体'
         self.media.mkdir()
         self.child = self.media / '正片'
@@ -189,17 +170,7 @@ class TeamDirectoryTests(LocalServerTest):
         for user in self.users:
             user['token_sha256'] = digest(user['name'])
         self.configure(self.media)
-        self.app = Application(self.root / 'data', self.config)
-        self.server = Server(('127.0.0.1', 0), self.app)
-        self.thread = Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        self.url = self.server.public_url
-
-    def tearDown(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join()
-        self.app.close()
+        self.start_server(self.config)
 
     def configure(self, *roots):
         self.config.write_text(json.dumps({'roots': [str(root) for root in roots], 'users': self.users}), encoding='utf-8')
