@@ -20,7 +20,7 @@ from fractions import Fraction
 from io import TextIOWrapper
 from pathlib import Path
 
-from .media import _input_args, _open_verified_file, executable, file_signature, inspect_handle, inspect_path, pin_source
+from .media import _input_args, _open_verified_file, executable, file_signature, inspect_path, pin_source
 
 
 _VIDEO = frozenset(".mp4 .m4v .mov .mkv .webm .avi .mpg .mpeg .mpe .m2v .ts .mts .m2ts .wmv .asf .flv .3gp .3g2 .ogv .vob .mxf".split())
@@ -423,15 +423,25 @@ def _root_key(info) -> str:
     return f"{info.st_dev}:{info.st_ino}"
 
 
+def _require_library_root(path, library):
+    current = _root_info(Path(path)) if library is not None and library['status'] != 'offline' else None
+    if current is None or _root_key(current) != library['root_key']:
+        raise FileNotFoundError('片库根目录已更换或离线。')
+
+
 def _signature(info) -> str:
     return file_signature(info)
 
 
-def _current_path(row) -> Path:
+def _source_path(row) -> Path:
     rel = Path(row["relpath"])
     if rel.is_absolute() or ".." in rel.parts or not rel.parts:
         raise FileNotFoundError("素材路径无效")
-    source = Path(row["root"]) / rel
+    return Path(row["root"]) / rel
+
+
+def _current_path(row) -> Path:
+    source = _source_path(row)
     try:
         info = _stat(source)
     except (OSError, RuntimeError) as exc:
@@ -1219,10 +1229,8 @@ class Catalog:
             row = db.execute(_RESULT + " WHERE c.id=?", (clip_id,)).fetchone()
             if row is None:
                 raise KeyError(clip_id)
-            library = db.execute('SELECT path,status,root_key FROM libraries WHERE id=?', (row['library_id'],)).fetchone()
-            root_info = _root_info(Path(library['path'])) if library else None
-            if not library or library['status'] == 'offline' or root_info is None or _root_key(root_info) != library['root_key']:
-                raise FileNotFoundError('片库根目录已更换或离线。')
+            library = db.execute('SELECT status,root_key FROM libraries WHERE id=?', (row['library_id'],)).fetchone()
+            _require_library_root(row['root'], library)
             result = _result(row)
             result["path"] = str(_current_path(row))
             result["file_sig"] = row["file_sig"]
@@ -1232,65 +1240,33 @@ class Catalog:
         """Persist an absolute source range without accepting client paths or revisions."""
         if not isinstance(source_clip_id, str) or not source_clip_id:
             raise ValueError("源片段 ID 无效")
-        with closing(self._connect()) as db:
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            source = db.execute(_RESULT + " WHERE c.id=?", (source_clip_id,)).fetchone()
+            if source is None:
+                raise KeyError(source_clip_id)
+            library = db.execute("SELECT status,root_key FROM libraries WHERE id=?",
+                                 (source["library_id"],)).fetchone()
+            _manual_range(start_ms, end_ms, source["duration_ms"])
+            _require_library_root(source["root"], library)
+            clip_id = _id(source["asset_id"], source["revision"], _MANUAL_KIND, start_ms, end_ms)
+            fields = ("asset_id", "kind", "start_ms", "end_ms", "evidence")
+            values = (source["asset_id"], _MANUAL_KIND, start_ms, end_ms, _MANUAL_EVIDENCE)
             try:
-                db.execute("BEGIN IMMEDIATE")
-                source = db.execute(_RESULT + " WHERE c.id=?", (source_clip_id,)).fetchone()
-                if source is None:
-                    raise KeyError(source_clip_id)
-                library = db.execute("SELECT status,root_key FROM libraries WHERE id=?",
-                                     (source["library_id"],)).fetchone()
-                if library is None:
-                    raise KeyError(source["library_id"])
-                _manual_range(start_ms, end_ms, source["duration_ms"])
-                source_path = _verified_manual_source(source, library)
-                clip_id = _id(source["asset_id"], source["revision"], _MANUAL_KIND, start_ms, end_ms)
-
-                try:
-                    stream = source_path.open("rb")
-                except OSError as exc:
-                    raise FileNotFoundError("源文件不可用") from exc
-                with stream:
-                    if file_signature(inspect_handle(stream)) != source["file_sig"]:
-                        raise FileNotFoundError("素材版本已改变。")
-                    existing = db.execute(_RESULT + " WHERE c.id=?", (clip_id,)).fetchone()
-                    if existing is not None:
-                        if not (
-                            existing["asset_id"] == source["asset_id"]
-                            and existing["library_id"] == source["library_id"]
-                            and existing["revision"] == source["revision"]
-                            and existing["kind"] == _MANUAL_KIND
-                            and existing["start_ms"] == start_ms
-                            and existing["end_ms"] == end_ms
-                            and existing["evidence"] == _MANUAL_EVIDENCE
-                        ):
-                            raise ValueError("片段 ID 冲突")
-                        _verified_manual_source(source, library)
-                        if file_signature(inspect_handle(stream)) != source["file_sig"]:
-                            raise FileNotFoundError("素材版本已改变。")
-                        db.commit()
-                        return _result(existing)
-
-                    db.execute("""INSERT INTO clips(id,asset_id,kind,start_ms,end_ms,evidence)
-                                  VALUES(?,?,?,?,?,?)""",
-                               (clip_id, source["asset_id"], _MANUAL_KIND, start_ms, end_ms,
-                                _MANUAL_EVIDENCE))
-                    _verified_manual_source(source, library)
-                    if file_signature(inspect_handle(stream)) != source["file_sig"]:
-                        raise FileNotFoundError("素材版本已改变。")
+                # The source checks finish before the surrounding transaction commits.
+                with _open_verified_file(_source_path(source), source["file_sig"]):
                     row = db.execute(_RESULT + " WHERE c.id=?", (clip_id,)).fetchone()
+                    if row is None:
+                        db.execute("INSERT INTO clips(id,asset_id,kind,start_ms,end_ms,evidence) VALUES(?,?,?,?,?,?)",
+                                   (clip_id, *values))
+                        row = db.execute(_RESULT + " WHERE c.id=?", (clip_id,)).fetchone()
+                    elif tuple(row[field] for field in fields) != values:
+                        # A matching asset ID already implies the same revision and library in this transaction.
+                        raise ValueError("片段 ID 冲突")
                     result = _result(row)
-                    db.commit()
+                    _require_library_root(source["root"], library)
                     return result
-            except BaseException:
-                db.rollback()
+            except FileNotFoundError:
                 raise
-
-
-def _verified_manual_source(source, library):
-    if library["status"] == "offline":
-        raise FileNotFoundError("片库根目录已更换或离线。")
-    root_info = _root_info(Path(source["root"]))
-    if root_info is None or _root_key(root_info) != library["root_key"]:
-        raise FileNotFoundError("片库根目录已更换或离线。")
-    return _current_path(source)
+            except (OSError, RuntimeError) as exc:
+                raise FileNotFoundError("源文件不可用") from exc

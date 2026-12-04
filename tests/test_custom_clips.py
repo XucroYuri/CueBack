@@ -146,16 +146,16 @@ class ManualCatalogTests(unittest.TestCase):
 
         before = self.catalog.generation(self.lid, 'test-v1')
         calls = 0
-        original = catalog._verified_manual_source
+        original = catalog._require_library_root
 
-        def fail_after_insert(source, library):
+        def fail_after_insert(path, library):
             nonlocal calls
             calls += 1
             if calls == 2:
-                raise FileNotFoundError('source changed')
-            return original(source, library)
+                raise FileNotFoundError('library root changed')
+            return original(path, library)
 
-        with patch('cueback.catalog._verified_manual_source', side_effect=fail_after_insert):
+        with patch.object(catalog, '_require_library_root', side_effect=fail_after_insert):
             with self.assertRaises(FileNotFoundError):
                 self.catalog.create_manual_clip(self.source_clip['id'], 0, 1000)
         self.assertEqual(self.catalog.generation(self.lid, 'test-v1'), before)
@@ -165,6 +165,28 @@ class ManualCatalogTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             self.catalog.create_manual_clip(self.source_clip['id'], 0, 1000)
         self.assertEqual(self.manual_count(), 0)
+
+    def test_manual_rechecks_source_after_building_new_or_existing_result(self):
+        convert = catalog._result
+
+        def change_source(row):
+            result = convert(row)
+            self.assertEqual(result['kind'], 'manual')
+            self.source.write_bytes(b'changed during result construction')
+            return result
+
+        for registered in (False, True):
+            with self.subTest(registered=registered):
+                self.source.write_bytes(b'video-v1')
+                self.scan()
+                if registered:
+                    self.catalog.create_manual_clip(self.source_clip['id'], 0, 1000)
+                before = self.catalog.generation(self.lid, 'test-v1')
+                with patch.object(catalog, '_result', side_effect=change_source), self.assertRaises(FileNotFoundError):
+                    self.catalog.create_manual_clip(self.source_clip['id'], 0, 1000)
+                self.assertEqual(self.source.read_bytes(), b'changed during result construction')
+                self.assertEqual(self.manual_count(), int(registered))
+                self.assertEqual(self.catalog.generation(self.lid, 'test-v1'), before)
 
     def test_manual_id_collision_never_replaces_a_foreign_clip(self):
         other_root = self.base / 'other'
