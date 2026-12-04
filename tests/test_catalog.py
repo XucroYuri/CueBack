@@ -1,6 +1,7 @@
 """Run with python -m unittest discover -s tests -p test_catalog.py."""
 import ctypes
 import json
+import math
 import os
 import re
 import shutil
@@ -374,6 +375,27 @@ class CatalogTests(unittest.TestCase):
             self.catalog.scan(self.lid)
         self.assertEqual(len(self.hits()), 2)
         self.assertEqual(self.catalog.scan(self.lid)["status"], "ready")
+
+    def test_semantic_score_ties_keep_rounded_products_before_summing(self):
+        vectors = {'A first': (0.0625, 0, 0, 0), 'Z second': (0.0625, 0.25, -0.75, 0)}
+        encoder = TestEncoder(lambda path, start: [1, 0, 0, 0])
+        for title in vectors:
+            (self.root / (title + '.mp4')).write_bytes(b'indexed media')
+        with patch.object(catalog, '_duration_ms', return_value=1000):
+            self.catalog.scan(self.lid, encoder)
+        with closing(self.catalog._connect()) as db, db:
+            for title, vector in vectors.items():
+                db.execute('''UPDATE vectors SET embedding=? WHERE clip_id IN (
+                              SELECT c.id FROM clips c JOIN assets a ON a.id=c.asset_id WHERE a.title=?)''',
+                           (struct.pack('<4f', *vector), title))
+
+        # Each multiplication rounds to binary64 before summing. Higher precision products break the tie.
+        term = 0.1
+        query_vector = (0.5, 3 * term, term, math.sqrt(0.65))
+        with patch.object(catalog, '_encode', return_value=query_vector):
+            rows = self.hits('画面内容', encoder, limit=2)
+        self.assertEqual([(row['title'], row['kind']) for row in rows],
+                         [('A first', 'semantic'), ('Z second', 'semantic')])
 
     def test_fused_semantic_ranking_keeps_distinct_events_and_enforces_scope(self):
         other = self.base / "其他库"

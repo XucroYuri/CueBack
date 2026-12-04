@@ -17,6 +17,7 @@ import uuid
 import weakref
 from contextlib import closing, contextmanager
 from fractions import Fraction
+from operator import mul
 from pathlib import Path
 
 from .media import executable, file_signature, inspect_handle, inspect_path
@@ -889,7 +890,8 @@ def _add_semantic_hits(db, fingerprint, unit, candidates=None):
     unpack = struct.Struct(f"<{len(unit)}f").unpack
 
     def cosine(blob):
-        dot = math.fsum(q * v for q, v in zip(unit, unpack(blob)))
+        # Preserve per-product rounding so tied scores still use the catalog's tie-breakers.
+        dot = math.fsum(map(mul, unit, unpack(blob)))
         return min(1.0, max(-1.0, dot))
 
     db.create_function("cosine", 1, cosine, deterministic=True)
