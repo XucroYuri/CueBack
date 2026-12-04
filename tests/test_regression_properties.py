@@ -232,3 +232,44 @@ class SearchScopeContracts(unittest.TestCase):
             encoder = Mock(fingerprint='unused')
             self.assertEqual(Catalog(root / 'data').search('蓝色', [], 5, encoder), [])
             encoder.encode_query.assert_not_called()
+
+
+class LexicalScoreContracts(unittest.TestCase):
+    def test_nonempty_scores_stay_between_zero_and_one(self):
+        covered, total = z3.Ints('covered total')
+        partial = z3.Q(3, 4) * z3.ToReal(covered) / z3.ToReal(total)
+        bounds = z3.Solver()
+        bounds.add(total >= 1, covered >= 0, covered <= total,
+                   z3.Or(partial < 0, partial > z3.Q(3, 4)))
+        self.assertEqual(bounds.check(), z3.unsat)
+        phrase = z3.Solver()
+        phrase.add(z3.Q(3, 4) >= 1)
+        self.assertEqual(phrase.check(), z3.unsat)
+
+    @given(query=st.text(max_size=12), title=st.text(max_size=24))
+    def test_generated_scores_match_the_proven_cases(self, query, title):
+        score = catalog._lexical_scorer(query)(title)
+        phrase = catalog._normalized(query)
+        if not phrase:
+            self.assertEqual(score, 1.0)
+        elif phrase in catalog._normalized(title):
+            self.assertEqual(score, 1.0)
+        else:
+            self.assertGreaterEqual(score, 0.0)
+            self.assertLessEqual(score, 0.75)
+
+    def test_blank_scorer_matches_everything_but_search_does_not_use_it(self):
+        self.assertEqual(catalog._lexical_scorer('   ')('任意片名'), 1.0)
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            media = root / 'media'
+            media.mkdir()
+            (media / 'scene.mp4').write_bytes(b'fixture')
+            library = Catalog(root / 'data')
+            library_id = library.add_library(str(media))['id']
+            with patch('cueback.catalog._duration_ms', return_value=1000):
+                library.scan(library_id)
+            encoder = Mock(fingerprint='blank-query')
+            hits = library.search('   ', [library_id], 5, encoder)
+            encoder.encode_query.assert_not_called()
+            self.assertEqual([hit['kind'] for hit in hits], ['window'])
