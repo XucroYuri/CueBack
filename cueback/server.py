@@ -298,8 +298,13 @@ class Application:
         return sqlite3.connect(self.favorites, timeout=10)
 
     def scan(self, library_id):
+        accepted = False
+
         def run():
             with self.lock:
+                # submit() can enqueue the callback before worker startup fails.
+                if not accepted:
+                    return
                 self.queued[library_id] = 'scanning'
             failed = False
             try:
@@ -320,13 +325,14 @@ class Application:
                         self.failed_scans.add(library_id)
         with self.lock:
             if library_id not in self.queued:
-                self.failed_scans.discard(library_id)
                 self.queued[library_id] = 'queued'
                 try:
                     self.executor.submit(run)
-                except RuntimeError:
+                except BaseException:
                     del self.queued[library_id]
                     raise
+                accepted = True
+                self.failed_scans.discard(library_id)
             return self.queued[library_id]
 
     def close(self):
