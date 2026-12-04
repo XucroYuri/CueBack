@@ -44,6 +44,45 @@ def audio_bytes(path):
                          '-f', 's16le', '-ac', '1', '-ar', '48000', '-'], stderr=DEVNULL)
 
 
+@unittest.skipUnless(os.name == 'posix', 'requires POSIX path semantics')
+class PosixMetadataTests(unittest.TestCase):
+    def test_rejects_symlinks_at_every_component_of_a_media_path(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            names = ('library', 'year', 'collection', 'film.mp4')
+            source = root.joinpath(*names)
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b'video')
+            with source.open('rb') as stream:
+                self.assertEqual(file_signature(inspect_path(source)), file_signature(inspect_handle(stream)))
+
+            for position, name in enumerate(names):
+                with self.subTest(position=position):
+                    parent = root.joinpath(*names[:position])
+                    alias = parent / f'{name}.alias'
+                    alias.symlink_to(parent / name)
+                    with self.assertRaises(FileNotFoundError):
+                        inspect_path(alias.joinpath(*names[position + 1:]))
+                    if position < len(names) - 1:
+                        with self.assertRaises(FileNotFoundError):
+                            inspect_path(alias, directory=True)
+
+    def test_rejects_parent_components_and_the_wrong_path_type(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            directory = root / 'library'
+            directory.mkdir()
+            source = root / 'film.mp4'
+            source.touch()
+            self.assertEqual(inspect_path(root, directory=True).path, root)
+            self.assertEqual(inspect_path(Path('/'), directory=True).path, Path('/'))
+            rejected = ((Path(source.name), False), (directory / '..', True),
+                        (directory / '..' / source.name, False), (root, False), (source, True))
+            for path, is_directory in rejected:
+                with self.subTest(path=path, is_directory=is_directory), self.assertRaises(FileNotFoundError):
+                    inspect_path(path, directory=is_directory)
+
+
 @unittest.skipUnless(shutil.which('ffmpeg'), 'requires FFmpeg')
 class MediaBoundaryTests(unittest.TestCase):
     @unittest.skipUnless(os.name == 'nt', 'requires native Windows file IDs')

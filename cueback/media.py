@@ -201,10 +201,13 @@ def inspect_path(path: Path, *, directory=False) -> FileMetadata:
     if _PLATFORM == 'nt':
         info = _windows_path_metadata(candidate)
     else:
-        if (not candidate.is_absolute() or candidate.is_symlink()
-                or candidate.resolve(strict=True) != candidate):
+        parent = candidate.parent
+        if not candidate.is_absolute() or candidate.name == '..' or parent.resolve(strict=True) != parent:
             raise FileNotFoundError('路径含符号链接')
+        # The leaf's lstat supplies both its type and its file identity.
         raw = candidate.lstat()
+        if stat.S_ISLNK(raw.st_mode):
+            raise FileNotFoundError('路径含符号链接')
         info = FileMetadata(candidate, raw.st_mode, raw.st_dev, raw.st_ino, raw.st_size,
                             raw.st_mtime_ns, raw.st_ctime_ns)
     expected = stat.S_ISDIR if directory else stat.S_ISREG
