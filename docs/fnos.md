@@ -1,6 +1,6 @@
 # 在 x86_64 飞牛 fnOS 安装 CueBack 团队服务
 
-以下首次安装步骤适用于 `0.1.2` 起的安装包。包内含 CueBack 团队服务与 Web 工作台、CPython 3.12.15、LiteRT-LM 0.20.0 和启用了 libx264 的 FFmpeg/FFprobe 5.1.9。fnOS 以 `cueback_team` 包用户运行服务，无需 Docker、系统 Python、系统 FFmpeg 或联网安装依赖。EmbeddingGemma 2 权重单独准备。模型留空时仍可索引片库、检索片名和字幕、预览和续播。[安装包](../artifacts/fnos/cueback-team-x86_64.fpk) · [从源码构建](#从当前源码构建) · [模型说明](model.md) · [团队服务](team.md)
+以下首次安装步骤适用于飞牛安装包 `0.1.3`。包内含 CueBack 团队服务与 Web 工作台、CPython 3.12.15、LiteRT-LM 0.20.0 和启用了 libx264 的 FFmpeg/FFprobe 5.1.9。fnOS 以 `cueback_team` 包用户运行服务，无需 Docker、系统 Python、系统 FFmpeg 或联网安装依赖。EmbeddingGemma 2 权重单独准备。模型留空时仍可索引片库、检索片名和字幕、预览和续播。[安装包](../artifacts/fnos/cueback-team-x86_64.fpk) · [从源码构建](#从当前源码构建) · [模型说明](model.md) · [团队服务](team.md)
 
 成品为本地手动安装用的无签名包。设备版本和策略决定签名提示及是否允许安装。上架包需要飞牛开发者证书。当前版本在 Debian 12 x86_64（glibc 2.36）验证，服务控制依赖 Linux 5.4 起提供的 pidfd。应用中心的安装界面、授权及升级、卸载行为仍需在目标 fnOS 验证。[官方手动安装](https://developer.fnnas.com/docs/quick-started/test-application/) · [官方签名说明](https://developer.fnnas.com/docs/quick-started/app-signing/)
 
@@ -9,7 +9,7 @@
 1. 在 fnOS 应用中心选择「手动安装」，打开新版本安装包并选择安装卷。向导默认管理员用户名为 `admin`，也可改为 1–64 个可显示字符，首尾不能有空白。输入并确认管理员密码，至少 8 个字符，UTF-8 编码最多 1024 字节。请保存用户名和密码，启动后用它们登录工作台。
 2. 选择下表中的访问方式，填写监听 IP 和端口。端口范围为 1024–65535，默认 8312。使用同机 HTTPS 反代时，将代理的站点根路径转发至回环监听地址，并原样传递客户端的 `Host`。直接 HTTPS 使用与入口主机名匹配、客户端信任的证书链及无口令 PEM 私钥，URL 端口须与监听端口相同。
 3. 按需填写媒体根目录、`.litertlm` 文件与外置数据目录的 NAS 绝对路径。媒体根目录须为可读可遍历的实际目录，路径各级使用实体目录。外置持久目录须已存在、可写、与媒体及应用安装目录分开，并使用本地文件系统。数据位置留空使用应用自己的 `var/data`。
-4. 已授权的路径可在安装时核验。首次安装后才能授权时，在向导选择「安装后核验」。若安装界面提供立即启动选项，将它关闭。安装后在「应用设置 → 授权目录」给 `cueback_team` 授予媒体、模型和证书所在目录读取权限，给外置数据目录授予读写权限。提交「检查配置」并启动。授权或挂载修正后可重新检查。若待核验的路径本身填错，可卸载这次尚未启用的安装，再填写向导。恢复已有数据或升级时使用原配置。[官方用户向导](https://developer.fnnas.com/docs/core-concepts/wizard/) · [官方应用权限](https://developer.fnnas.com/docs/core-concepts/privilege/)
+4. 首次安装选择「安装后核验」。安装器若立即启动，CueBack 会等待目录授权，随后可在「已安装」列表进入应用设置。到「应用设置 → 授权目录」给 `cueback_team` 授予素材文件夹和模型所在文件夹读取权限。使用外置数据目录时授予该目录读写权限。保存授权后提交「检查配置」，再打开工作台。若应用处于停止状态，点击「启动」。[官方用户向导](https://developer.fnnas.com/docs/core-concepts/wizard/) · [官方应用权限](https://developer.fnnas.com/docs/core-concepts/privilege/)
 5. 根据下表打开 Web 工作台，输入向导中设置的管理员用户名和密码。全库管理员可从向导设定的媒体根目录中选择片库并启动索引，点击「管理成员」→「创建成员」添加账号，再从片库的「成员访问」分配权限。成员使用自己的用户名和密码登录。
 
 | 访问方式 | 向导设置 | 启动后的访问地址 |
@@ -20,6 +20,10 @@
 | 可信内网 HTTP | NAS 当前网卡的私有 IPv4、IPv4 链路本地或 IPv6 ULA 地址 | `http://所填IP:端口`，IPv6 URL 使用方括号。密码和令牌都随 HTTP 明文传输，仅用于可信网段，避免端口转发 |
 
 包只绑定明文模式中所选的地址。向导的内网 HTTP 模式要求在当前网卡上实际配置该私有地址，并拒绝通配监听、公网地址与非本机地址。若网卡地址变化，可由管理员更新原配置并检查后重启。应用中心负责运行控制，工作台和客户端使用表中的地址。脚本命令 `main entrypoint` 在 fnOS 生命周期环境中显示当前配置的入口，待授权时也可查询。
+
+`0.1.2` 若在选择「安装后核验」后弹出「媒体根目录未获授权」，可改用 `0.1.3` 修复包重新手动安装。在同一飞牛宿主的独立测试目录中，已复现旧包首次启动的这一错误，并验证修复包能在授权列表为空时完成安装回调和首次启动。补齐授权后，「检查配置」启用了原管理员账号、媒体根目录和真实模型。该验证调用包的生命周期脚本，应用中心图形流程仍需现场复验。
+
+商店版本采用同一套源码，通过开发者签名、真机验证和审核后发布。[飞牛上架与开放 API 方案](fnos-publishing.md)
 
 ### 安装凭证和环境文件
 
@@ -36,7 +40,7 @@
 | `wizard_public_url` | `proxy` 或 `https` 模式的 HTTPS 站点根地址，其余模式留空 |
 | `wizard_tls_cert`、`wizard_tls_key` | `https` 模式的证书与私钥绝对路径，其余模式留空 |
 | `wizard_media_root`、`wizard_model`、`wizard_data_dir` | 可选的媒体根目录、模型文件、持久目录绝对路径 |
-| `wizard_path_check` | `now`（默认）安装时核验，`after_grant` 保存输入并在授权后核验 |
+| `wizard_path_check` | `after_grant` 保存输入并在授权后核验，`now` 用于安装前已经授予相应目录权限的部署 |
 
 ## 现有部署与配置管理
 
@@ -50,7 +54,7 @@
 | `/var/apps/cueback-team/var/data` | 默认 SQLite、索引、收藏、网页创建的成员账号及授权、预览缓存 |
 | `/var/apps/cueback-team/var/control/service.log` | 当前运行日志，上一次启动记录为 `service.previous.log` |
 
-新文件的权限为 `0600`。已有部署可继续使用 `server.json` 的 `host`、`port`、`public_url`、`allow_insecure_lan`、`model`、`data_dir`、`tls_cert` 和 `tls_key` 字段。在应用设置中提交「检查配置」，然后停止并启动以应用服务参数。需要补充媒体根目录时，可修改 `team.json` 的 `roots`，保持 `cueback_team` 可读并原子替换。卸载前备份应用的配置和持久数据。包脚本保留外置文件。移动或备份数据前先停止服务。
+新文件的权限为 `0600`。已有部署可继续使用 `server.json` 的 `host`、`port`、`public_url`、`allow_insecure_lan`、`model`、`data_dir`、`tls_cert` 和 `tls_key` 字段。在应用设置中提交「检查配置」，然后停止并启动以应用服务参数。首次安装时留空媒体目录，或后续需要新目录时，先授予该目录读取权限，再到「检查配置」填写「追加已授权的媒体根目录」。已有配置继续保留。卸载前备份应用的配置和持久数据。包脚本保留外置文件。移动或备份数据前先停止服务。
 
 已有 `team.json` 账号继续使用原凭证。单个账号可配置 `password_hash`、`token_sha256` 或同时配置两者。已有 `token_sha256` 的管理员也可用旧令牌登录，从「我的账号」设置密码。团队成员的库级授权由 CueBack 执行，媒体读取使用 fnOS 包用户的文件权限。[团队权限模型](team.md)
 

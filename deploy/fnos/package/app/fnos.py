@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -14,7 +15,26 @@ APP = Path(__file__).resolve().parent
 # -I excludes the current directory, PYTHONPATH and user-installed modules.
 sys.path.insert(0, str(APP))
 from cueback.__main__ import main as cueback_main
-from fnos_config import finish_pending, initialize, json_write, pending_stage, settings_args
+from fnos_config import GrantRequired, add_media_root, finish_pending, initialize, json_write, pending_stage, settings_args
+
+WAITING = '等待目录授权，团队服务尚未启动。请在应用设置授权后提交「检查配置」或重新启动。'
+WAIT_SOCKET = 'waiting.sock'
+
+
+def wait_for_grant(state):
+    # The package centre can query this process before any team endpoint or data is opened.
+    os.chdir(state)  # Use a relative UNIX socket name even on long volume paths.
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(WAIT_SOCKET)
+        listener.listen()
+        print(WAITING, flush=True)
+        while True:
+            client, _ = listener.accept()
+            with client:
+                try:
+                    client.sendall(WAITING.encode())
+                except BrokenPipeError:
+                    pass
 
 
 def package_user():
@@ -55,22 +75,40 @@ class Service:
         try:
             command = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
             if process_birth(pid) == birth and command[:len(self.prefix)] == list(map(os.fsencode, self.prefix)):
-                return fd, ready is True
+                if ready is True:
+                    return fd, 'waiting' if command[len(self.prefix)] == b'wait-grant' else 'serving'
+                return fd, None
         except (FileNotFoundError, ProcessLookupError, PermissionError):
             pass
         os.close(fd)
         return None, False
 
-    def status(self):
+    def mode(self):
         fd, ready = self.instance()
         if fd is None:
-            return 3
+            return None
         try:
             poll = select.poll()
             poll.register(fd, select.POLLIN)
-            return 0 if ready and not poll.poll(0) else 3
+            return ready if not poll.poll(0) else None
         finally:
             os.close(fd)
+
+    def status(self):
+        mode = self.mode()
+        if mode == 'waiting':
+            try:
+                os.chdir(self.state)
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(2)
+                    client.connect(WAIT_SOCKET)
+                    with client.makefile('rb') as reply:
+                        if reply.read(len(WAITING.encode()) + 1) != WAITING.encode():
+                            return 3
+            except OSError:
+                return 3
+            print(WAITING)
+        return 0 if mode else 3
 
     def stop(self):
         fd, _ = self.instance()
@@ -88,6 +126,7 @@ class Service:
             finally:
                 os.close(fd)
         self.record.unlink(missing_ok=True)
+        (self.state / WAIT_SOCKET).unlink(missing_ok=True)
 
     def start(self, args):
         self.stop()  # Clean up a stale or interrupted startup.
@@ -104,7 +143,9 @@ class Service:
             with self.log.open('rb') as log:
                 while time.monotonic() < deadline and child.poll() is None:
                     line = log.readline()
-                    if line.startswith(b'{"url":') and line.endswith(b'\n'):
+                    ready = (line == (WAITING + '\n').encode() if args[0] == 'wait-grant'
+                             else line.startswith(b'{"url":') and line.endswith(b'\n'))
+                    if ready:
                         json_write(self.record, [child.pid, birth, True])
                         return
                     if not line:
@@ -122,6 +163,33 @@ class Service:
             raise
 
 
+def check_or_start(command, service, etc, var):
+    mode = service.mode()
+    try:
+        finish_pending(etc, var)
+    except GrantRequired as error:
+        stage = pending_stage(etc)
+        if command != 'start' or stage is None or not (stage / 'deferred').is_file():
+            raise
+        if mode != 'waiting':
+            service.start(['wait-grant', str(service.state)])
+        print(f'{error} {WAITING}')
+        return
+
+    start = mode == 'waiting' or (command == 'start' and mode != 'serving')
+    try:
+        args, entry = settings_args(etc, var, probe=start)
+    except GrantRequired:
+        if mode == 'serving':
+            service.stop()
+        raise
+    if command == 'check' and (root := os.environ.get('wizard_add_media_root')):
+        add_media_root(etc, var, root)
+    if start:
+        service.start(args)
+    print(f'服务启动后的入口为 {entry}')
+
+
 def terminate(_signal, _frame):
     raise KeyboardInterrupt
 
@@ -131,6 +199,8 @@ def main():
     command = sys.argv[1]
     if command == 'run':
         del sys.argv[1]
+        if sys.argv[1] == 'wait-grant':
+            return wait_for_grant(sys.argv[2])
         signal.signal(signal.SIGTERM, terminate)
         return cueback_main()
     if command == 'team-token':
@@ -153,7 +223,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX)
         if command == 'stop':
             service.stop()
-        elif command != 'start' or service.status() != 0:
+        else:
             etc = app_path('TRIM_PKGETC')
             if command == 'init':
                 initialize(etc, var)
@@ -163,13 +233,7 @@ def main():
                 label = '待核验，服务启动后的入口' if pending is not None else '服务启动后的入口'
                 print(f'{label}为 {entry}')
             else:
-                entry = finish_pending(etc, var)
-                if command == 'check' and entry is not None:
-                    return 0
-                args, entry = settings_args(etc, var, probe=command == 'start')
-                if command == 'start':
-                    service.start(args)
-                print(f'服务启动后的入口为 {entry}')
+                check_or_start(command, service, etc, var)
     return 0
 
 

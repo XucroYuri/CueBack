@@ -70,7 +70,9 @@ def container_check():
     log = work / 'lifecycle.log'
     authorized = f'{media}:/models:/fixtures:{data}'
     env = dict(os.environ, TRIM_UID=str(os.getuid()), TRIM_TEMP_LOGFILE=str(log),
-               TRIM_DATA_ACCESSIBLE_PATHS=authorized, CUEBACK_MODEL='/incorrect-inherited-weight.litertlm')
+               CUEBACK_MODEL='/incorrect-inherited-weight.litertlm')
+    for key in ('TRIM_DATA_ACCESSIBLE_PATHS', 'TRIM_DATA_SHARE_PATHS', 'wizard_path_check'):
+        env.pop(key, None)
     sys.path.insert(0, env['TRIM_APPDEST'])
     from cueback.accounts import valid_password_hash, verify_password
 
@@ -204,8 +206,53 @@ def container_check():
         run('upgrade_callback', **(admin | credentials | {'wizard_admin_password': mismatch}))
         assert all(path.read_bytes() == contents for path, contents in password_files.items())
         run('main', 'start')
-        login(login_fields)
+        _, session = login(login_fields)
+        request('/api/libraries', {'path': media}, status=403, authenticate=False, headers=session)
+        run('config_callback', wizard_add_media_root=media, status=1, message='未获授权')
+        assert (etc / 'team.json').read_bytes() == password_files[etc / 'team.json']
+        env['TRIM_DATA_SHARE_PATHS'] = media
+        run('config_callback', wizard_add_media_root=media)
+        run('config_callback', wizard_add_media_root=media)
+        assert json.loads((etc / 'team.json').read_bytes()) == json.loads(password_files[etc / 'team.json']) | {'roots': [media]}
+        request('/api/libraries', {'path': media}, status=201, authenticate=False, headers=session)
+        env.pop('TRIM_DATA_SHARE_PATHS')
+        run('config_callback', status=1, message='未获授权')
+        run('main', 'status', status=3)
+        run('main', 'start', status=1, message='未获授权')
+
+        # Some installers omit the timing field and both grant variables. Even a path whose
+        # symlinks cannot be resolved must be possible to stage and auto-start before granting.
+        etc, var = app_dirs('implicit-deferral')
+        root = var.parent / '待授权媒体'
+        root.symlink_to(root.name)
+        run('install_callback', wizard_media_root=str(root), **credentials)
+        staged = etc / '.first-install'
+        saved_team = (staged / 'team.json').read_bytes()
+        assert json.loads(saved_team)['roots'] == [str(root)]
+        assert '等待目录授权' in run('main', 'start')
+        assert '团队服务尚未启动' in run('main', 'status')
+        record = var / 'control/service.json'
+        waiter = json.loads(record.read_bytes())[0]
+        assert b'wait-grant' in Path(f'/proc/{waiter}/cmdline').read_bytes().split(b'\0')
+        assert '等待目录授权' in run('main', 'start') and json.loads(record.read_bytes())[0] == waiter
+        with socket.socket() as probe:
+            assert probe.connect_ex((connect_host, port)) != 0
+        assert not (etc / 'team.json').exists() and not (var / 'data').exists()
         run('main', 'stop')
+        run('main', 'status', status=3)
+        assert (staged / 'team.json').read_bytes() == saved_team
+        run('main', 'start')
+        root.unlink()
+        env['TRIM_DATA_ACCESSIBLE_PATHS'] = str(root)
+        run('main', 'start', status=1, message='媒体根目录不可用')
+        assert '等待目录授权' in run('main', 'status')
+        root.mkdir()
+        run('main', 'start')
+        assert (etc / 'team.json').read_bytes() == saved_team and not staged.exists()
+        _, session = login(login_fields)
+        request('/api/libraries', {'path': media}, status=403, authenticate=False, headers=session)
+        run('main', 'stop')
+        env['TRIM_DATA_ACCESSIBLE_PATHS'] = authorized
 
         etc, var = app_dirs('legacy')
         run('install_init', TRIM_APPDEST='', **admin)
@@ -280,7 +327,7 @@ def container_check():
                 port = pick.getsockname()[1]
             public_url = f'http://[{connect_host}]:{port}' if family == socket.AF_INET6 else f'http://{connect_host}:{port}'
             assert public_url in run('install_callback', wizard_network_mode='lan', wizard_host=connect_host,
-                                     wizard_port=str(port), wizard_media_root=media, **credentials)
+                                     wizard_port=str(port), wizard_media_root=media, wizard_path_check='now', **credentials)
             assert public_url in run('main', 'entrypoint')
             assert json.loads((etc / 'server.json').read_text())['allow_insecure_lan'] is True
             assert json.loads((etc / 'team.json').read_text())['roots'] == [media]
@@ -297,7 +344,7 @@ def container_check():
         server, team_path = etc / 'server.json', etc / 'team.json'
 
         def rejected(message, **fields):
-            run('install_callback', status=1, message=message, **(credentials | fields))
+            run('install_callback', status=1, message=message, wizard_path_check='now', **(credentials | fields))
             assert not list(etc.iterdir()) and not (var / 'data').exists()
 
         for address in ('0.0.0.0', '::', '203.0.113.7', '224.0.0.1', '::ffff:8.8.8.8', '127.0.0.1'):
@@ -359,9 +406,11 @@ def container_check():
         run('install_init', TRIM_APPDEST='')
         run('install_callback', wizard_model='/incorrect.litertlm', **(credentials | {'wizard_admin_password': mismatch}))
         assert password_config(staged / 'team.json', both=True) == deferred_password
+        assert '等待目录授权' in run('main', 'start')
+        assert '团队服务尚未启动' in run('main', 'status')
         run('config_callback', status=1, message='未获授权')
-        run('main', 'start', status=1, message='未获授权')
-        run('main', 'status', status=3)
+        with socket.socket() as probe:
+            assert probe.connect_ex((connect_host, port)) != 0
         assert not server.exists() and not team_path.exists() and not list(data.iterdir())
         env['TRIM_DATA_ACCESSIBLE_PATHS'] = authorized
         # A concurrently restored server file must survive publication of the pair.
@@ -373,18 +422,13 @@ def container_check():
         server.unlink()
         os.link(staged / 'team.json', team_path)
         assert public_url in run('config_callback')
-        assert not staged.exists() and not list(data.iterdir())
+        assert not staged.exists() and '等待' not in run('main', 'status')
+        login(login_fields)
         direct = json.loads(server.read_text())
         team = json.loads(team_path.read_text())
         assert password_config(team_path, both=True) == deferred_password
         assert direct['model'] == fields['wizard_model'] and direct['data_dir'] == str(data)
         assert direct['port'] == port and direct['allow_insecure_lan'] is False and team['roots'] == [media]
-        with socket.socket() as busy:
-            busy.bind(('0.0.0.0', port))
-            busy.listen()
-            run('main', 'start', status=1, message='已被占用')
-            run('main', 'status', status=3)
-            assert not list(data.iterdir())
         assert public_url in run('main', 'start')
         login(login_fields, status=403, headers={'Origin': 'https://other.test'})
         cookie, session = login(login_fields)
@@ -459,6 +503,12 @@ def container_check():
         run('main', 'stop')
         run('main', 'status', status=3)
         assert (data / 'catalog.sqlite3').is_file()
+        with socket.socket() as busy:
+            busy.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            busy.bind(('0.0.0.0', port))
+            busy.listen()
+            run('main', 'start', status=1, message='已被占用')
+            run('main', 'status', status=3)
         write(server, direct | {'separate_query_model': True})
         if not model.is_file():
             run('config_callback', status=1, message='独立查询模型需要配置 model')
@@ -491,7 +541,8 @@ def container_check():
                           'glibc': os.confstr('CS_GNU_LIBC_VERSION'), 'model_fingerprint': caps['model_fingerprint'],
                           'media_count': library['asset_count'], 'first_install': ['loopback', 'proxy', 'lan4', 'lan6', 'https'],
                           'password_install_and_upgrade': True, 'legacy_upgrade': True, 'partial_restore': True,
-                          'deferred_grant': True, 'web_member_creation': True, 'credentials_private': True,
+                          'deferred_grant': True, 'waiting_recovery': ['check', 'start'], 'add_media_root': True,
+                          'web_member_creation': True, 'credentials_private': True,
                           'invalid_config_rollback': True, 'interrupted_publish_retry': True,
                           'search_top': result['title'], 'search_kind': result['kind'],
                           'preview_range': len(content), 'source_range': len(prefix),
@@ -545,9 +596,12 @@ def host_check(args):
             if name == 'install':
                 assert fields['wizard_admin_username']['type'] == 'text'
                 assert 'wizard_admin_sha256' not in fields
+                assert fields['wizard_path_check']['initValue'] == 'after_grant'
                 for key in ('wizard_admin_password', 'wizard_admin_password_confirm'):
                     assert fields[key]['type'] == 'password' and 'initValue' not in fields[key]
                     assert any(rule.get('required') is True for rule in fields[key]['rules'])
+            else:
+                assert fields['wizard_add_media_root']['type'] == 'text'
         media = fixtures / '团队 媒体'
         media.mkdir()
         (fixtures / 'linked-media').symlink_to(media.name, target_is_directory=True)
