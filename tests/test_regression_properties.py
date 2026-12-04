@@ -27,6 +27,7 @@ from cueback import catalog, embedding
 from cueback.access import Access, Principal, digest
 from cueback.grants import _fingerprint as policy_fingerprint
 from cueback.catalog import Catalog
+import os
 from cueback.media import file_signature, inspect_handle, inspect_path, pin_source
 from cueback.server import Application, Server, byte_range, full_manager, valid_directory_path
 
@@ -809,6 +810,34 @@ class SymlinkContracts(unittest.TestCase):
             self.assertEqual((state['asset_count'], titles), (1, ['local']))
             with self.assertRaises(ValueError):
                 library.add_library(str(library_dir / 'nested'))
+
+
+class FileSignatureContracts(unittest.TestCase):
+    def test_signature_contains_all_five_identity_fields(self):
+        with TemporaryDirectory() as temp:
+            source = Path(temp).resolve() / 'scene.mp4'
+            source.write_bytes(b'identity-bytes')
+            info = inspect_path(source)
+            fields = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            self.assertEqual(file_signature(info), ':'.join(map(str, fields)))
+            self.assertEqual(len(fields), 5)
+            self.assertNotIn(None, fields)
+
+    def test_replacing_bytes_changes_the_signature_and_rejects_the_old_pin(self):
+        with TemporaryDirectory() as temp:
+            source = Path(temp).resolve() / 'scene.mp4'
+            source.write_bytes(b'first-version')
+            old = file_signature(inspect_path(source))
+            clip = {'path': str(source), 'file_sig': old}
+            with pin_source(clip) as (_, options):
+                descriptor = options['pass_fds'][0] if os.name != 'nt' else options['stdin'].fileno()
+                with os.fdopen(os.dup(descriptor), 'rb') as pinned:
+                    self.assertEqual(file_signature(inspect_handle(pinned)), old)
+            source.write_bytes(b'replaced-version-with-more-bytes')
+            self.assertNotEqual(file_signature(inspect_path(source)), old)
+            with self.assertRaises(FileNotFoundError):
+                with pin_source(clip):
+                    pass
 
 
 class ByteRangeContracts(unittest.TestCase):
