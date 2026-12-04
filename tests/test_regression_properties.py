@@ -24,7 +24,7 @@ except ImportError as exc:
     raise unittest.SkipTest('install requirements-properties.txt to run the property suite') from exc
 
 from cueback import catalog, embedding
-from cueback.access import Principal
+from cueback.access import Access, Principal, digest
 from cueback.grants import _fingerprint as policy_fingerprint
 from cueback.catalog import Catalog
 from cueback.media import file_signature, inspect_handle, inspect_path, pin_source
@@ -415,6 +415,38 @@ class PolicyFingerprintContracts(unittest.TestCase):
         reverse = {'users': [{'name': 'b', 'libraries': ['one']},
                              {'name': 'a', 'libraries': ['two', 'one']}]}
         self.assertNotEqual(policy_fingerprint(forward), policy_fingerprint(reverse))
+
+
+class TokenContracts(unittest.TestCase):
+    def test_digest_uses_exact_utf8_bytes(self):
+        self.assertEqual(digest('Exact-Token'), hashlib.sha256(b'Exact-Token').hexdigest())
+        self.assertEqual(len(digest('令牌')), 64)
+        self.assertNotEqual(digest('Exact-Token'), digest('exact-token'))
+        self.assertNotEqual(digest('Exact-Token'), digest('Exact-Token '))
+
+    @given(token=st.text(min_size=1, max_size=80))
+    def test_appending_a_space_changes_every_generated_digest(self, token):
+        self.assertEqual(digest(token), digest(token))
+        self.assertNotEqual(digest(token), digest(token + ' '))
+
+    def test_case_whitespace_and_reuse_do_not_authenticate(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            token = 'Exact-Token'
+            config = root / 'team.json'
+            config.write_text(json.dumps({'roots': [], 'users': [
+                {'name': 'admin', 'token_sha256': digest(token), 'libraries': ['*'], 'manage': True},
+            ]}), encoding='utf-8')
+            access = Access(config, root / 'grants.sqlite3')
+            self.assertIsNotNone(access.login(token))
+            self.assertIsNone(access.login('exact-token'))
+            self.assertIsNone(access.login(token + ' '))
+            self.assertIsNone(access.login('x' * 4097))
+            self.assertIsNone(access.login(True))
+            personal = Access(None)
+            ticket = personal.ticket
+            self.assertIsNotNone(personal.login(ticket, launch=True))
+            self.assertIsNone(personal.login(ticket, launch=True))
 
 
 class SubtitleContracts(unittest.TestCase):
