@@ -496,6 +496,24 @@ class TokenContracts(unittest.TestCase):
                 with self.subTest(roots=body['roots']), self.assertRaises(RuntimeError):
                     Access(config, root / 'rejected-grants.sqlite3').settings()
 
+    def test_the_oldest_session_is_removed_at_the_4096_cap(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            config = root / 'team.json'
+            token = 'capacity-token'
+            config.write_text(json.dumps({'roots': [], 'users': [
+                {'name': 'admin', 'token_sha256': digest(token), 'libraries': ['*'], 'manage': True},
+            ]}), encoding='utf-8')
+            access = Access(config, root / 'grants.sqlite3')
+            with patch('cueback.access.time.monotonic', return_value=1_000):
+                sessions = [access.login(token) for _ in range(4096)]
+                self.assertEqual(len(access.sessions), 4096)
+                newest = access.login(token)
+                self.assertEqual(len(access.sessions), 4096)
+                self.assertIsNone(access.session(sessions[0]))
+                self.assertEqual(access.session(sessions[1]).name, 'admin')
+                self.assertEqual(access.session(newest).name, 'admin')
+
 
 class FavoriteScopeContracts(unittest.TestCase):
     def test_revoking_library_access_hides_and_blocks_a_saved_clip(self):
