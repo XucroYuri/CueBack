@@ -2,6 +2,7 @@
 import ctypes
 import json
 import os
+from random import Random
 import re
 import shutil
 import sqlite3
@@ -374,6 +375,36 @@ class CatalogTests(unittest.TestCase):
             self.catalog.scan(self.lid)
         self.assertEqual(len(self.hits()), 2)
         self.assertEqual(self.catalog.scan(self.lid)["status"], "ready")
+
+    def test_generated_lexical_scores_match_direct_substring_scoring(self):
+        def reference(query, text):
+            phrase = catalog._normalized(query)
+            text = catalog._normalized(text)
+            words = re.findall(r'[\u3400-\u9fff]+|[^\W_\u3400-\u9fff]+', phrase)
+            terms = set()
+            for word in words:
+                if len(word) > 2 and '\u3400' <= word[0] <= '\u9fff':
+                    terms.update(word[i:i+2] for i in range(len(word)-1))
+                else:
+                    terms.add(word)
+            if phrase in text:
+                return 1.0
+            if not terms:
+                return 0.0
+            return 0.75 * sum(term in text for term in terms) / len(terms)
+
+        rng = Random(83)
+        alphabet = '甲乙丙窗边' + ''.join(chr(0x4e00+i) for i in range(180)) + ' xY１éß_\n'
+        queries = ['窗', '窗边', '窗边人', '甲甲甲甲', 'Blue TRAIN', 'ß', '   ', '_',
+                   ' '.join(chr(0x4e00+i)+chr(0x4e01+i) for i in range(80))]
+        queries += [''.join(rng.choices(alphabet, k=length)) for length in (1, 2, 3, 9, 40, 150, 600)]
+        for query in queries:
+            scorer = catalog._lexical_scorer(query)
+            fragments = [query, '', query[:2], query[2:8], query*2, '_'+query+'_']
+            fragments += [''.join(rng.choices(alphabet, k=rng.randrange(0, 100))) for _ in range(24)]
+            for text in fragments:
+                with self.subTest(query_length=len(query), text_length=len(text)):
+                    self.assertEqual(scorer(text), reference(query, text))
 
     def test_fused_semantic_ranking_keeps_distinct_events_and_enforces_scope(self):
         other = self.base / "其他库"

@@ -868,13 +868,23 @@ def _lexical_scorer(query):
         else:
             terms.add(word)
 
+    if terms == {phrase}:
+        return lambda text: float(phrase in _normalized(text))
+    pairs = {term for term in terms if len(term) == 2}
+    others = terms - pairs
+
     def score(text):
         text = _normalized(text)
         if phrase in text:
             return 1.0
         if not terms:
             return 0.0
-        covered = sum(term in text for term in terms)
+        if len(text) <= len(pairs) // 2:
+            # Each distinct two-character term contributes at most once.
+            covered = len(pairs.intersection(text[i:i+2] for i in range(len(text)-1)))
+            covered += sum(term in text for term in others)
+        else:
+            covered = sum(term in text for term in terms)
         return 0.75 * covered / len(terms)
 
     return score
