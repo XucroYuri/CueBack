@@ -241,7 +241,10 @@ func (a *apiClient) clip(ctx context.Context, command, id string, start, end int
 }
 
 func (a *apiClient) prepare(ctx context.Context, id string, wait bool) (string, error) {
-	for {
+	// Check twice within the original first second, then resume polling once per second.
+	initialChecks := [...]time.Duration{100 * time.Millisecond, 300 * time.Millisecond, time.Second}
+	var pendingSince time.Time
+	for attempt := 0; ; attempt++ {
 		var reply struct {
 			State string `json:"state"`
 		}
@@ -260,8 +263,15 @@ func (a *apiClient) prepare(ctx context.Context, id string, wait bool) (string, 
 		default:
 			return "", failure("protocol", "Unknown preview preparation state.")
 		}
+		delay := time.Second
+		if attempt < len(initialChecks) {
+			if attempt == 0 {
+				pendingSince = time.Now()
+			}
+			delay = time.Until(pendingSince.Add(initialChecks[attempt]))
+		}
 		select {
-		case <-time.After(time.Second):
+		case <-time.After(delay):
 		case <-ctx.Done():
 			return "", failure("timeout", "Preview preparation exceeded --timeout.")
 		}
