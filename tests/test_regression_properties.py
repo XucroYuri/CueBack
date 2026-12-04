@@ -449,6 +449,60 @@ class TokenContracts(unittest.TestCase):
             self.assertIsNone(personal.login(ticket, launch=True))
 
 
+class FavoriteScopeContracts(unittest.TestCase):
+    def test_revoking_library_access_hides_and_blocks_a_saved_clip(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            media = root / 'films'
+            media.mkdir()
+            (media / 'scene.mp4').write_bytes(b'favorite-fixture')
+            token = 'editor-token'
+            config = root / 'team.json'
+
+            def team(libraries):
+                config.write_text(json.dumps({'roots': [str(media)], 'users': [
+                    {'name': 'owner', 'token_sha256': digest(token), 'libraries': libraries},
+                    {'name': 'other', 'token_sha256': digest('other-token'), 'libraries': ['*']},
+                ]}), encoding='utf-8')
+
+            team(['*'])
+            app = Application(root / 'data', config)
+            library_id = app.catalog.add_library(str(media))['id']
+            with patch('cueback.catalog._duration_ms', return_value=1000):
+                app.catalog.scan(library_id)
+            clip_id = app.catalog.search('', [library_id], 1)[0]['id']
+            team([library_id])
+            server = Server(('127.0.0.1', 0), app)
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def call(method, path, body, bearer):
+                    request = Request(server.public_url + path,
+                                      data=None if body is None else json.dumps(body).encode(),
+                                      method=method,
+                                      headers={'Authorization': 'Bearer ' + bearer,
+                                               'Content-Type': 'application/json'})
+                    with client.open(request, timeout=5) as response:
+                        return json.load(response)
+
+                client = build_opener()
+                call('POST', '/api/favorites', {'id': clip_id, 'saved': True}, token)
+                self.assertEqual(call('GET', '/api/favorites', None, token)['ids'], [clip_id])
+                self.assertEqual(call('GET', '/api/favorites', None, 'other-token')['ids'], [])
+                team([])
+                self.assertEqual(call('GET', '/api/favorites', None, token)['ids'], [])
+                hidden = Request(server.public_url + f'/api/clips/{clip_id}/source',
+                                 headers={'Authorization': 'Bearer ' + token})
+                with self.assertRaises(HTTPError) as caught:
+                    client.open(hidden, timeout=5)
+                self.assertEqual(caught.exception.code, 404)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
+                app.close()
+
+
 class SubtitleContracts(unittest.TestCase):
     def test_retained_cues_stay_inside_the_film(self):
         start, raw_end, duration = z3.Ints('start raw_end duration')
