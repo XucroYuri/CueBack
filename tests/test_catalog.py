@@ -14,6 +14,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 
@@ -375,6 +376,45 @@ class CatalogTests(unittest.TestCase):
             self.catalog.scan(self.lid)
         self.assertEqual(len(self.hits()), 2)
         self.assertEqual(self.catalog.scan(self.lid)["status"], "ready")
+
+    def test_nonpositive_scores_only_write_existing_lexical_hits(self):
+        source = self.root / '窗边.mp4'
+        source.write_bytes(b'synthetic media')
+        source.with_suffix('.srt').write_text(
+            '1\n00:00:01,000 --> 00:00:02,000\n窗边\n\n'
+            '2\n00:00:16,000 --> 00:00:17,000\n窗边\n\n'
+            '3\n00:00:32,000 --> 00:00:33,000\n窗边\n', encoding='utf-8')
+        encoder = TestEncoder(lambda path, start: [1, 0] if start == 16_000 else [-1, 0])
+        with patch.object(catalog, '_duration_ms', return_value=40_000):
+            self.catalog.scan(self.lid, encoder)
+        add_hits = catalog._add_semantic_hits
+
+        for title_score, window_score in product((-1, 0, 1), repeat=2):
+            with self.subTest(title_score=title_score, window_score=window_score):
+                with closing(self.catalog._connect()) as db, db:
+                    db.executemany("""UPDATE vectors SET embedding=?
+                                       WHERE clip_id IN (SELECT id FROM clips WHERE kind='window' AND start_ms=?)""",
+                                   ((struct.pack('<2f', score, 0), start)
+                                    for score, start in ((title_score, 0), (window_score, 8000))))
+                observed = []
+
+                def record_scores(db, *args, **options):
+                    before = db.total_changes
+                    with patch.object(catalog.math, 'fsum', wraps=math.fsum) as sum_scores:
+                        add_hits(db, *args, **options)
+                        self.assertEqual(sum_scores.call_count, 4)
+                    scores = {(kind, start): similarity for kind, start, similarity in db.execute(
+                        'SELECT kind, start_ms, similarity FROM hits')}
+                    observed.append((scores, db.total_changes - before))
+
+                with patch.object(catalog, '_add_semantic_hits', side_effect=record_scores):
+                    self.assertTrue(self.hits('窗边', encoder))
+                expected = {('window', 0): title_score, ('window', 16_000): 1,
+                            ('subtitle', 1000): title_score, ('subtitle', 16_000): 1,
+                            ('subtitle', 32_000): None}
+                if window_score > 0:
+                    expected['window', 8000] = window_score
+                self.assertEqual(observed, [(expected, len(expected))])
 
     def test_semantic_score_ties_keep_rounded_products_before_summing(self):
         vectors = {'A first': (0.0625, 0, 0, 0), 'Z second': (0.0625, 0.25, -0.75, 0)}

@@ -921,14 +921,20 @@ def _add_semantic_hits(db, fingerprint, unit, candidates=None):
                      CROSS JOIN clips c ON c.rowid=picked.id AND c.kind='window'
                      CROSS JOIN assets a ON a.id=c.asset_id
                      CROSS JOIN vectors v ON v.clip_id=c.id"""
+    # LIMIT prevents flattening the scored subquery, so each cosine is computed once.
+    # Keep the scores of existing lexical matches, even when they are nonpositive.
     db.execute(f"""INSERT INTO hits(clip_id,asset_id,kind,start_ms,end_ms,similarity)
-                   SELECT c.id,a.id,c.kind,c.start_ms,c.end_ms,cosine(v.embedding)
-                   FROM {sources}
-                   WHERE a.library_id IN (SELECT id FROM scope) AND v.fingerprint=?
+                   SELECT * FROM (
+                       SELECT c.id AS clip_id,a.id,c.kind,c.start_ms,c.end_ms,cosine(v.embedding) AS similarity
+                       FROM {sources}
+                       WHERE a.library_id IN (SELECT id FROM scope) AND v.fingerprint=?
+                       LIMIT -1
+                   ) WHERE similarity>0 OR clip_id IN (SELECT clip_id FROM hits)
                    ON CONFLICT(clip_id) DO UPDATE SET similarity=excluded.similarity""", (fingerprint,))
-    db.execute("DELETE FROM hits WHERE lex=0 AND similarity<=0")
-    # Add semantic support to the exact cue interval. The 16 s bound keeps each range probe local.
-    db.execute("CREATE INDEX temp.hit_time ON hits(asset_id,kind,start_ms)")
+    if db.execute("SELECT 1 FROM hits WHERE kind='subtitle' LIMIT 1").fetchone() is None:
+        return
+    # Add semantic support to the exact cue interval using only retained windows.
+    db.execute("CREATE INDEX IF NOT EXISTS temp.hit_time ON hits(asset_id,kind,start_ms)")
     db.execute("""UPDATE hits AS cue SET similarity=(
                   SELECT max(w.similarity) FROM hits w WHERE w.asset_id=cue.asset_id AND w.kind='window'
                   AND w.start_ms>cue.start_ms-16000 AND w.start_ms<cue.end_ms AND w.end_ms>cue.start_ms
