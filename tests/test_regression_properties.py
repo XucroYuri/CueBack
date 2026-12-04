@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlencode
+from urllib.error import HTTPError
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 try:
@@ -526,6 +527,56 @@ class ClipIdentityContracts(unittest.TestCase):
                 library.resolve(old)
             self.assertEqual(library.resolve(new)['revision'],
                              hashlib.sha256(b'replaced-bytes').hexdigest())
+
+
+class SearchLimitContracts(unittest.TestCase):
+    def test_http_forwards_at_most_two_hundred_results(self):
+        limit = z3.Int('limit')
+        forwarded = z3.If(limit < 200, limit, 200)
+        solver = z3.Solver()
+        solver.add(limit >= 1)
+        solver.add(z3.Not(z3.And(forwarded >= 1, forwarded <= 200, forwarded <= limit)))
+        self.assertEqual(solver.check(), z3.unsat)
+
+    def test_catalog_limit_and_http_limit_are_different(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            media = root / 'films'
+            media.mkdir()
+            for index in range(3):
+                (media / f'scene-{index}.mp4').write_bytes(f'film-{index}'.encode())
+            app = Application(root / 'data')
+            library_id = app.catalog.add_library(str(media))['id']
+            with patch('cueback.catalog._duration_ms', return_value=1000):
+                app.catalog.scan(library_id)
+            self.assertEqual(len(app.catalog.search('', [library_id], 3)), 3)
+            server = Server(('127.0.0.1', 0), app)
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                client = build_opener(HTTPCookieProcessor(CookieJar()))
+                client.open(server.public_url + '/launch?' + urlencode({'ticket': app.access.ticket}))
+                with patch.object(app.catalog, 'search', return_value=[]) as search:
+                    request = Request(server.public_url + '/api/search',
+                                      data=json.dumps({'query': '', 'limit': 1000}).encode(),
+                                      headers={'Content-Type': 'application/json'})
+                    self.assertEqual(client.open(request, timeout=5).status, 200)
+                    self.assertEqual(search.call_args.args[2], 200)
+
+                    def rejected(body):
+                        request = Request(server.public_url + '/api/search', data=json.dumps(body).encode(),
+                                          headers={'Content-Type': 'application/json'})
+                        with self.assertRaises(HTTPError) as caught:
+                            client.open(request, timeout=5)
+                        self.assertEqual(caught.exception.code, 400)
+
+                    rejected({'query': 'x' * 2049, 'limit': 1})
+                    rejected({'query': '蓝色', 'limit': True})
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
+                app.close()
 
 
 class ByteRangeContracts(unittest.TestCase):
