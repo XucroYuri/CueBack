@@ -1,6 +1,7 @@
 """Generated contracts for release packaging, media identity, and scan intervals."""
 from http.cookiejar import CookieJar
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -12,7 +13,7 @@ from threading import Event, Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from urllib.error import HTTPError
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
@@ -614,6 +615,46 @@ class TokenContracts(unittest.TestCase):
                 self.assertEqual(capabilities(cookie=second), 200)
                 self.assertEqual(capabilities(bearer=token), 200)
             finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
+                app.close()
+
+    def test_a_launch_ticket_is_one_use_and_not_a_bearer_token(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            app = Application(root / 'data')
+            ticket = app.access.ticket
+            server = Server(('127.0.0.1', 0), app)
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            connection = http.client.HTTPConnection('127.0.0.1', server.server_address[1], timeout=5)
+            try:
+                def exchange(method, path, body=None, headers=None):
+                    connection.request(method, path, body=body, headers=headers or {})
+                    response = connection.getresponse()
+                    response.read()
+                    return response
+
+                rejected = exchange('POST', '/api/session',
+                                    body=json.dumps({'token': ticket}).encode(),
+                                    headers={'Content-Type': 'application/json'})
+                self.assertEqual(rejected.status, 401)
+                self.assertEqual(app.access.ticket, ticket)
+                ignored = exchange('GET', '/launch?ticket=wrong&ticket=' + quote(ticket))
+                self.assertEqual(ignored.status, 401)
+                self.assertEqual(app.access.ticket, ticket)
+                opened = exchange('GET', '/launch?ticket=' + quote(ticket))
+                self.assertEqual(opened.status, 303)
+                self.assertEqual(opened.getheader('Location'), '/')
+                cookie = opened.getheader('Set-Cookie').split(';', 1)[0]
+                self.assertIsNone(app.access.ticket)
+                reused = exchange('GET', '/launch?ticket=' + quote(ticket))
+                self.assertEqual(reused.status, 401)
+                capabilities = exchange('GET', '/api/capabilities', headers={'Cookie': cookie})
+                self.assertEqual(capabilities.status, 200)
+            finally:
+                connection.close()
                 server.shutdown()
                 server.server_close()
                 thread.join()
