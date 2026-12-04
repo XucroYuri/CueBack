@@ -896,7 +896,17 @@ def _add_semantic_hits(db, fingerprint, unit, candidates=None):
 
     db.create_function("cosine", 1, cosine, deterministic=True)
     if candidates is None:
-        sources = "assets a JOIN clips c ON c.asset_id=a.id JOIN vectors v ON v.clip_id=c.id"
+        incomplete = db.execute("""SELECT 1 FROM scope s
+                                  LEFT JOIN vector_generations g ON g.library_id=s.id AND g.fingerprint=?
+                                  WHERE g.missing_vectors IS NOT 0 LIMIT 1""", (fingerprint,)).fetchone()
+        if incomplete:
+            # In a partially indexed library, the vector table may be smaller than the clip table.
+            sources = "assets a JOIN clips c ON c.asset_id=a.id JOIN vectors v ON v.clip_id=c.id"
+        else:
+            # A vector-first plan may scan every library even when the authorized scope is small.
+            sources = """scope s CROSS JOIN assets a ON a.library_id=s.id
+                         CROSS JOIN clips c ON c.asset_id=a.id
+                         CROSS JOIN vectors v ON v.clip_id=c.id"""
     else:
         db.execute("CREATE TEMP TABLE candidate_windows (id INTEGER PRIMARY KEY)")
         db.executemany("INSERT OR IGNORE INTO candidate_windows VALUES (?)", ((key,) for key in candidates))
@@ -940,8 +950,8 @@ def _ranked_rows(db, query, model_query, candidates=None):
                   ) WHERE score>0""")
     if model_query:
         _add_semantic_hits(db, *model_query, candidates=candidates)
-    # Exact lexical hits outrank a lone visual match. Supporting windows add to the cue's rank.
-    return db.execute("SELECT h.lex, h.similarity, clip.* FROM hits h JOIN (" + _RESULT + """
+    # Read clip details from the matches. Exact lexical hits outrank a lone visual match.
+    return db.execute("SELECT h.lex, h.similarity, clip.* FROM hits h CROSS JOIN (" + _RESULT + """
                       ) clip ON clip.id=h.clip_id
                       ORDER BY h.lex + 0.9 * CASE WHEN h.lex>0 THEN max(0,coalesce(h.similarity,0))
                                                  ELSE h.similarity END DESC,

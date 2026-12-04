@@ -445,6 +445,57 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(self.catalog.search('两人缓慢靠拢', [self.lid], 20, encoder, candidate_index=index), semantic)
         self.assertEqual(self.catalog.search('失约', [self.lid], 1, encoder, candidate_index=index), fused[:1])
 
+    def test_complete_scoped_search_does_not_scale_with_vectors_outside_the_scope(self):
+        source = self.root / 'scene.mp4'
+        source.write_bytes(b'video')
+        source.with_suffix('.srt').write_text('1\n00:00:01,000 --> 00:00:02,000\n窗边\n', encoding='utf-8')
+        encoder = TestEncoder(lambda path, start: [1, 0])
+        with patch.object(catalog, '_duration_ms', return_value=24_000):
+            self.catalog.scan(self.lid, encoder)
+        other = self.base / 'other-library'
+        other.mkdir()
+        oid = self.catalog.add_library(str(other))['id']
+        connect = self.catalog._connect
+
+        def measured_search():
+            ticks = 0
+
+            def count():
+                nonlocal ticks
+                ticks += 1
+                return 0
+
+            def monitored_connection():
+                db = connect()
+                db.set_progress_handler(count, 64)
+                return db
+
+            with patch.object(self.catalog, '_connect', side_effect=monitored_connection):
+                return self.hits('窗边', encoder), ticks
+
+        assets = [(f'private-{index}', oid, f'{index}.mp4', '窗边', 'r', 'signature', 'subs', 120_000)
+                  for index in range(96)]
+        with closing(self.catalog._connect()) as db, db:
+            db.executemany('INSERT INTO assets VALUES (?,?,?,?,?,?,?,?)', assets)
+            db.execute('ANALYZE')
+        expected, before = measured_search()
+        self.assertEqual(expected[0]['kind'], 'subtitle')
+        self.assertGreater(before, 0)
+
+        clips = [(f'{asset}-{i}', asset, 'window', i*8000, i*8000+16_000, 'fixture')
+                 for asset, *_ in assets for i in range(14)]
+        with closing(self.catalog._connect()) as db, db:
+            db.executemany('INSERT INTO clips VALUES (?,?,?,?,?,?)', clips)
+            db.executemany('INSERT INTO vectors VALUES (?,?,?)',
+                           ((clip[0], encoder.fingerprint, struct.pack('<2f', 1, 0)) for clip in clips))
+            db.execute('ANALYZE')
+
+        actual, after = measured_search()
+        self.assertEqual(actual, expected)
+        self.assertTrue(all(row['library_id'] == self.lid for row in actual))
+        # Leave room for a changed query plan after ANALYZE, while rejecting a scan of 1,344 extra clips.
+        self.assertLessEqual(after, before + 32)
+
     def test_model_failure_rolls_back_only_that_films_vectors(self):
         for name in ("a", "b"):
             (self.root / (name + ".mp4")).write_bytes(name.encode())
