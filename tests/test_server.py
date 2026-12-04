@@ -1,21 +1,23 @@
 from __future__ import annotations
 
 import ctypes
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from http.cookiejar import CookieJar
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event, Thread
+from threading import BoundedSemaphore, Event, Thread
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 import json
 import subprocess
+import sys
 import time
 import unittest
 from unittest.mock import patch
 
+from cueback import media
 from cueback.access import digest
 from cueback.server import Application, Server, byte_range
 
@@ -135,6 +137,77 @@ class ServerTests(LocalServerTest):
         saved = json.load(self.req('/api/favorites/clips'))
         self.assertEqual(saved['results'], [])
         self.assertEqual(saved['unavailable'], 1)
+
+    def test_continuation_retries_only_before_output(self):
+        original = self.media / 'tail.mp4'
+        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-stream_loop', '1',
+                        '-i', str(self.media / 'scene.mp4'), '-c', 'copy', str(original)], check=True, timeout=15)
+        store = self.app.catalog
+        library = store.add_library(str(self.media))['id']
+        store.scan(library)
+        source = next(clip for clip in store.search('', [library], 5) if clip['title'] == 'tail')
+        trimmed = store.create_manual_clip(source['id'], 1000, 7100)
+        route = f'/api/clips/{trimmed["id"]}/continue'
+        self.app.streams = BoundedSemaphore(1)
+
+        def receive():
+            try:
+                with closing(self.req(route)) as response:
+                    return response.status, response.read()
+            except HTTPError as error:
+                with closing(error):
+                    return error.code, error.read()
+
+        with patch.object(media, '_seek_preroll', return_value=None):
+            status, expected = receive()
+        self.assertEqual(status, 200)
+        self.assertIn(b'ftyp', expected[:32])
+
+        spawn, stop, preroll = subprocess.Popen, media._stop_continuation, media._seek_preroll
+        initial_bytes = b'fixture output before the child fails'
+        cases = (
+            ('retry', 200, [True, False], expected),
+            ('both empty', 500, [True, False], None),
+            ('conservative empty', 500, [False], None),
+            ('already streaming', 200, [True], initial_bytes),
+            ('changed source', 404, [True], None),
+        )
+        for scenario, code, expected_attempts, payload in cases:
+            with self.subTest(scenario=scenario):
+                attempts, children = [], []
+
+                def launch(command, **options):
+                    if command[-1] != 'pipe:1':
+                        return spawn(command, **options)
+                    fast = '-noaccurate_seek' in command
+                    attempts.append(fast)
+                    if fast or scenario in ('both empty', 'conservative empty'):
+                        data = initial_bytes if scenario == 'already streaming' else b''
+                        command = [sys.executable, '-B', '-c',
+                                   f'import sys; sys.stdout.buffer.write({data!r}); sys.exit(77)']
+                    proc = spawn(command, **options)
+                    children.append(proc)
+                    return proc
+
+                def retire(proc):
+                    stop(proc)
+                    if scenario == 'changed source':
+                        with original.open('ab') as stream:
+                            stream.write(b'new source version')
+
+                seek = (lambda *args: None) if scenario == 'conservative empty' else preroll
+                with patch.object(media.subprocess, 'Popen', side_effect=launch), \
+                     patch.object(media, '_seek_preroll', side_effect=seek), \
+                     patch.object(media, '_stop_continuation', side_effect=retire):
+                    status, body = receive()
+                self.assertEqual((status, attempts), (code, expected_attempts))
+                if payload is not None:
+                    self.assertEqual(body, payload)
+                else:
+                    self.assertIn('error', json.loads(body))
+                self.assertTrue(all(proc.returncode is not None and proc.stdout.closed for proc in children))
+                self.assertTrue(self.app.streams.acquire(timeout=1))
+                self.app.streams.release()
 
     def test_team_user_only_sees_granted_library_and_revocation(self):
         second=self.root/'second';second.mkdir()

@@ -377,26 +377,52 @@ def tracks() -> list[str]:
 
 
 def open_continuation(clip: dict) -> subprocess.Popen:
+    return _start_continuation(clip, fast_seek=True)[0]
+
+
+def _stop_continuation(proc):
+    with proc:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def _start_continuation(clip: dict, *, fast_seek: bool) -> tuple[subprocess.Popen, bool]:
     if clip['end_ms'] >= clip['duration_ms']:
         raise ValueError('已到原片片尾。')
     # Fragmented MP4 emits the first GOP without materializing the remaining film.
     proc = None
     try:
         with pin_source(clip) as (pinned, kwargs):
-            preroll = _seek_preroll(pinned, kwargs, clip['end_ms'])
+            preroll = _seek_preroll(pinned, kwargs, clip['end_ms']) if fast_seek else None
             command = conversion(pinned, clip['end_ms'], seek_preroll_ms=preroll) + tracks() + [
                 '-movflags', '+frag_keyframe+empty_moov+default_base_moof', '-frag_duration', '1000000', '-f', 'mp4', 'pipe:1']
             options = {'stdout': subprocess.PIPE, 'stderr': subprocess.DEVNULL,
                        'stdin': subprocess.DEVNULL}
             options.update(kwargs)
             proc = subprocess.Popen(command, **options)
-        return proc
+        return proc, preroll is not None
     except BaseException:
         if proc is not None:
-            proc.kill()
-            proc.wait()
-            proc.stdout.close()
+            _stop_continuation(proc)
         raise
+
+
+def continuation_blocks(clip: dict):
+    """Yield one FFmpeg stream, with a conservative retry before the first block."""
+    for fast_seek in (True, False):
+        proc, used_fast_seek = _start_continuation(clip, fast_seek=fast_seek)
+        try:
+            blocks = iter(lambda: proc.stdout.read1(65536), b'')
+            first = next(blocks, b'')
+            if first:
+                yield first
+                yield from blocks
+                return
+        finally:
+            _stop_continuation(proc)
+        if not used_fast_seek:
+            break
+    raise RuntimeError('无法打开原片后续。')
 
 
 class PreviewCache:

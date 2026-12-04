@@ -26,7 +26,7 @@ from .access import Access, digest
 from .catalog import Catalog, _id, _LIBRARY, _root_key
 from .grants import StaleGrants
 from .media import (PreviewCache, _kernel32, _windows_final_path, _windows_handle_metadata, _windows_open, _windows_path,
-                    file_signature, inspect_handle, inspect_path, open_continuation)
+                    continuation_blocks, file_signature, inspect_handle, inspect_path)
 
 
 class APIError(Exception):
@@ -751,23 +751,18 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200);self.send_header('Content-Type','video/mp4');self.end_headers();return
         if not self.app.streams.acquire(blocking=False):
             raise APIError(503,'播放服务繁忙，请稍后重试。')
-        proc=None
         try:
-            proc=open_continuation(clip)
-            block=proc.stdout.read1(65536)
-            if not block:
-                raise RuntimeError('无法打开原片后续。')
-            self.send_response(200);self.send_header('Content-Type','video/mp4');self.send_header('Connection','close');self.end_headers()
-            self.close_connection=True
-            while block:
-                self.wfile.write(block)
-                block=proc.stdout.read1(65536)
+            with closing(continuation_blocks(clip)) as blocks:
+                first = next(blocks)
+                self.send_response(200)
+                self.send_header('Content-Type', 'video/mp4')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                self.close_connection = True
+                self.wfile.write(first)
+                for block in blocks:
+                    self.wfile.write(block)
         finally:
-            if proc is not None:
-                proc.stdout.close()
-                if proc.poll() is None:
-                    proc.kill()
-                proc.wait()
             self.app.streams.release()
 
     def run_request(self):
