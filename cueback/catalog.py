@@ -923,6 +923,17 @@ def _add_semantic_hits(db, fingerprint, unit, candidates=None):
                   ) WHERE cue.kind='subtitle'""")
 
 
+def _search_scope(db, library_ids):
+    db.execute('CREATE TEMP TABLE scope (id TEXT PRIMARY KEY)')
+    for library_id in dict.fromkeys(library_ids):
+        lib = db.execute('SELECT path,status,root_key FROM libraries WHERE id=?', (library_id,)).fetchone()
+        if lib is None:
+            raise KeyError(library_id)
+        root_info = _root_info(Path(lib['path']))
+        if lib['status'] != 'offline' and root_info is not None and lib['root_key'] == _root_key(root_info):
+            db.execute('INSERT INTO scope VALUES (?)', (library_id,))
+
+
 def _ranked_rows(db, query, model_query, candidates=None):
     db.create_function("lexical", 1, _lexical_scorer(query), deterministic=True)
     db.execute("""CREATE TEMP TABLE hits (
@@ -1172,16 +1183,7 @@ class Catalog:
         with closing(self._connect()) as db:
             # Hold one read snapshot across selecting scope, ranking and resolving candidate metadata.
             db.execute("BEGIN")
-            db.execute("CREATE TEMP TABLE scope (id TEXT PRIMARY KEY)")
-            for library_id in dict.fromkeys(library_ids):
-                lib = db.execute("SELECT path,status FROM libraries WHERE id=?", (library_id,)).fetchone()
-                if lib is None:
-                    raise KeyError(library_id)
-                root_info = _root_info(Path(lib['path']))
-                if lib['status'] != 'offline' and root_info is not None:
-                    stored = db.execute('SELECT root_key FROM libraries WHERE id=?', (library_id,)).fetchone()
-                    if stored and stored['root_key'] == _root_key(root_info):
-                        db.execute('INSERT INTO scope VALUES (?)', (library_id,))
+            _search_scope(db, library_ids)
             if not query:
                 rows = db.execute(_RESULT + """ WHERE a.library_id IN (SELECT id FROM scope)
                                   AND c.kind='window' AND c.start_ms=0 ORDER BY a.title,a.id""")
@@ -1198,7 +1200,11 @@ class Catalog:
                         CROSS JOIN vectors v ON v.clip_id=c.id AND v.fingerprint=g.fingerprint
                         LIMIT 1''', (fingerprint,)).fetchone()
                 if has_vector:
+                    # Release the read snapshot while waiting for the shared model.
+                    db.rollback()
                     model_query = fingerprint, _encode(encoder, 'encode_query', query)
+                    db.execute('BEGIN')
+                    _search_scope(db, library_ids)
             if model_query and candidate_index is not None:
                 # The provider oversamples within each library and validates rowids against
                 # this read snapshot before handing them to the exact ranker.

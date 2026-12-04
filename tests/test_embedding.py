@@ -87,6 +87,48 @@ class EncoderTests(unittest.TestCase):
         with self.assertRaisesRegex(embedding.EmbeddingError, '已关闭'):
             self.encoder.encode_query('再次')
 
+    def test_pending_query_runs_between_scan_windows(self):
+        first_started, finish_first, query_waiting, scan_waiting = (Event() for _ in range(4))
+        calls = []
+
+        def encode(**kwargs):
+            calls.append('query' if isinstance(kwargs['contents'], str) else 'clip')
+            if len(calls) == 1:
+                first_started.set()
+                if not finish_first.wait(5):
+                    raise AssertionError('First window was not released')
+            return SimpleNamespace(embedding=[1.0] * 768)
+
+        wait = self.encoder._condition.wait
+
+        def notify_waiter(timeout=None):
+            if self.encoder._waiting_queries:
+                query_waiting.set()
+            else:
+                scan_waiting.set()
+            return wait(timeout)
+
+        self.native.compute_embedding.side_effect = encode
+        with TemporaryDirectory() as folder, ThreadPoolExecutor(3) as workers:
+            path = Path(folder) / 'video.mkv'
+            path.touch()
+            with patch.object(embedding, '_streams', return_value=(0, None)), \
+                 patch.object(embedding, '_frames', return_value=[('00:00 ', b'frame')]), \
+                 patch.object(self.encoder._condition, 'wait', side_effect=notify_waiter):
+                first = workers.submit(self.encoder.encode_clip, path, 0, 16000)
+                try:
+                    self.assertTrue(first_started.wait(2))
+                    next_window = workers.submit(self.encoder.encode_clip, path, 8000, 24000)
+                    self.assertTrue(scan_waiting.wait(2))
+                    query = workers.submit(self.encoder.encode_query, '测试查询')
+                    self.assertTrue(query_waiting.wait(2))
+                    self.assertEqual(calls, ['clip'])
+                finally:
+                    finish_first.set()
+                for future in (first, next_window, query):
+                    future.result(3)
+        self.assertEqual(calls, ['clip', 'query', 'clip'])
+
     def test_clip_passes_ordered_frames_and_selected_audio(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / 'video.mkv'
