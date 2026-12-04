@@ -19,7 +19,7 @@ from contextlib import closing, contextmanager
 from fractions import Fraction
 from pathlib import Path
 
-from .media import _input_args, _remember_format, executable, file_signature, inspect_handle, inspect_path, pin_source
+from .media import _ffprobe_command, _remember_format, executable, file_signature, inspect_handle, inspect_path, pin_source
 
 
 _VIDEO = frozenset(".mp4 .m4v .mov .mkv .webm .avi .mpg .mpeg .mpe .m2v .ts .mts .m2ts .wmv .asf .flv .3gp .3g2 .ogv .vob .mxf".split())
@@ -480,8 +480,7 @@ def _duration_ms(path: Path, *, expected_file_sig=None) -> int:
               "time_base,duration_ts,duration:stream_disposition=attached_pic")
     try:
         with pin_source({'path': path, 'file_sig': expected_file_sig}) as (source, options):
-            command = [executable('ffprobe'), '-v', 'error', '-show_entries', fields, '-of', 'json',
-                       *_input_args(source['path'])]
+            command = _ffprobe_command(executable('ffprobe'), source['path'], fields)
             probe = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    check=True, timeout=90, **{'stdin': subprocess.DEVNULL, **options})
         data = json.loads(probe.stdout)

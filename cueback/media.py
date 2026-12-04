@@ -263,12 +263,16 @@ def pin_source(clip):
             raise FileNotFoundError('素材在处理期间已改变。')
 
 
-def _input_args(path: str) -> list[str]:
-    if path == WINDOWS_FD_INPUT:
-        return ['-protocol_whitelist', 'fd', '-format_whitelist', INPUT_FORMATS,
-                '-fd', '0', '-i', WINDOWS_FD_INPUT]
-    return ['-protocol_whitelist', 'file', '-format_whitelist', INPUT_FORMATS,
-            '-i', path]
+def _input_args(path: Path | str, *before_input: str) -> list[str]:
+    path = str(path)
+    protocol = 'fd' if path == WINDOWS_FD_INPUT else 'file'
+    descriptor = ['-fd', '0'] if protocol == 'fd' else []
+    return ['-protocol_whitelist', protocol, '-format_whitelist', INPUT_FORMATS,
+            *descriptor, *before_input, '-i', path]
+
+
+def _ffprobe_command(ffprobe: str, path: Path | str, fields: str, *options: str) -> list[str]:
+    return [ffprobe, '-v', 'error', *options, '-show_entries', fields, '-of', 'json', *_input_args(path)]
 
 
 def _rewind_source(kwargs: dict):
@@ -311,9 +315,7 @@ def _probe_format(pinned: dict, kwargs: dict):
                'stderr': subprocess.PIPE, 'timeout': 15}
     options.update(kwargs)
     try:
-        command = [executable('ffprobe'), '-v', 'error', '-show_entries',
-                   'format=format_name,start_time', '-of', 'json',
-                   *_input_args(str(pinned['path']))]
+        command = _ffprobe_command(executable('ffprobe'), pinned['path'], 'format=format_name,start_time')
         result = subprocess.run(command, **options)
     except (OSError, RuntimeError, subprocess.SubprocessError):
         return None
@@ -355,7 +357,7 @@ def _seek_preroll(pinned: dict, kwargs: dict, first_ms: int) -> int | None:
 
 
 def conversion(clip: dict, first_ms: int, *, seek_preroll_ms: int | None = None) -> list[str]:
-    source = _input_args(str(clip['path']))
+    source = _input_args(clip['path'])
     command = [executable('ffmpeg'), '-nostdin', '-hide_banner', '-loglevel', 'error']
     if seek_preroll_ms is None:
         return command + source + ['-ss', f'{first_ms / 1000:.3f}']

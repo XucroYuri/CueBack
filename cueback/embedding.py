@@ -16,8 +16,8 @@ from types import ModuleType
 from typing import TYPE_CHECKING, BinaryIO, Sequence
 import wave
 
-from .media import (INPUT_FORMATS, WINDOWS_FD_INPUT, _pinned_signature, _rewind_source,
-                    executable, file_signature, inspect_path, pin_source)
+from .media import (WINDOWS_FD_INPUT, _ffprobe_command, _input_args, _pinned_signature,
+                    _rewind_source, executable, file_signature, inspect_path, pin_source)
 
 if TYPE_CHECKING:
     import litert_lm
@@ -94,20 +94,11 @@ def _run(command: list[str], action: str, output_limit: int,
     return data, diagnostics
 
 
-def _source_options(source: Path | str) -> list[str]:
-    if str(source) == WINDOWS_FD_INPUT:
-        return ['-protocol_whitelist', 'fd', '-format_whitelist', INPUT_FORMATS,
-                '-fd', '0']
-    return ['-protocol_whitelist', 'file', '-format_whitelist', INPUT_FORMATS]
-
-
 def _streams(ffprobe: str, source: Path | str, **process_options) -> tuple[int, int | None]:
     _rewind_source(process_options)
-    data, diagnostics = _run([
-        ffprobe, '-v', 'error', '-max_alloc', _MAX_ALLOC, '-max_streams', _MAX_STREAMS,
-        '-show_entries', 'stream=index,codec_type:stream_disposition=attached_pic',
-        '-of', 'json', *_source_options(source), '-i', str(source),
-    ], '探测媒体轨道', 64 * 1024, **process_options)
+    command = _ffprobe_command(ffprobe, source, 'stream=index,codec_type:stream_disposition=attached_pic',
+                               '-max_alloc', _MAX_ALLOC, '-max_streams', _MAX_STREAMS)
+    data, diagnostics = _run(command, '探测媒体轨道', 64 * 1024, **process_options)
     if diagnostics.strip():
         raise EmbeddingError(f'媒体探测报告错误。{diagnostics[-1500:].decode(errors="replace").strip()}')
     try:
@@ -256,8 +247,7 @@ class _Encoder:
                         '-max_alloc', _MAX_ALLOC, '-filter_threads', '1',
                         '-max_streams', _MAX_STREAMS, '-threads', '1',
                         '-max_pixels', _MAX_DECODE_PIXELS, '-err_detect', 'explode',
-                        *_source_options(pinned['path']), '-ss', _seconds(start_ms),
-                        '-i', str(pinned['path']),
+                        *_input_args(pinned['path'], '-ss', _seconds(start_ms)),
                     ]
                     frames = _frames(
                         [self._ffmpeg, '-v', 'info', *decode_args], video, duration_ms,
