@@ -484,6 +484,43 @@ class TokenContracts(unittest.TestCase):
             self.assertIsNotNone(personal.login(ticket, launch=True))
             self.assertIsNone(personal.login(ticket, launch=True))
 
+    def test_login_rejects_an_oversized_body_before_creating_a_session(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            config = root / 'team.json'
+            token = 'login-token'
+            config.write_text(json.dumps({'roots': [], 'users': [
+                {'name': 'admin', 'token_sha256': digest(token), 'libraries': ['*'], 'manage': True},
+            ]}), encoding='utf-8')
+            app = Application(root / 'data', config)
+            server = Server(('127.0.0.1', 0), app)
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                client = build_opener()
+                oversized = Request(server.public_url + '/api/session',
+                                    data=json.dumps({'token': 'x' * 70_000}).encode(),
+                                    headers={'Content-Type': 'application/json'})
+                with self.assertRaises(HTTPError) as too_large:
+                    client.open(oversized, timeout=5)
+                self.assertEqual(too_large.exception.code, 413)
+                wrong_method = Request(server.public_url + '/api/session?token=' + token, method='GET')
+                with self.assertRaises(HTTPError) as wrong:
+                    client.open(wrong_method, timeout=5)
+                self.assertEqual(wrong.exception.code, 401)
+                empty = Request(server.public_url + '/api/session',
+                                data=json.dumps({'token': ''}).encode(),
+                                headers={'Content-Type': 'application/json'})
+                with self.assertRaises(HTTPError) as missing:
+                    client.open(empty, timeout=5)
+                self.assertEqual(missing.exception.code, 401)
+                self.assertEqual(app.access.sessions, {})
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
+                app.close()
+
     def test_a_session_lasts_exactly_twenty_four_hours(self):
         with TemporaryDirectory() as temp:
             root = Path(temp).resolve()
