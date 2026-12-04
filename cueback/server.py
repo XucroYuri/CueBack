@@ -473,10 +473,16 @@ class Handler(BaseHTTPRequestHandler):
             cookie += '; Secure'
         return {'Set-Cookie': cookie}
 
+    def bearer_token(self):
+        authorization = self.headers.get('Authorization', '')
+        if self.app.access.config and authorization.startswith('Bearer '):
+            return authorization[7:]
+        return None
+
     def principal(self, settings=None):
-        bearer = self.headers.get('Authorization', '')
-        if bearer.startswith('Bearer ') and self.app.access.config:
-            user = self.app.access.principal(digest(bearer[7:]), settings=settings)
+        bearer = self.bearer_token()
+        if bearer is not None:
+            user = self.app.access.principal(digest(bearer), settings=settings)
         else:
             user = self.app.access.session(self.session_key(), settings=settings)
         if not user:
@@ -670,6 +676,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError('查询参数无效。')
             allowed = [r['id'] for r in self.allowed_libraries(user) if not ids or r['id'] in ids]
             options = {'encoder': self.app.encoder}
+            if self.app.encoder is not None and allowed and query:
+                bearer = self.bearer_token()
+                options['query_cache_scope'] = ('bearer:' + digest(bearer) if bearer is not None
+                                                else 'session:' + digest(self.session_key()))
             if self.app.candidate_index is not None:
                 options['candidate_index'] = self.app.candidate_index
             hits = self.app.catalog.search(query, allowed, min(limit, 200), **options) if allowed else []

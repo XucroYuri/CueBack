@@ -178,6 +178,66 @@ class EncoderTests(unittest.TestCase):
             self.assertEqual(catalog._encode(adapter, 'encode_query', 'fixture'), (1.0, 0.0))
         lock_for.assert_called_once_with(id(adapter))
 
+    def test_warm_authorized_query_reuses_its_vector_while_inference_is_busy(self):
+        query = '纯红色画面'
+        scope = 'credential-one'
+        expected = self.encoder.encode_query(query, cache_scope=scope)
+        with ThreadPoolExecutor(1) as workers:
+            with self.encoder._inference_lock:
+                cached = workers.submit(self.encoder.encode_query, '  ' + query, cache_scope=scope)
+                self.assertEqual(cached.result(2), expected)
+        self.native.compute_embedding.assert_called_once()
+        self.encoder.encode_query(query, cache_scope='credential-two')
+        self.encoder.encode_query(query)
+        self.assertEqual(self.native.compute_embedding.call_count, 3)
+        self.encoder.close()
+        with self.assertRaisesRegex(embedding.EmbeddingError, '已关闭'):
+            self.encoder.encode_query(query, cache_scope=scope)
+
+    def test_concurrent_misses_for_the_same_query_only_run_inference_once(self):
+        in_native, second_lookup, release = Event(), Event(), Event()
+        cached_query = self.encoder._cached_query
+
+        def pause_inference(**kwargs):
+            in_native.set()
+            if not release.wait(5):
+                raise TimeoutError('test did not release the native query')
+            return SimpleNamespace(embedding=[1.0] * 768)
+
+        def lookup(key):
+            result = cached_query(key)
+            if in_native.is_set():
+                second_lookup.set()
+            return result
+
+        self.native.compute_embedding.side_effect = pause_inference
+        with patch.object(self.encoder, '_cached_query', side_effect=lookup), ThreadPoolExecutor(2) as workers:
+            first = workers.submit(self.encoder.encode_query, 'fixture', cache_scope='credential')
+            try:
+                self.assertTrue(in_native.wait(5))
+                second = workers.submit(self.encoder.encode_query, 'fixture', cache_scope='credential')
+                self.assertTrue(second_lookup.wait(5))
+            finally:
+                release.set()
+            self.assertEqual(first.result(5), second.result(5))
+        self.native.compute_embedding.assert_called_once()
+
+    def test_query_cache_is_bounded_and_only_stores_valid_results(self):
+        scope = 'fixture'
+        full_length = 'a' * embedding._MAX_QUERY_BYTES
+        with patch.object(embedding, '_QUERY_CACHE_SIZE', 2):
+            for query in (full_length, 'second', full_length, 'third', full_length):
+                self.encoder.encode_query(query, cache_scope=scope)
+            self.assertEqual(self.native.compute_embedding.call_count, 3)
+            with self.assertRaises(ValueError):
+                self.encoder.encode_query(full_length + ' ', cache_scope=scope)
+            with patch.object(self.native, 'compute_embedding', side_effect=RuntimeError('temporary inference error')):
+                with self.assertRaises(embedding.EmbeddingError):
+                    self.encoder.encode_query('second', cache_scope=scope)
+            self.encoder.encode_query('second', cache_scope=scope)
+            self.assertEqual(self.native.compute_embedding.call_count, 4)
+            self.assertEqual(len(self.encoder._query_cache), 2)
+
     def test_clip_passes_ordered_frames_and_selected_audio(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / 'video.mkv'

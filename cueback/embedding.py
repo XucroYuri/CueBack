@@ -1,6 +1,7 @@
 """Offline EmbeddingGemma 2 queries and timestamped audiovisual clips."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 _DIMENSION = 768
 _QUERY_PREFIX = 'task: search result | query: '
 _MAX_QUERY_BYTES = 1536
+_QUERY_CACHE_SIZE = 32
 _MAX_CLIP_MS = 16_000
 _MAX_FRAMES = 16
 _FRAME_INTERVAL_US = 1_000_000
@@ -193,6 +195,8 @@ class _Encoder:
         self._api = api
         self._clip_lock = Lock()
         self._inference_lock = Lock()
+        self._query_cache_lock = Lock()
+        self._query_cache: OrderedDict[tuple[str, str], tuple[float, ...]] = OrderedDict()
         self._fingerprint = fingerprint
         self._ffmpeg = ffmpeg
         self._ffprobe = ffprobe
@@ -210,6 +214,8 @@ class _Encoder:
 
     def close(self) -> None:
         with self._clip_lock, self._inference_lock:
+            with self._query_cache_lock:
+                self._query_cache.clear()
             if self._native is not None:
                 self._native.close()
                 self._native = None
@@ -233,7 +239,14 @@ class _Encoder:
             raise EmbeddingError('模型返回了无效向量。')
         return tuple(value / norm for value in vector)
 
-    def encode_query(self, text: str) -> tuple[float, ...]:
+    def _cached_query(self, key: tuple[str, str]) -> tuple[float, ...] | None:
+        with self._query_cache_lock:
+            vector = self._query_cache.get(key)
+            if vector is not None:
+                self._query_cache.move_to_end(key)
+            return vector
+
+    def encode_query(self, text: str, *, cache_scope: str | None = None) -> tuple[float, ...]:
         if not isinstance(text, str):
             raise TypeError('查询必须为字符串。')
         if len(text) > _MAX_QUERY_BYTES or len(text.encode('utf-8')) > _MAX_QUERY_BYTES:
@@ -241,8 +254,20 @@ class _Encoder:
         text = text.strip()
         if not text or '\0' in text:
             raise ValueError('请输入非空且不含空字节的查询。')
+        key = (cache_scope, text) if cache_scope is not None else None
+        if key is not None and (cached := self._cached_query(key)) is not None:
+            return cached
         with self._inference_lock:
-            return self._encode(_QUERY_PREFIX + text)
+            # Another request may have filled this entry during the wait for inference.
+            if key is not None and (cached := self._cached_query(key)) is not None:
+                return cached
+            vector = self._encode(_QUERY_PREFIX + text)
+            if key is not None:
+                with self._query_cache_lock:
+                    self._query_cache[key] = vector
+                    if len(self._query_cache) > _QUERY_CACHE_SIZE:
+                        self._query_cache.popitem(last=False)
+            return vector
 
     def encode_clip(self, path: Path, start_ms: int, end_ms: int) -> tuple[float, ...]:
         return self._encode_clip(path, start_ms, end_ms, None)

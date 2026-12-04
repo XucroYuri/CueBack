@@ -1163,7 +1163,7 @@ class Catalog:
             return dict(db.execute(_LIBRARY + " WHERE l.id=?", (library_id,)).fetchone())
 
     def search(self, query: str, library_ids: list[str], limit: int, encoder=None,
-               *, candidate_index=None) -> list[dict]:
+               *, candidate_index=None, query_cache_scope: str | None = None) -> list[dict]:
         if not isinstance(query, str) or not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
             raise ValueError("查询须为文本，条数须为非负整数")
         if not isinstance(library_ids, (list, tuple)) or not all(isinstance(i, str) for i in library_ids):
@@ -1200,7 +1200,10 @@ class Catalog:
                         CROSS JOIN vectors v ON v.clip_id=c.id AND v.fingerprint=g.fingerprint
                         LIMIT 1''', (fingerprint,)).fetchone()
                 if has_vector:
-                    model_query = fingerprint, _encode(encoder, 'encode_query', query)
+                    options = {}
+                    if type(encoder) is _Encoder and query_cache_scope is not None:
+                        options['cache_scope'] = query_cache_scope
+                    model_query = fingerprint, _encode(encoder, 'encode_query', query, **options)
             if model_query and candidate_index is not None:
                 # The provider oversamples within each library and validates rowids against
                 # this read snapshot before handing them to the exact ranker.

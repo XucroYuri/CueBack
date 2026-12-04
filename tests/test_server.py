@@ -219,6 +219,37 @@ class TeamDirectoryTests(LocalServerTest):
             self.assertEqual(response.code, status)
             self.assertNotIn(str(self.media), response.read().decode())
 
+    def test_search_cache_scope_follows_the_authorized_credential(self):
+        library_id = self.app.catalog.add_library(str(self.child))['id']
+        self.app.encoder = object()
+        payload = {'query': '蓝色镜头', 'library_ids': [library_id]}
+
+        def login():
+            with self.req('/api/session', 'POST', {'token': 'admin'}, client=build_opener()) as response:
+                return response.headers['Set-Cookie'].split(';', 1)[0]
+
+        first, second = login(), login()
+        with patch.object(self.app.catalog, 'search', return_value=[]) as search:
+            def scope(headers):
+                with self.req('/api/search', 'POST', payload, headers, build_opener()) as response:
+                    self.assertEqual(json.load(response)['results'], [])
+                self.assertEqual(search.call_args.args[1], [library_id])
+                return search.call_args.kwargs['query_cache_scope']
+
+            first_scope = scope({'Cookie': first})
+            self.assertEqual(first_scope, scope({'Cookie': first}))
+            self.assertNotEqual(first_scope, scope({'Cookie': second}))
+            bearer_scope = scope({'Authorization': 'Bearer admin', 'Cookie': first})
+            self.assertNotEqual(first_scope, bearer_scope)
+            self.assertEqual(bearer_scope, scope({'Authorization': 'Bearer admin'}))
+            self.assertNotEqual(bearer_scope, scope({'Authorization': 'Bearer wildcard'}))
+            search.reset_mock()
+            self.users[0]['libraries'] = []
+            self.configure(self.media)
+            with self.req('/api/search', 'POST', payload, {'Cookie': first}, build_opener()) as response:
+                self.assertEqual(json.load(response)['results'], [])
+            search.assert_not_called()
+
     def test_team_creation_capability_and_scoped_scan(self):
         endpoint = '/api/library-folders'
         self.forbidden(401, 'POST', endpoint, {}, 'invalid')
