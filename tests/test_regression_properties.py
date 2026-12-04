@@ -1045,3 +1045,33 @@ class VectorPublicationContracts(unittest.TestCase):
                                      GROUP BY a.relpath ORDER BY a.relpath''').fetchall()
             self.assertEqual([tuple(row) for row in rows], [('a.mp4', 2), ('b.mp4', 0)])
             self.assertEqual(library.libraries()[0]['status'], 'error')
+
+
+class GenerationContracts(unittest.TestCase):
+    def test_only_catalog_membership_changes_advance_the_generation(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            media = root / 'films'
+            media.mkdir()
+            (media / 'scene.mp4').write_bytes(b'generation-fixture')
+            library = Catalog(root / 'data')
+            library_id = library.add_library(str(media))['id']
+            before = library.generation(library_id, 'unused')['library_generation']
+            self.assertEqual(before, 1)
+            with library._connect() as db:
+                db.execute('UPDATE libraries SET name=?, scan_token=? WHERE id=?',
+                           ('renamed', 'token', library_id))
+                db.commit()
+            self.assertEqual(library.generation(library_id, 'unused')['library_generation'], before)
+            with library._connect() as db:
+                try:
+                    db.execute('INSERT INTO assets VALUES (?,?,?,?,?,?,?,?)',
+                               ('asset', library_id, 'scene.mp4', 'scene', 'revision', 'sig', 'subs', 1000))
+                    raise RuntimeError('rollback')
+                except RuntimeError:
+                    db.rollback()
+            self.assertEqual(library.generation(library_id, 'unused')['library_generation'], before)
+            with patch('cueback.catalog._duration_ms', return_value=1000):
+                library.scan(library_id)
+            after = library.generation(library_id, 'unused')['library_generation']
+            self.assertGreater(after, before)
