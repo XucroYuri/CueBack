@@ -467,6 +467,34 @@ class TokenContracts(unittest.TestCase):
             with patch('cueback.access.time.monotonic', return_value=expiry):
                 self.assertIsNone(access.session(session))
 
+    def test_hex_case_is_normalized_but_duplicate_case_is_rejected(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            token = 'Config-Token'
+            hashed = digest(token)
+            config = root / 'team.json'
+            config.write_text(json.dumps({'roots': [str(root)], 'users': [
+                {'name': 'admin', 'token_sha256': hashed.upper(), 'libraries': ['*'], 'manage': True},
+            ]}), encoding='utf-8')
+            access = Access(config, root / 'grants.sqlite3')
+            self.assertEqual(access.settings()['users'][0]['token_sha256'], hashed)
+            self.assertIsNotNone(access.login(token))
+            config.write_text(json.dumps({'roots': [str(root)], 'users': [
+                {'name': 'one', 'token_sha256': hashed, 'libraries': []},
+                {'name': 'two', 'token_sha256': hashed.upper(), 'libraries': []},
+            ]}), encoding='utf-8')
+            with self.assertRaises(RuntimeError):
+                Access(config, root / 'other-grants.sqlite3')
+            for body in (
+                {'roots': [str(root)], 'users': [
+                    {'name': 'admin', 'token_sha256': hashed, 'libraries': [], 'manage': 1}]},
+                {'roots': ['films'], 'users': [
+                    {'name': 'admin', 'token_sha256': hashed, 'libraries': []}]},
+            ):
+                config.write_text(json.dumps(body), encoding='utf-8')
+                with self.subTest(roots=body['roots']), self.assertRaises(RuntimeError):
+                    Access(config, root / 'rejected-grants.sqlite3').settings()
+
 
 class FavoriteScopeContracts(unittest.TestCase):
     def test_revoking_library_access_hides_and_blocks_a_saved_clip(self):
