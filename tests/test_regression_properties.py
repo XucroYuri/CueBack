@@ -147,6 +147,16 @@ class RankingContracts(unittest.TestCase):
         self.assertEqual(catalog._lexical_scorer('blue train')('blue platform'), 0.375)
         self.assertLess(_rank(0.375, None), _rank(0.0, 0.9))
 
+    def test_negative_similarity_cannot_lower_a_lexical_hit(self):
+        lexical, similarity = z3.Reals('lexical similarity')
+        supported = z3.If(similarity > 0, similarity, 0)
+        score = lexical + z3.Q(9, 10) * supported
+        lowered = z3.Solver()
+        lowered.add(lexical > 0, lexical <= 1, similarity >= -1, similarity <= 1, score < lexical)
+        self.assertEqual(lowered.check(), z3.unsat)
+        self.assertEqual(_rank(1.0, -1.0), 1.0)
+        self.assertLess(_rank(0.0, -1.0), 0.0)
+
     def test_retained_windows_need_not_be_pairwise_disjoint(self):
         # Half-overlap suppression does not imply disjoint intervals.
         self.assertFalse(catalog._overlaps(9_000, 19_000, ((0, 10_000),)))
