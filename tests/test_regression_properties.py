@@ -448,6 +448,25 @@ class TokenContracts(unittest.TestCase):
             self.assertIsNotNone(personal.login(ticket, launch=True))
             self.assertIsNone(personal.login(ticket, launch=True))
 
+    def test_a_session_lasts_exactly_twenty_four_hours(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            config = root / 'team.json'
+            token = 'session-token'
+            config.write_text(json.dumps({'roots': [], 'users': [
+                {'name': 'admin', 'token_sha256': digest(token), 'libraries': ['*'], 'manage': True},
+            ]}), encoding='utf-8')
+            access = Access(config, root / 'grants.sqlite3')
+            now = 1_000_000
+            with patch('cueback.access.time.monotonic', return_value=now):
+                session = access.login(token)
+            self.assertIsNotNone(session)
+            expiry = now + 24 * 3600
+            with patch('cueback.access.time.monotonic', return_value=expiry - 0.001):
+                self.assertEqual(access.session(session).name, 'admin')
+            with patch('cueback.access.time.monotonic', return_value=expiry):
+                self.assertIsNone(access.session(session))
+
 
 class FavoriteScopeContracts(unittest.TestCase):
     def test_revoking_library_access_hides_and_blocks_a_saved_clip(self):
