@@ -22,9 +22,10 @@ except ImportError as exc:
     raise unittest.SkipTest('install requirements-properties.txt to run the property suite') from exc
 
 from cueback import catalog, embedding
+from cueback.access import Principal
 from cueback.catalog import Catalog
 from cueback.media import file_signature, inspect_handle, inspect_path, pin_source
-from cueback.server import Application, Server, byte_range
+from cueback.server import Application, Server, byte_range, full_manager
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -364,3 +365,35 @@ class ManualRangeContracts(unittest.TestCase):
         expected = (type(start) is int and type(end) is int and start >= 0 and end >= 0
                     and end - start >= 1 and end <= duration and end - start <= 120_000)
         self.assertEqual(_manual_range_accepted(start, end, duration), expected)
+
+
+class AccessContracts(unittest.TestCase):
+    def test_access_is_exactly_one_of_three_grants(self):
+        wildcard, listed, workspace = z3.Bools('wildcard listed workspace')
+        allowed = z3.Or(wildcard, listed, workspace)
+        missing = z3.Solver()
+        missing.add(wildcard, z3.Not(allowed))
+        self.assertEqual(missing.check(), z3.unsat)
+        extra = z3.Solver()
+        extra.add(z3.Not(wildcard), z3.Not(listed), z3.Not(workspace), allowed)
+        self.assertEqual(extra.check(), z3.unsat)
+
+    def test_empty_grants_do_not_mean_every_library(self):
+        user = Principal('editor', (), False)
+        self.assertFalse(user.allows('library-a'))
+        self.assertFalse(full_manager(user))
+        scoped_admin = Principal('scoped-admin', ('library-a',), True)
+        self.assertTrue(scoped_admin.allows('library-a'))
+        self.assertFalse(scoped_admin.allows('library-b'))
+        self.assertFalse(full_manager(scoped_admin))
+
+    @given(library=st.text(min_size=1, max_size=24))
+    def test_wildcard_allows_every_generated_library(self, library):
+        admin = Principal('admin', ('*',), True)
+        self.assertTrue(admin.fixed(library))
+        self.assertTrue(admin.allows(library))
+        self.assertTrue(full_manager(admin))
+        delegated = Principal('editor', (), False, {library: 'root-key'})
+        self.assertTrue(delegated.allows(library))
+        self.assertFalse(delegated.allows(library + '-other'))
+        self.assertFalse(full_manager(delegated))
