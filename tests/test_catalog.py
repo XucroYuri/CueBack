@@ -352,7 +352,84 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in roots.call_args_list], paths[:2])
         with patch.object(catalog, '_root_info', wraps=catalog._root_info) as roots:
             self.catalog.search('second', libraries, 1)
+        self.assertEqual([call.args[0] for call in roots.call_args_list], paths[:3])
+        with patch.object(catalog, '_root_info', wraps=catalog._root_info) as roots:
+            self.catalog.search('second', libraries, 1, encoder=TestEncoder())
         self.assertEqual(len(roots.call_args_list), len(libraries))
+        with self.assertRaises(KeyError) as error:
+            self.catalog.search('second', [libraries[-1], 'unknown-first', 'unknown-second'], 1)
+        self.assertEqual(error.exception.args, ('unknown-first',))
+
+    def test_lexical_scope_observes_assets_from_one_read_snapshot(self):
+        late = self.base / 'late-library'
+        late.mkdir()
+        late_id = self.catalog.add_library(str(late))['id']
+        (self.root / 'movie early.mp4').write_bytes(b'early media')
+        (late / 'movie late.mp4').write_bytes(b'late media')
+        with patch.object(catalog, '_duration_ms', return_value=1000):
+            self.catalog.scan(self.lid)
+        root_info = catalog._root_info
+        published = False
+
+        def publish_during_check(path):
+            nonlocal published
+            if path == self.root and not published:
+                published = True
+                self.catalog.scan(late_id)
+            return root_info(path)
+
+        with patch.object(catalog, '_root_info', side_effect=publish_during_check), \
+             patch.object(catalog, '_duration_ms', return_value=1000):
+            result = self.catalog.search('movie', [self.lid, late_id], 10)
+        self.assertTrue(published)
+        self.assertEqual([row['title'] for row in result], ['movie early'])
+        self.assertEqual([row['title'] for row in self.catalog.search('movie', [self.lid, late_id], 10)],
+                         ['movie early', 'movie late'])
+
+    def test_lexical_scope_excludes_unavailable_roots_before_decoding_titles(self):
+        (self.root / 'movie.mp4').write_bytes(b'fixture')
+        with patch.object(catalog, '_duration_ms', return_value=1000):
+            self.catalog.scan(self.lid)
+        with closing(self.catalog._connect()) as db, db:
+            key = db.execute('SELECT root_key FROM libraries WHERE id=?', (self.lid,)).fetchone()[0]
+            db.execute("UPDATE assets SET title=CAST(x'ff' AS TEXT) WHERE library_id=?", (self.lid,))
+            db.execute("UPDATE libraries SET root_key='replaced' WHERE id=?", (self.lid,))
+        self.assertEqual(self.hits('movie'), [])
+        with closing(self.catalog._connect()) as db, db:
+            db.execute('UPDATE libraries SET root_key=? WHERE id=?', (key, self.lid))
+        with self.assertRaises(sqlite3.OperationalError):
+            self.hits('movie')
+
+    def test_lexical_scope_still_validates_malformed_empty_root_paths(self):
+        for raw in (b'/bytes/not/a/path', b'bad\x00bytes'):
+            with self.subTest(raw=raw):
+                with closing(self.catalog._connect()) as db, db:
+                    db.execute('UPDATE libraries SET path=? WHERE id=?', (raw, self.lid))
+                with self.assertRaises(TypeError):
+                    self.catalog.search('movie', [self.lid], 1)
+
+    def test_lexical_scope_preserves_the_binding_order_for_adapters(self):
+        class Alias(str):
+            pass
+
+        other = self.base / 'assembled-library'
+        other.mkdir()
+        target = self.catalog.add_library(str(other))['id']
+        (other / 'movie.mp4').write_bytes(b'fixture')
+        with patch.object(catalog, '_duration_ms', return_value=1000):
+            self.catalog.scan(target)
+        for kind in (str, Alias):
+            saved = sqlite3.adapters.get((kind, sqlite3.PrepareProtocol))
+            actual_ids = iter((self.lid, target))
+            sqlite3.register_adapter(kind, lambda _: next(actual_ids))
+            try:
+                result = self.catalog.search('movie', [kind('request')], 1)
+                self.assertEqual([(row['title'], row['library_id']) for row in result], [('movie', target)])
+            finally:
+                if saved is None:
+                    sqlite3.adapters.pop((kind, sqlite3.PrepareProtocol), None)
+                else:
+                    sqlite3.register_adapter(kind, saved)
 
     def test_browse_scope_preserves_id_error_order_and_offline_filtering(self):
         other = self.base / 'other-scope'

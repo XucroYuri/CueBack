@@ -1253,11 +1253,22 @@ class Catalog:
                 _prepare_browse_scope(db, library_ids)
                 with closing(_browse_rows(db)) as rows:
                     return _select_results(_browse_valid_roots(rows), query, limit)
+            # Lexical ranking joins through assets. Check presence in the same read snapshot.
+            library_sql = "SELECT path,status,root_key FROM libraries WHERE id=?"
+            skip_empty = (encoder is None and (str, sqlite3.PrepareProtocol) not in sqlite3.adapters
+                          and all(type(library_id) is str for library_id in library_ids))
+            if skip_empty:
+                library_sql = """SELECT path,status,root_key,
+                    EXISTS(SELECT 1 FROM assets WHERE library_id=l.id) AS has_assets
+                    FROM libraries l WHERE id=?"""
             for library_id in dict.fromkeys(library_ids):
-                lib = db.execute("SELECT path,status,root_key FROM libraries WHERE id=?", (library_id,)).fetchone()
+                lib = db.execute(library_sql, (library_id,)).fetchone()
                 if lib is None:
                     raise KeyError(library_id)
-                root_info = _root_info(Path(lib['path']))
+                path = lib['path']
+                if skip_empty and not lib['has_assets'] and isinstance(path, str) and '\0' not in path:
+                    continue
+                root_info = _root_info(Path(path))
                 if lib['status'] != 'offline' and root_info is not None and lib['root_key'] == _root_key(root_info):
                     db.execute('INSERT INTO scope VALUES (?)', (library_id,))
             model_query = None
