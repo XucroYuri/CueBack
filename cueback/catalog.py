@@ -528,24 +528,36 @@ def _windows(duration_ms: int):
 _STAMP = r"(?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3}"
 _TIMING = re.compile(rf"^({_STAMP})\s*-->\s*({_STAMP})(?:\s|$)")
 _MARKUP = re.compile(r"</?[a-zA-Z][^>]*>|<\d[\d:.,]*>")
+_CUE_HEADERS = {"WEBVTT", "NOTE", "STYLE", "REGION"}
 
 
-def _milliseconds(stamp: str) -> int:
+def _milliseconds(stamp: str, ceiling: int | None = None) -> int:
     clock, fraction = re.split(r"[.,]", stamp)
     seconds = 0
     for part in clock.split(":"):
-        seconds = seconds * 60 + int(part)
-    return seconds * 1000 + int(fraction.ljust(3, "0"))
+        if ceiling is not None and len(part) > 20:
+            # Avoid converting arbitrarily long digit strings, including non-ASCII zeros.
+            value = 0
+            for digit in part:
+                value = value * 10 + int(digit)
+                if value > ceiling // 1000:
+                    return ceiling
+        else:
+            value = int(part)
+        seconds = seconds * 60 + value
+        if ceiling is not None and seconds > ceiling // 1000:
+            return ceiling
+    value = seconds * 1000 + int(fraction.ljust(3, "0"))
+    return min(value, ceiling) if ceiling is not None else value
 
 
 def _cue(block, duration_ms):
-    if not block or block[0].split(maxsplit=1)[0] in {"WEBVTT", "NOTE", "STYLE", "REGION"}:
+    if not block or block[0].split(maxsplit=1)[0] in _CUE_HEADERS:
         return
     for index, line in enumerate(block[:2]):
         match = _TIMING.match(line)
         if match:
-            start, end = (_milliseconds(stamp) for stamp in match.groups())
-            end = min(end, duration_ms)
+            start, end = (_milliseconds(stamp, duration_ms) for stamp in match.groups())
             text = html.unescape(_MARKUP.sub("", " ".join(block[index + 1:])))
             text = " ".join(text.split())
             if start < end and text:
@@ -570,12 +582,17 @@ def _cues(path: Path, duration_ms: int, expected: str):
             block = []
             for line in lines:
                 line = line.strip()
-                if line:
-                    block.append(line)
-                elif block:
-                    yield from _cue(block, duration_ms)
-                    block.clear()
-            yield from _cue(block, duration_ms)
+                if not line:
+                    if block:
+                        yield from _cue(block, duration_ms)
+                    block = []
+                elif block is not None:
+                    if not block and line.split(maxsplit=1)[0] in _CUE_HEADERS:
+                        block = None  # This block is ignored even if it contains apparent timings.
+                    else:
+                        block.append(line)
+            if block:
+                yield from _cue(block, duration_ms)
         finally:
             # Leave the binary stream open for the final identity check.
             lines.detach()
