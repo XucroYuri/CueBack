@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore, Event, Thread
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 import json
 from random import Random
@@ -20,7 +20,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from cueback import catalog, media
+from cueback import catalog, media, server
 from cueback.access import digest
 from cueback.server import Application, Server, byte_range
 
@@ -146,7 +146,7 @@ class ServerTests(LocalServerTest):
         data = source.read_bytes()
         open_file = Path.open
         start, stop = 11, 19
-        handler = self.server.RequestHandlerClass
+        handler = server.Handler
 
         def open_interrupted(path, *args, **kwargs):
             stream = open_file(path, *args, **kwargs)
@@ -168,7 +168,7 @@ class ServerTests(LocalServerTest):
             for eof in (False, True):
                 for prefix in range(stop - start):
                     with self.subTest(eof=eof, prefix=prefix), patch.object(Path, 'open', open_interrupted), \
-                         closing(HTTPConnection(*self.server.server_address[:2], timeout=2)) as connection:
+                         closing(HTTPConnection(urlsplit(self.url).netloc, timeout=2)) as connection:
                         connection.request('GET', '/app.js', headers={'Range': f'bytes={start}-{stop-1}'})
                         with closing(connection.getresponse()) as response:
                             self.assertEqual((response.status, response.length), (206, stop - start))
@@ -177,7 +177,7 @@ class ServerTests(LocalServerTest):
                             self.assertEqual(interrupted.exception.partial, data[start:start + prefix])
 
     def test_error_before_headers_are_flushed_replaces_staged_response_on_keepalive(self):
-        handler = self.server.RequestHandlerClass
+        handler = server.Handler
         send_header = handler.send_header
 
         def interrupt_headers(request, name, value):
@@ -186,7 +186,7 @@ class ServerTests(LocalServerTest):
             send_header(request, name, value)
 
         with patch.object(handler, 'protocol_version', 'HTTP/1.1'), \
-             closing(HTTPConnection(*self.server.server_address[:2], timeout=2)) as connection:
+             closing(HTTPConnection(urlsplit(self.url).netloc, timeout=2)) as connection:
             connection.request('HEAD', '/app.js')
             with closing(connection.getresponse()) as first:
                 self.assertEqual((first.status, first.read()), (200, b''))
