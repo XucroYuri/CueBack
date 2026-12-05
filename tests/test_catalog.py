@@ -1108,6 +1108,31 @@ print(json.dumps(catalog.generation(sys.argv[2], sys.argv[3]), ensure_ascii=True
         self.assertGreater(changed["generation"], generation["generation"])
         self.assertEqual(changed["missing_vectors"], 1)
 
+    def test_migration_replaces_main_triggers_shadowed_by_temp(self):
+        migration_root = self.base / 'shadow-root'
+        migration_root.mkdir()
+        migration_data = self.base / 'shadow-data'
+        migration_data.mkdir()
+        database = migration_data / 'catalog.sqlite3'
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript(catalog._SCHEMA)
+            db.executescript('''DROP TRIGGER main.asset_generation_insert;
+                CREATE TRIGGER main.asset_generation_insert AFTER INSERT ON assets BEGIN SELECT 'legacy marker'; END;
+                CREATE TEMP TRIGGER asset_generation_insert AFTER INSERT ON main.assets BEGIN SELECT 'temp marker'; END;
+                PRAGMA user_version=4;''')
+            db.commit()
+        store = Catalog(migration_data)
+        library = store.add_library(str(migration_root))['id']
+        with closing(sqlite3.connect(database)) as db, db:
+            before = db.execute('SELECT generation FROM library_generations WHERE library_id=?', (library,)).fetchone()[0]
+            db.execute('INSERT INTO assets VALUES(?,?,?,?,?,?,?,?)',
+                       ('asset', library, 'movie.mp4', 'film', 'rev', 'sig', 'subs', 1000))
+            after = db.execute('SELECT generation FROM library_generations WHERE library_id=?', (library,)).fetchone()[0]
+            trigger = db.execute("SELECT sql FROM main.sqlite_master WHERE name='asset_generation_insert'").fetchone()[0]
+        self.assertGreater(after, before)
+        self.assertNotIn('legacy marker', trigger)
+        self.assertNotIn('temp marker', trigger)
+
     def test_migration_rebuilds_counters_and_is_atomic(self):
         migration_root = self.base / "migration-root"
         migration_root.mkdir()
@@ -1138,7 +1163,7 @@ print(json.dumps(catalog.generation(sys.argv[2], sys.argv[3]), ensure_ascii=True
                        (clip_ids[0], struct.pack("<2f", 1.0, 0.0)))
             db.execute("UPDATE vector_generations SET missing_vectors=0")
             db.execute("CREATE TABLE migration_marker (value TEXT)")
-            db.execute("DROP TRIGGER clip_generation_insert")
+            db.execute("DROP TRIGGER main.clip_generation_insert")
             db.execute("""CREATE TRIGGER clip_generation_insert
                           AFTER INSERT ON libraries
                           BEGIN

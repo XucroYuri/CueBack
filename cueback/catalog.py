@@ -310,30 +310,6 @@ BEGIN
     {_vector_write_body(inserting=False)}
 END;
 """
-_GENERATION_TRIGGER_NAMES = (
-    "index_revision_insert",
-    "index_revision_update",
-    "library_generation_insert",
-    "library_generation_update",
-    "library_generation_delete",
-    "library_identity_guard",
-    "asset_generation_insert",
-    "asset_insert_guard",
-    "asset_identity_guard",
-    "asset_generation_update",
-    "asset_delete_clips",
-    "asset_generation_delete",
-    "clip_generation_insert",
-    "clip_insert_guard",
-    "clip_update_guard",
-    "clip_generation_delete_begin",
-    "clip_generation_delete",
-    "vector_insert_guard",
-    "vector_generation_insert",
-    "vector_generation_delete",
-    "vector_identity_guard",
-    "vector_generation_update",
-)
 _PROCESS_INCARNATION = uuid.uuid4().hex
 _LIBRARY = """
 SELECT l.id, l.name, l.path, l.status,
@@ -627,13 +603,17 @@ def _publication(db, library_id, token, *, require_root=True):
         yield
 
 
-def _execute_script(db, script):
+def _execute_script(db, script, *, replace_triggers=False):
     """Execute a SQL script without ``executescript``'s implicit commit."""
     statement = []
     for line in script.splitlines(keepends=True):
         statement.append(line)
         candidate = "".join(statement)
         if sqlite3.complete_statement(candidate):
+            if replace_triggers:
+                match = re.search(r"(?m)^CREATE TRIGGER IF NOT EXISTS (\w+)\b", candidate)
+                if match:
+                    db.execute(f'DROP TRIGGER IF EXISTS main."{match[1]}"')
             db.execute(candidate)
             statement.clear()
     if "".join(statement).strip():
@@ -650,9 +630,9 @@ def _migrate_generations(db):
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version >= _GENERATION_SCHEMA_VERSION:
             return
-        for name in _GENERATION_TRIGGER_NAMES:
-            db.execute(f"DROP TRIGGER IF EXISTS {name}")
-        _execute_script(db, _SCHEMA)
+        _execute_script(db, _SCHEMA, replace_triggers=True)
+        # Recount pre-existing lanes before inserting any new lanes with exact counts.
+        db.execute(f"UPDATE vector_generations SET missing_vectors={_MISSING_FOR_LANE}")
         if version < 3:
             db.execute("""INSERT OR IGNORE INTO library_generations(library_id, generation)
                           SELECT id, 1 FROM libraries""")
@@ -665,8 +645,6 @@ def _migrate_generations(db):
                           JOIN assets a ON a.id=c.asset_id
                           WHERE c.kind='window'
                           GROUP BY a.library_id, v.fingerprint""")
-        # Recount lanes that earlier triggers could miscount during a restore or an out-of-order import.
-        db.execute(f"UPDATE vector_generations SET missing_vectors={_MISSING_FOR_LANE}")
         if version < 3:
             db.execute("""INSERT OR IGNORE INTO library_index_revisions(library_id, revision)
                           SELECT library_id, hex(randomblob(16)) FROM library_generations""")
