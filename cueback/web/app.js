@@ -331,7 +331,8 @@
           clearResults();
         }
       } else if (state.stage === 'results' && state.libraries.some((lib) => previousLibraries.get(String(lib.id))?.name !== lib.name)) {
-        displayResults(state.clip?.key);
+        rememberView();
+        displayResults(state.clip?.key, true);
       }
       if (scanning) scanTimer = setTimeout(loadLibraries, 2200);
     } catch (error) {
