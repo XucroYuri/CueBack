@@ -12,6 +12,7 @@ import sqlite3
 import struct
 import subprocess
 import threading
+import time
 import unicodedata
 import uuid
 import weakref
@@ -19,7 +20,10 @@ from contextlib import closing, contextmanager
 from fractions import Fraction
 from pathlib import Path
 
-from .media import _ffprobe_command, _remember_format, executable, file_signature, inspect_handle, inspect_path, pin_source
+from .embedding import _Encoder
+from .media import (_MAX_PROBE_ALLOC, _MAX_PROBE_STREAMS, _ffprobe_command, _remember_format,
+                    _remember_tracks, _rewind_source, _track_probe_key, executable, file_signature,
+                    inspect_handle, inspect_path, pin_source)
 
 
 _VIDEO = frozenset(".mp4 .m4v .mov .mkv .webm .avi .mpg .mpeg .mpe .m2v .ts .mts .m2ts .wmv .asf .flv .3gp .3g2 .ogv .vob .mxf".split())
@@ -475,14 +479,32 @@ def _number(value):
         return None
 
 
-def _duration_ms(path: Path, *, expected_file_sig=None) -> int:
+def _duration_ms(path: Path, *, expected_file_sig=None, model_ffprobe: str | None = None) -> int:
     fields = ("format=format_name,start_time,duration:stream=codec_type,start_pts,start_time,"
               "time_base,duration_ts,duration:stream_disposition=attached_pic")
     try:
         with pin_source({'path': path, 'file_sig': expected_file_sig}) as (source, options):
-            command = _ffprobe_command(executable('ffprobe'), source['path'], fields)
-            probe = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   check=True, timeout=90, **{'stdin': subprocess.DEVNULL, **options})
+            ffprobe = executable('ffprobe')
+            key = _track_probe_key(path, expected_file_sig, ffprobe) if ffprobe == model_ffprobe else None
+            capture = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.PIPE, 'stderr': subprocess.PIPE, **options}
+            remaining = 90
+            if key is not None:
+                probe_fields = fields.replace('stream=codec_type', 'stream=index,codec_type')
+                command = _ffprobe_command(ffprobe, source['path'], probe_fields,
+                                           '-max_alloc', _MAX_PROBE_ALLOC, '-max_streams', _MAX_PROBE_STREAMS)
+                started = time.monotonic()
+                probe = subprocess.run(command, timeout=remaining, **capture)
+                elapsed = time.monotonic() - started
+                if probe.returncode or probe.stderr.strip():
+                    # Some demuxers omit tracks and emit diagnostics with a zero exit code.
+                    key = None
+                    _rewind_source(options)
+                    remaining -= elapsed
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, 90)
+            if key is None:
+                command = _ffprobe_command(ffprobe, source['path'], fields)
+                probe = subprocess.run(command, check=True, timeout=remaining, **capture)
         data = json.loads(probe.stdout)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         raise CatalogError(f"ffprobe 无法读取 {path.name}") from exc
@@ -521,6 +543,9 @@ def _duration_ms(path: Path, *, expected_file_sig=None) -> int:
     if length is None or length <= 0:
         raise CatalogError(f"{path.name} 没有可用时长")
     _remember_format(expected_file_sig, fmt)
+    if (key is not None and elapsed < 60 and len(probe.stdout) <= 32 * 1024
+            and len(probe.stderr) <= 256 * 1024 and _track_probe_key(path, expected_file_sig, ffprobe) == key):
+        _remember_tracks(key, data)
     return math.ceil(length * 1000)
 
 
@@ -735,7 +760,11 @@ def _index_file(db, library_id, token, root, source, sidecars, encoder):
     same_file = old is not None and old["file_sig"] == file_sig
     revision = old["revision"] if same_file else _media_hash(source, file_sig)
     new_revision = old is None or old["revision"] != revision
-    duration_ms = _duration_ms(source, expected_file_sig=file_sig) if new_revision else old["duration_ms"]
+    if new_revision:
+        model_ffprobe = encoder._ffprobe if type(encoder) is _Encoder else None
+        duration_ms = _duration_ms(source, expected_file_sig=file_sig, model_ffprobe=model_ffprobe)
+    else:
+        duration_ms = old["duration_ms"]
     if new_revision or sub_sig != old["subtitle_sig"]:
         # Only TEMP receives writes while reading subtitles or generating windows.
         with db:

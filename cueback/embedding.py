@@ -16,8 +16,9 @@ from types import ModuleType
 from typing import TYPE_CHECKING, BinaryIO, Sequence
 import wave
 
-from .media import (WINDOWS_FD_INPUT, _ffprobe_command, _input_args, _pinned_signature,
-                    _rewind_source, executable, file_signature, inspect_path, pin_source)
+from .media import (WINDOWS_FD_INPUT, _MAX_PROBE_ALLOC, _MAX_PROBE_STREAMS, _ffprobe_command, _input_args,
+                    _pinned_signature, _rewind_source, _select_tracks, _take_tracks, executable,
+                    file_signature, inspect_path, pin_source)
 
 if TYPE_CHECKING:
     import litert_lm
@@ -35,8 +36,8 @@ _VISION_TOKENS = 70
 _CONTEXT_TOKENS = 2048
 _CPU_THREADS = 2
 _MEDIA_TIMEOUT_SECONDS = 60
-_MAX_ALLOC = '134217728'
-_MAX_STREAMS = '64'
+_MAX_ALLOC = _MAX_PROBE_ALLOC
+_MAX_STREAMS = _MAX_PROBE_STREAMS
 _MAX_DECODE_PIXELS = '33554432'
 _FRAME_BYTES = _FRAME_SIZE * _FRAME_SIZE * 3
 _PPM_HEADER = f'P6\n{_FRAME_SIZE} {_FRAME_SIZE}\n255\n'.encode('ascii')
@@ -102,10 +103,7 @@ def _streams(ffprobe: str, source: Path | str, **process_options) -> tuple[int, 
     if diagnostics.strip():
         raise EmbeddingError(f'媒体探测报告错误。{diagnostics[-1500:].decode(errors="replace").strip()}')
     try:
-        streams = json.loads(data)['streams']
-        video = next((s['index'] for s in streams if s.get('codec_type') == 'video'
-                      and not s.get('disposition', {}).get('attached_pic')), None)
-        audio = next((s['index'] for s in streams if s.get('codec_type') == 'audio'), None)
+        video, audio = _select_tracks(json.loads(data)['streams'])
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise EmbeddingError('无法解析媒体轨道。') from exc
     if video is None:
@@ -240,7 +238,11 @@ class _Encoder:
             try:
                 with pin_source(clip) as (pinned, process_options):
                     source_signature = _pinned_signature(process_options)
-                    video, audio = _streams(
+                    if expected_file_sig is not None and source_signature != expected_file_sig:
+                        raise FileNotFoundError('素材版本已改变。')
+                    tracks = (_take_tracks(path, source_signature, self._ffprobe)
+                              if expected_file_sig is not None else None)
+                    video, audio = tracks if tracks is not None else _streams(
                         self._ffprobe, pinned['path'], **process_options)
                     decode_args = [
                         '-nostdin', '-hide_banner', '-nostats', '-xerror',

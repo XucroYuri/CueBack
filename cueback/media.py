@@ -42,6 +42,11 @@ _FAST_SEEK_PREROLL_MS = 1000
 _FORMAT_CACHE_LIMIT = 256
 _format_cache = OrderedDict()
 _format_cache_lock = Lock()
+_MAX_PROBE_ALLOC = '134217728'
+_MAX_PROBE_STREAMS = '64'
+_TRACK_CACHE_LIMIT = 2048
+_track_cache = OrderedDict()
+_track_cache_lock = Lock()
 
 
 @dataclass(frozen=True)
@@ -288,6 +293,51 @@ def _pinned_signature(process_options: dict) -> str:
     if descriptors := process_options.get('pass_fds'):
         return file_signature(os.fstat(descriptors[0]))
     raise RuntimeError('缺少已固定的媒体文件句柄。')
+
+
+def _track_probe_key(path: Path, signature: str | None, ffprobe: str) -> tuple[str, str, str, str] | None:
+    """Bind a reusable probe to the exact path, source and FFprobe executable."""
+    if not signature or not Path(ffprobe).is_absolute():
+        return None
+    try:
+        info = os.stat(ffprobe)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or not info.st_ino:
+        return None
+    return str(path), signature, ffprobe, file_signature(info)
+
+
+def _select_tracks(streams):
+    video = next((s['index'] for s in streams if s.get('codec_type') == 'video'
+                  and not s.get('disposition', {}).get('attached_pic')), None)
+    audio = next((s['index'] for s in streams if s.get('codec_type') == 'audio'), None)
+    return video, audio
+
+
+def _remember_tracks(key: tuple[str, str, str, str], data):
+    try:
+        streams = data['streams']
+        if not isinstance(streams, list) or len(streams) > int(_MAX_PROBE_STREAMS):
+            return
+        video, audio = _select_tracks(streams)
+        if type(video) is not int or video < 0 or (audio is not None and (type(audio) is not int or audio < 0)):
+            return
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return
+    with _track_cache_lock:
+        _track_cache[key] = video, audio
+        _track_cache.move_to_end(key)
+        if len(_track_cache) > _TRACK_CACHE_LIMIT:
+            _track_cache.popitem(last=False)
+
+
+def _take_tracks(path: Path, signature: str, ffprobe: str) -> tuple[int, int | None] | None:
+    key = _track_probe_key(path, signature, ffprobe)
+    if key is not None:
+        with _track_cache_lock:
+            return _track_cache.pop(key, None)
+    return None
 
 
 def _remember_format(signature: str | None, info: dict):
