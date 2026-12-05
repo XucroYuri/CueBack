@@ -52,9 +52,11 @@ def serve(args):
         executable(tool)
     encoder = None
     model_path = args.model or os.environ.get('CUEBACK_MODEL')
+    if args.model_backend == 'gpu' and not model_path:
+        raise ValueError('选择 GPU 后端需要提供模型路径。')
     if model_path:
         from .embedding import make_encoder
-        encoder = make_encoder(Path(model_path).expanduser().resolve(strict=True))
+        encoder = make_encoder(model_path, backend=args.model_backend)
     with ExitStack() as stack:
         app = Application(args.data_dir.expanduser().resolve(), args.team_config, encoder,
                           vector_index=args.vector_index == 'usearch')
@@ -83,6 +85,8 @@ def main():
     cmd.add_argument('--host', default='127.0.0.1')
     cmd.add_argument('--port', default=0, type=int)
     cmd.add_argument('--model', help='本机 EmbeddingGemma 2 模型路径')
+    cmd.add_argument('--model-backend', choices=('cpu', 'gpu'), default='cpu',
+                     help='模型推理后端，默认 CPU。GPU 使用独立的向量索引指纹。')
     cmd.add_argument('--vector-index', choices=('exact', 'usearch'), default='exact',
                      help='语义候选检索方式，默认精确搜索。USearch 可选，失败时回退。')
     cmd.add_argument('--team-config', type=Path)

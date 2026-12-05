@@ -290,6 +290,13 @@ class EncoderTests(unittest.TestCase):
         with wave.open(io.BytesIO(parts[-1][1])) as wav:
             self.assertEqual(wav.getnframes(), 20_000)
 
+    def test_rejects_unsupported_model_backend_before_loading(self):
+        for backend in ('auto', '', 'CPU', None, [], 0):
+            with self.subTest(backend=backend), patch.object(embedding, '_local_file') as file:
+                with self.assertRaisesRegex(ValueError, 'cpu 或 gpu'):
+                    embedding.make_encoder('missing.litertlm', backend=backend)
+                file.assert_not_called()
+
     def test_fingerprint_uses_content_runtime_and_preprocessing(self):
         api = fake_api()
         api.ModelInfo = Mock()
@@ -300,7 +307,7 @@ class EncoderTests(unittest.TestCase):
         ))
         info.__exit__ = Mock(return_value=None)
         api.EmbeddingEngine = Mock(return_value=self.native)
-        api.Backend = SimpleNamespace(CPU=SimpleNamespace)
+        api.Backend = SimpleNamespace(CPU=SimpleNamespace, GPU=lambda: SimpleNamespace(gpu=True))
         with TemporaryDirectory() as folder, patch.dict(sys.modules, litert_lm=api), \
              patch.object(embedding, 'version', return_value='0.20.0') as runtime, \
              patch.object(embedding, 'executable', side_effect=lambda name: name), \
@@ -311,6 +318,23 @@ class EncoderTests(unittest.TestCase):
             second.write_bytes(first.read_bytes())
             baseline = embedding.make_encoder(first).fingerprint
             self.assertEqual(baseline, embedding.make_encoder(second).fingerprint)
+            self.assertEqual(baseline, embedding.make_encoder(first, backend='cpu').fingerprint)
+            cpu = api.EmbeddingEngine.call_args.kwargs
+            self.assertEqual(cpu['backend'].thread_count, embedding._CPU_THREADS)
+            self.assertEqual(cpu['audio_backend'].thread_count, embedding._CPU_THREADS)
+            self.assertFalse(hasattr(cpu['vision_backend'], 'thread_count'))
+            gpu = embedding.make_encoder(first, backend='gpu').fingerprint
+            configured = api.EmbeddingEngine.call_args.kwargs
+            self.assertTrue(all(configured[name].gpu for name in ('backend', 'vision_backend', 'audio_backend')))
+            self.assertNotEqual(gpu, baseline)
+            self.assertTrue(gpu.startswith('embeddinggemma2-litert-gpu:'))
+            self.assertTrue(baseline.startswith('embeddinggemma2-litert-cpu:'))
+            self.assertEqual(gpu, embedding.make_encoder(second, backend='gpu').fingerprint)
+            api.EmbeddingEngine.side_effect = RuntimeError('GPU unavailable')
+            with self.assertRaisesRegex(embedding.EmbeddingError, 'GPU unavailable'):
+                embedding.make_encoder(first, backend='gpu')
+            self.assertEqual(api.EmbeddingEngine.call_args.kwargs['backend'].gpu, True)
+            api.EmbeddingEngine.side_effect = None
             second.write_bytes(b'LITERTLMupdate')
             self.assertNotEqual(baseline, embedding.make_encoder(second).fingerprint)
             runtime.return_value = '0.20.1'

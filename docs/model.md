@@ -1,6 +1,6 @@
 # 本地 EmbeddingGemma 2
 
-CueBack 的语义检索使用 LiteRT-LM Python API 的 `EmbeddingEngine` 和 EmbeddingGemma 2 740M 多模态权重。文本、视觉和音频均走 CPU 后端。准备好权重、Python 运行时与 FFmpeg 后，启动、编码和检索都可断网运行。[官方 740M 权重](https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm) · [LiteRT-LM Python API](https://github.com/google-ai-edge/LiteRT-LM/blob/v0.20.0/python/litert_lm/embedding_engine.py)
+CueBack 的语义检索使用 LiteRT-LM Python API 的 `EmbeddingEngine` 和 EmbeddingGemma 2 740M 多模态权重。默认请求 CPU 后端。设备和运行时支持 GPU 时，可以显式选择 GPU 后端。准备好权重、Python 运行时与 FFmpeg 后，启动、编码和检索都可断网运行。[官方 740M 权重](https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm) · [LiteRT-LM Python API](https://github.com/google-ai-edge/LiteRT-LM/blob/v0.20.0/python/litert_lm/embedding_engine.py)
 
 ## 准备权重与运行时
 
@@ -38,6 +38,8 @@ printf '%s  %s\n' "$sha256" "$model" | sha256sum -c -
 python3 -B -m unittest discover -s tests -p test_embedding.py -v
 ```
 
+支持 GPU 的设备可以用 `--model-backend gpu` 启动服务。该选项会向 LiteRT-LM 为主模型、视觉和音频都请求 GPU，已在 Apple M4 上验证。CPU 和 GPU 向量分别按指纹保存。切换后从工作台重新扫描片库，语义检索即可使用新后端生成的向量。切回 CPU 可继续使用已有的 CPU 向量。
+
 在支持 Bubblewrap 的 Linux 上，可以用只读文件系统和独立网络命名空间运行同一 [合成片验证](../验证/模型推理.py)。脚本使用临时目录生成两段颜色和音调不同的片段，另保存同画面的无音轨对照。它核对维数、单位模长、中文查询的余弦排序、音轨对向量的影响和重复输出，并输出可跨进程核对的向量摘要。
 
 ```sh
@@ -47,7 +49,7 @@ bwrap --unshare-net --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp -- \
 
 ## 编码约定
 
-- `make_encoder(path)` 接受本机 `.litertlm` 普通文件。初始化时核对元数据包含文本、视觉、音频和 768 维嵌入能力。`fingerprint` 覆盖模型文件的完整 SHA-256、LiteRT-LM API 版本、CPU 设置、FFmpeg/FFprobe 构建标识和预处理。相同内容的权重更换存放目录后指纹保持一致。运行期间应将权重视为不可变文件。
+- `make_encoder(path)` 接受本机 `.litertlm` 普通文件。初始化时核对元数据包含文本、视觉、音频和 768 维嵌入能力。`fingerprint` 覆盖模型文件的完整 SHA-256、LiteRT-LM API 版本、所选后端、CPU 线程设置、FFmpeg/FFprobe 构建标识和预处理。相同内容的权重更换存放目录后指纹保持一致。运行期间应将权重视为不可变文件。
 - `encode_query(text)` 接受 UTF-8 长度最多 1,536 字节的非空查询，去除首尾空白并添加官方检索前缀。`encode_clip(path, start_ms, end_ms)` 接受最多 16 秒的半开区间，从第一条非封面视频轨道读取区间内首次呈现的帧，此后每隔至少约 1 秒取下一帧，最多 16 帧。按显示比例缩放到 384×384 并补齐画面，依帧 PTS 生成段内 `MM:SS` 标签。两个入口都返回同一空间的 768 维 L2 单位向量。[模型卡的查询前缀](https://gemma.ai/models/embeddinggemma/model-card-v2/#best-practices) · [官方视频帧时间戳说明](https://huggingface.co/docs/transformers/main/en/model_doc/embedding_gemma2#video-frame-sampling-controls)
 - 第一条音轨经 FFmpeg 转为同区间的 16 kHz 单声道 WAV。存在音轨时，采样失败或区间内读不到样本会报错。没有音轨的视频按时序画面编码。LiteRT-LM 将带时间标签的帧和整段 WAV 作为一个内容序列编码，视觉使用 70 token 签名，输入超过 2,048 token 时返回错误。
 - 每个编码器串行处理调用并支持 `close()`。目录入库时，探测、取帧和取音频都从同一个已打开的源文件句柄读取，并与目录中的文件身份核对。POSIX 使用 `/dev/fd`，Windows 使用 `fd:`；协议及容器都有限定。子进程受超时、输出字节、轨道数和解码像素限制。帧和音频经内存传输，LiteRT-LM 编译缓存关闭。解码时源片变动、区间内无可解码帧、编解码错误和模型不兼容均会报错。

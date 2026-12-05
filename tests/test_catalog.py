@@ -463,6 +463,23 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(self.catalog.search('两人缓慢靠拢', [self.lid], 20, encoder, candidate_index=index), semantic)
         self.assertEqual(self.catalog.search('失约', [self.lid], 1, encoder, candidate_index=index), fused[:1])
 
+    def test_backend_switch_keeps_vectors_partitioned_and_reuses_previous_model(self):
+        (self.root / 'generated.mp4').write_bytes(b'generated film')
+        cpu, gpu = TestEncoder(lambda path, start: [1, 0]), TestEncoder(lambda path, start: [0, 1])
+        cpu.fingerprint, gpu.fingerprint = 'embeddinggemma2-litert-cpu:fixture', 'embeddinggemma2-litert-gpu:fixture'
+        with patch('cueback.catalog._duration_ms', return_value=1000):
+            for encoder in (cpu, gpu, cpu, gpu):
+                self.assertEqual(self.catalog.scan(self.lid, encoder)['status'], 'ready')
+        self.assertEqual((len(cpu.clips), len(gpu.clips)), (1, 1))
+        with closing(self.catalog._connect()) as db:
+            rows = db.execute('SELECT fingerprint,embedding FROM vectors ORDER BY fingerprint').fetchall()
+            self.assertEqual(len(rows), 2)
+            vectors = {fingerprint: struct.unpack('<2f', blob) for fingerprint, blob in rows}
+            self.assertEqual(vectors[cpu.fingerprint], (1, 0))
+            self.assertEqual(vectors[gpu.fingerprint], (0, 1))
+        self.assertEqual(self.catalog.generation(self.lid, cpu.fingerprint)['missing_vectors'], 0)
+        self.assertEqual(self.catalog.generation(self.lid, gpu.fingerprint)['missing_vectors'], 0)
+
     def test_model_failure_rolls_back_only_that_films_vectors(self):
         for name in ("a", "b"):
             (self.root / (name + ".mp4")).write_bytes(name.encode())

@@ -355,8 +355,10 @@ def _model_digest(path: Path) -> str:
     return digest.hexdigest()
 
 
-def make_encoder(model_path: str | Path) -> _Encoder:
-    """Load a local multimodal .litertlm model on CPU."""
+def make_encoder(model_path: str | Path, *, backend: str = 'cpu') -> _Encoder:
+    """Load a local multimodal .litertlm model on the selected backend."""
+    if not isinstance(backend, str) or backend not in ('cpu', 'gpu'):
+        raise ValueError('模型后端须为 cpu 或 gpu。')
     path = _local_file(model_path)
     if path.suffix.lower() != '.litertlm':
         raise ValueError('请提供本机 EmbeddingGemma 2 .litertlm 权重文件路径。')
@@ -372,8 +374,7 @@ def make_encoder(model_path: str | Path) -> _Encoder:
         'preprocess': 1,  # Advance when timestamp, track, or normalization semantics change.
         'model_sha256': _model_digest(path),
         'litert_lm_api': runtime_version,
-        'backend': 'cpu',
-        'threads': _CPU_THREADS,
+        'backend': backend,
         'ffmpeg': _run([ffmpeg, '-version'], '检查 FFmpeg 版本', 16 * 1024)[0].decode(errors='replace'),
         'ffprobe': _run([ffprobe, '-version'], '检查 FFprobe 版本', 16 * 1024)[0].decode(errors='replace'),
         'clip_limit_ms': _MAX_CLIP_MS,
@@ -386,6 +387,8 @@ def make_encoder(model_path: str | Path) -> _Encoder:
         'context_tokens': _CONTEXT_TOKENS,
         'dimension': _DIMENSION,
     }
+    if backend == 'cpu':
+        identity['threads'] = _CPU_THREADS
     fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode('utf-8')).hexdigest()
     if _file_state(path) != model_state:
         raise EmbeddingError('权重在计算指纹期间发生变化。')
@@ -395,9 +398,13 @@ def make_encoder(model_path: str | Path) -> _Encoder:
             if (info.embedding is None or info.embedding.dimension != _DIMENSION
                     or not (capabilities.text and capabilities.vision and capabilities.audio)):
                 raise EmbeddingError('模型必须支持文本、图像和音频，并输出 768 维嵌入。')
+        if backend == 'gpu':
+            compute = vision = audio = api.Backend.GPU()
+        else:
+            compute = audio = api.Backend.CPU(thread_count=_CPU_THREADS)
+            vision = api.Backend.CPU()
         native = api.EmbeddingEngine(
-            model_path=str(path), backend=api.Backend.CPU(thread_count=_CPU_THREADS),
-            vision_backend=api.Backend.CPU(), audio_backend=api.Backend.CPU(thread_count=_CPU_THREADS),
+            model_path=str(path), backend=compute, vision_backend=vision, audio_backend=audio,
             cache_dir=':nocache', max_input_length=_CONTEXT_TOKENS, vision_tokens_per_image=_VISION_TOKENS,
         )
     except (OSError, RuntimeError) as exc:
@@ -405,7 +412,7 @@ def make_encoder(model_path: str | Path) -> _Encoder:
     try:
         if _file_state(path) != model_state:
             raise EmbeddingError('权重在加载期间发生变化。')
-        return _Encoder(native, api, f'embeddinggemma2-litert-cpu:{fingerprint}', ffmpeg, ffprobe)
+        return _Encoder(native, api, f'embeddinggemma2-litert-{backend}:{fingerprint}', ffmpeg, ffprobe)
     except BaseException:
         native.close()
         raise
