@@ -365,7 +365,8 @@ SELECT c.id, a.library_id, a.id AS asset_id, a.revision, a.title,
 _RESULT = _CLIP_COLUMNS + """
 FROM clips c JOIN assets a ON a.id = c.asset_id JOIN libraries l ON l.id = a.library_id
 """
-_BROWSE_LIBRARY = _CLIP_COLUMNS + """
+_BROWSE_COLUMNS = _CLIP_COLUMNS.rstrip() + ", l.status, l.root_key\n"
+_BROWSE_LIBRARY = _BROWSE_COLUMNS + """
 FROM assets a
 CROSS JOIN clips c ON c.asset_id = a.id AND c.kind = 'window' AND c.start_ms = 0
 CROSS JOIN libraries l ON l.id = a.library_id
@@ -970,6 +971,18 @@ def _overlaps(start, end, selected):
                for left, right in selected)
 
 
+def _browse_valid_roots(rows):
+    """Check each candidate library when the ordered browse first reaches it."""
+    roots = {}
+    for row in rows:
+        library_id = row['library_id']
+        if library_id not in roots:
+            info = _root_info(Path(row['root'])) if row['status'] != 'offline' else None
+            roots[library_id] = info is not None and row['root_key'] == _root_key(info)
+        if roots[library_id]:
+            yield row
+
+
 def _select_results(rows, query, limit):
     results, selected, valid = [], {}, {}
     for row in rows:
@@ -1002,7 +1015,9 @@ def _browse_rows(db):
         # SQLite merges the sorted index scans as the result selector consumes rows.
         sources = ' UNION ALL '.join([_BROWSE_LIBRARY] * len(libraries))
         return db.execute(sources + ' ORDER BY title, asset_id', libraries)
-    return db.execute(_RESULT + """ WHERE a.library_id IN (SELECT id FROM scope)
+    return db.execute(_BROWSE_COLUMNS + """
+                      FROM clips c JOIN assets a ON a.id=c.asset_id JOIN libraries l ON l.id=a.library_id
+                      WHERE a.library_id IN (SELECT id FROM scope)
                       AND c.kind='window' AND c.start_ms=0 ORDER BY a.title,a.id""")
 
 
@@ -1202,12 +1217,16 @@ class Catalog:
                 lib = db.execute("SELECT path,status,root_key FROM libraries WHERE id=?", (library_id,)).fetchone()
                 if lib is None:
                     raise KeyError(library_id)
-                root_info = _root_info(Path(lib['path']))
-                if lib['status'] != 'offline' and root_info is not None and lib['root_key'] == _root_key(root_info):
-                    db.execute('INSERT INTO scope VALUES (?)', (library_id,))
+                if not query:
+                    if lib['status'] != 'offline':
+                        db.execute('INSERT INTO scope VALUES (?)', (library_id,))
+                else:
+                    root_info = _root_info(Path(lib['path']))
+                    if lib['status'] != 'offline' and root_info is not None and lib['root_key'] == _root_key(root_info):
+                        db.execute('INSERT INTO scope VALUES (?)', (library_id,))
             if not query:
                 with closing(_browse_rows(db)) as rows:
-                    return _select_results(rows, query, limit)
+                    return _select_results(_browse_valid_roots(rows), query, limit)
             model_query = None
             if encoder is not None:
                 fingerprint = _fingerprint(encoder)

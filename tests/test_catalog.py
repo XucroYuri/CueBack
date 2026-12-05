@@ -260,6 +260,74 @@ class CatalogTests(unittest.TestCase):
                     self.assertTrue(all(hit['kind'] == 'window' and hit['start_ms'] == 0 for hit in hits))
         self.assertEqual(encoder.queries, [])
 
+    def test_browse_checks_only_candidate_roots_and_still_validates_the_full_scope(self):
+        libraries, paths = [self.lid], [self.root]
+        for index in range(11):
+            path = self.base / f'library-{index:02}'
+            path.mkdir()
+            paths.append(path)
+            libraries.append(self.catalog.add_library(str(path))['id'])
+        for path, title in ((paths[0], '00-first'), (paths[1], '10-second'), (paths[2], '20-third')):
+            (path / f'{title}.mp4').write_bytes(title.encode())
+        with patch.object(catalog, '_duration_ms', return_value=1000):
+            for library in libraries:
+                self.catalog.scan(library)
+        for max_merge in (1, 32):
+            with self.subTest(max_merge=max_merge), patch.object(catalog, '_MAX_BROWSE_MERGE_LIBRARIES', max_merge):
+                with patch.object(catalog, '_root_info', wraps=catalog._root_info) as roots:
+                    result = self.catalog.search('', libraries, 1)
+                self.assertEqual([item['title'] for item in result], ['00-first'])
+                self.assertEqual([call.args[0] for call in roots.call_args_list], [paths[0]])
+                with patch.object(catalog, '_root_info', wraps=catalog._root_info) as roots:
+                    with self.assertRaises(KeyError):
+                        self.catalog.search('', [*libraries, 'missing-library'], 1)
+                roots.assert_not_called()
+
+        # A source change detected while selecting the first result must not bypass later roots.
+        (paths[0] / '00-first.mp4').write_bytes(b'changed')
+        with patch.object(catalog, '_root_info', wraps=catalog._root_info) as roots:
+            result = self.catalog.search('', libraries, 1)
+        self.assertEqual([item['title'] for item in result], ['10-second'])
+        self.assertEqual([call.args[0] for call in roots.call_args_list], paths[:2])
+        with patch.object(catalog, '_root_info', wraps=catalog._root_info) as roots:
+            self.catalog.search('second', libraries, 1)
+        self.assertEqual(len(roots.call_args_list), len(libraries))
+
+    def test_browse_rejects_root_swapped_after_first_candidate(self):
+        other = self.base / 'second-root'
+        other.mkdir()
+        other_id = self.catalog.add_library(str(other))['id']
+        for root, library, name in ((self.root, self.lid, '00-first'), (other, other_id, '10-second')):
+            (root / f'{name}.mp4').write_bytes(name.encode())
+            with patch.object(catalog, '_duration_ms', return_value=1000):
+                self.catalog.scan(library)
+        # Prepare the replacement hard link before indexing so its signature remains unchanged during the swap.
+        replacement = self.base / 'replacement-root'
+        replacement.mkdir()
+        try:
+            os.link(other / '10-second.mp4', replacement / '10-second.mp4')
+        except OSError as exc:
+            self.skipTest(f'hard links unavailable: {exc}')
+        with patch.object(catalog, '_duration_ms', return_value=1000):
+            self.catalog.scan(other_id)  # Creating the hard link changes the source file ctime.
+        signature = catalog._signature(catalog._stat(other / '10-second.mp4'))
+        current_path = catalog._current_path
+        parked = self.base / 'parked-root'
+
+        def replace_on_first(row):
+            result = current_path(row)
+            if row['library_id'] == self.lid:
+                self.assertEqual(other.resolve(strict=True), self.base / 'second-root')
+                self.assertFalse(parked.exists())
+                other.rename(parked)
+                replacement.rename(other)
+                self.assertEqual(catalog._signature(catalog._stat(other / '10-second.mp4')), signature)
+            return result
+
+        with patch.object(catalog, '_current_path', side_effect=replace_on_first):
+            result = self.catalog.search('', [self.lid, other_id], 2)
+        self.assertEqual([item['title'] for item in result], ['00-first'])
+
     def test_variable_frame_timestamps_and_nonzero_origin(self):
         # Five presentations at 0, 0.25, 1, 2.25, 4 seconds, plus one 0.25 s frame duration.
         movie(self.root / "节奏.mp4", "1.25", offset=7,
