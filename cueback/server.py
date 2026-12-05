@@ -36,7 +36,7 @@ class APIError(Exception):
 
 
 def full_manager(user):
-    return user.manage and '*' in user.libraries
+    return user.manage and user.fixed('*')
 
 
 def directory_changed():
@@ -672,7 +672,8 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(query,str) or len(query)>2048 or not isinstance(ids,list) or not all(isinstance(k,str) for k in ids) or type(limit) is not int or limit<1:
                 raise ValueError('查询参数无效。')
             target = ids[0] if len(ids) == 1 else None
-            allowed = [r['id'] for r in self.allowed_libraries(user, library_id=target) if not ids or r['id'] in ids]
+            requested = set(ids)
+            allowed = [r['id'] for r in self.allowed_libraries(user, library_id=target) if not requested or r['id'] in requested]
             options = {'encoder': self.app.encoder}
             if self.app.candidate_index is not None:
                 options['candidate_index'] = self.app.candidate_index

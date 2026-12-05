@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import FrozenInstanceError, asdict, replace
+from itertools import product
 from http.client import HTTPConnection
 import json
 import os
@@ -14,12 +16,63 @@ import unittest
 from unittest.mock import patch
 
 from cueback import catalog
-from cueback.access import Access, digest
-from cueback.server import Application, Server
+from cueback.access import Access, Principal, digest
+from cueback.server import Application, Server, full_manager
 
 
 def account(name, **policy):
     return {'name': name, 'token_sha256': digest('local-test-' + name), 'libraries': [], **policy}
+
+
+class PrincipalMembershipTests(unittest.TestCase):
+    def test_fixed_and_workspace_membership_match_the_original_rule(self):
+        choices = ('*', 'a', 'b', 'é')
+        scopes = [scope for size in range(4) for scope in product(choices, repeat=size)]
+        for fixed, mask, manage in product(scopes, range(8), (False, True)):
+            workspace = {name: 'root-' + name for i, name in enumerate(('a', 'b', 'é')) if mask & (1 << i)}
+            user = Principal('fixture', fixed, manage, workspace)
+            for target in ('a', 'b', 'é', 'other', '*'):
+                with self.subTest(fixed=fixed, mask=mask, manage=manage, target=target):
+                    expected = '*' in fixed or target in fixed
+                    self.assertEqual(user.fixed(target), expected)
+                    self.assertEqual(user.allows(target), expected or target in workspace)
+                    self.assertEqual(full_manager(user), manage and '*' in fixed)
+            self.assertEqual(user.libraries, fixed)  # Order and duplicate grants remain observable.
+
+    def test_fixed_retains_tuple_semantics_for_nonstring_inputs(self):
+        class WeirdString(str):
+            __hash__ = None
+
+        for fixed, target in product(((), ('a',), ('*',), ('a', '*')), (None, [], {}, WeirdString('a'))):
+            with self.subTest(fixed=fixed, target=target):
+                user = Principal('fixture', fixed, False)
+                self.assertEqual(user.fixed(target), '*' in fixed or target in fixed)
+
+    def test_mutable_and_unhashable_fixed_grants_keep_the_old_behavior(self):
+        grants = ['a', ['nested']]
+        user = Principal('fixture', grants, False)
+        self.assertFalse(user.fixed('b'))
+        self.assertTrue(user.fixed(['nested']))
+        grants.append('b')
+        self.assertTrue(user.fixed('b'))
+
+    def test_cached_membership_tracks_the_identity_and_replace_rebuilds_it(self):
+        user = Principal('fixture', ('a', 'a', 'b'), False, {'dynamic': 'root-key'})
+        equal = Principal('fixture', ('a', 'a', 'b'), False, {'dynamic': 'other-root'})
+        before = repr(user), asdict(user), hash(user)
+        self.assertTrue(user.fixed('a'))
+        cache = user._fixed_libraries
+        self.assertIs(cache, user._fixed_libraries)
+        self.assertEqual((repr(user), asdict(user), hash(user)), before)
+        self.assertNotEqual(user, equal)  # Workspace contents remain part of equality.
+        changed = replace(user, libraries=('c',))
+        self.assertFalse(changed.fixed('a'))
+        self.assertTrue(changed.fixed('c'))
+        self.assertEqual(user.libraries, ('a', 'a', 'b'))
+        with self.assertRaises(FrozenInstanceError):
+            user.libraries = ('*',)
+        user.workspace['dynamic-2'] = 'root-key-2'
+        self.assertTrue(user.allows('dynamic-2'))
 
 
 class TeamGrantsTests(unittest.TestCase):
@@ -328,6 +381,33 @@ class TeamGrantsTests(unittest.TestCase):
             self.app.catalog.resolve(first['id'])
         for actor in ('fixed', 'admin', 'viewer'):
             self.api('/api/clips/' + first['id'], actor=actor, status=404)
+
+    def test_existing_credentials_reread_a_changed_fixed_grant_scope(self):
+        with patch.object(catalog, '_duration_ms', return_value=2000):
+            (self.first / 'first.mp4').write_bytes(b'first fixture')
+            (self.second / 'second.mp4').write_bytes(b'second fixture')
+            self.app.catalog.scan(self.library)
+            self.app.catalog.scan(self.other)
+        first, = self.app.catalog.search('', [self.library], 1)
+        second, = self.app.catalog.search('', [self.other], 1)
+        cookie = self.login('fixed')
+        auths = ({'cookie': cookie}, {'actor': 'fixed'})
+
+        def check(expected_ids, visible, hidden):
+            for auth in auths:
+                self.assertEqual(self.visible(**auth), expected_ids)
+                self.assertEqual(self.api('/api/clips/' + visible['id'], **auth)['id'], visible['id'])
+                self.api('/api/clips/' + hidden['id'], status=404, **auth)
+                rows = self.api('/api/search', {'query': '', 'library_ids': [self.library, self.other]}, **auth)['results']
+                self.assertEqual([row['id'] for row in rows], [visible['id']])
+
+        check({self.library}, first, second)
+        self.users['fixed']['libraries'] = [self.other, self.other]
+        self.configure()
+        check({self.other}, second, first)
+        self.users['fixed']['libraries'] = [self.library]
+        self.configure()
+        check({self.library}, first, second)
 
     def test_restart_opt_out_rotation_deletion_and_identity_reuse(self):
         self.save(['viewer', 'maintainer'])

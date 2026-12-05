@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cached_property
 import hashlib
 import hmac
 import json
@@ -24,8 +25,17 @@ class Principal:
     manage: bool
     workspace: dict[str, str] = field(default_factory=dict, repr=False, hash=False)
 
+    @cached_property
+    def _fixed_libraries(self) -> frozenset[str] | None:
+        if type(self.libraries) is tuple and all(type(item) is str for item in self.libraries):
+            return frozenset(self.libraries)
+        return None
+
     def fixed(self, library_id: str) -> bool:
-        return '*' in self.libraries or library_id in self.libraries
+        libraries = self._fixed_libraries
+        if libraries is None or type(library_id) is not str:
+            return '*' in self.libraries or library_id in self.libraries
+        return '*' in libraries or library_id in libraries
 
     def allows(self, library_id: str) -> bool:
         return self.fixed(library_id) or library_id in self.workspace
