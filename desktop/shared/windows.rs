@@ -1,7 +1,13 @@
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::webview::NewWindowResponse;
-use tauri::{App, AppHandle, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry};
+use tauri::{App, AppHandle, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+
+pub(crate) fn next_label(prefix: &str) -> String {
+    static NEXT_WINDOW: AtomicU64 = AtomicU64::new(1);
+    format!("{prefix}-{}", NEXT_WINDOW.fetch_add(1, Ordering::Relaxed))
+}
 
 fn launcher_page(url: &Url) -> bool {
     let trusted = if cfg!(windows) {
@@ -46,7 +52,7 @@ pub(crate) fn open_launcher(
     Ok(())
 }
 
-pub(crate) fn team_url(address: &str) -> Result<Url, String> {
+fn team_url(address: &str) -> Result<Url, String> {
     let url = Url::parse(address.trim())
         .map_err(|_| "请填写完整服务地址，例如 https://media.example.org。")?;
     if !matches!(url.scheme(), "https" | "http")
@@ -88,21 +94,28 @@ fn team_navigation(url: &Url) -> impl Fn(&Url) -> bool + Send + 'static {
     }
 }
 
-pub(crate) fn team_window(
+pub(crate) fn open_team(
     app: &AppHandle,
-    label: String,
-    url: Url,
-) -> WebviewWindowBuilder<'_, Wry, AppHandle> {
+    address: &str,
+    _windows_drag_and_drop: bool,
+) -> Result<(), String> {
+    let url = team_url(address)?;
     let title = format!("CueBack · {}", url.origin().ascii_serialization());
     let permits = team_navigation(&url);
     // Team windows have their own cookie store and no IPC capability.
-    WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
+    let builder = WebviewWindowBuilder::new(app, next_label("team"), WebviewUrl::External(url))
         .title(title)
         .inner_size(1280.0, 800.0)
         .min_inner_size(620.0, 440.0)
         .incognito(true)
         .on_navigation(permits)
-        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .on_new_window(|_, _| NewWindowResponse::Deny);
+    #[cfg(windows)]
+    let builder = builder.drag_and_drop(_windows_drag_and_drop);
+    builder
+        .build()
+        .map(|_| ())
+        .map_err(|e| format!("无法打开团队媒体库。{e}"))
 }
 
 #[cfg(test)]
@@ -110,15 +123,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn launcher_embeds_its_stylesheets() {
-        let context: tauri::Context<Wry> = tauri::generate_context!();
+    fn launcher_embeds_its_script_and_stylesheets() {
+        let context: tauri::Context<tauri::Wry> = tauri::generate_context!();
         let assets = context.assets();
         let html = assets.get(&"/index.html".into()).unwrap();
         let html = std::str::from_utf8(&html).unwrap();
-        for stylesheet in ["launcher-base.css", "launcher.css"] {
-            assert!(html.contains(&format!("href=\"{stylesheet}\"")));
-            assert!(assets.get(&format!("/{stylesheet}").into()).is_some());
+        for (attribute, file) in [
+            ("href", "launcher-base.css"),
+            ("href", "launcher.css"),
+            ("src", "launcher.js"),
+        ] {
+            assert!(html.contains(&format!("{attribute}=\"{file}\"")));
+            assert!(assets.get(&format!("/{file}").into()).is_some());
         }
+    }
+
+    #[test]
+    fn window_labels_have_unique_sequence_numbers_across_concurrent_launches() {
+        let numbers = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|worker| {
+                    scope.spawn(move || {
+                        let prefix = if worker % 2 == 0 { "personal" } else { "team" };
+                        (0..32)
+                            .map(|_| {
+                                let label = next_label(prefix);
+                                let (kind, number) = label.split_once('-').unwrap();
+                                assert_eq!(kind, prefix);
+                                number.parse::<u64>().unwrap()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect::<std::collections::HashSet<_>>()
+        });
+        assert_eq!(numbers.len(), 8 * 32);
+        assert!(!numbers.contains(&0));
     }
 
     #[test]

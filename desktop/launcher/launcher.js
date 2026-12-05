@@ -60,18 +60,18 @@ async function invokePersonal(action) {
   return window.__TAURI_INTERNALS__.invoke('start_personal', { action });
 }
 
-async function refreshModel() {
+async function updateModel(action, pending, button, successMessage) {
   modelBusy = true;
-  modelPanel.dataset.state = 'loading';
-  modelBadge.textContent = modelLabels.loading;
-  setModelMessage('正在读取模型绑定…');
+  button?.setAttribute('aria-busy', 'true');
+  setModelMessage(pending);
   syncControls();
   try {
-    const response = await invokePersonal('modelStatus');
-    renderModel(response.model);
+    const response = await invokePersonal(action);
+    renderModel(response.model, successMessage?.(response));
   } catch (error) {
     renderModelFailure(error);
   } finally {
+    button?.removeAttribute('aria-busy');
     modelBusy = false;
     syncControls();
   }
@@ -92,7 +92,8 @@ async function openLibrary(button, status, command, args, pending, success) {
     return null;
   } finally {
     button.removeAttribute('aria-busy');
-    button.disabled = false;
+    if (button === personal) syncControls();
+    else button.disabled = false;
   }
 }
 
@@ -114,46 +115,14 @@ personal.addEventListener('click', async () => {
   syncControls();
 });
 
-chooseModel.addEventListener('click', async () => {
-  modelBusy = true;
-  chooseModel.setAttribute('aria-busy', 'true');
-  setModelMessage('请在系统文件选择器中选择本地 .litertlm 模型…');
-  syncControls();
-  try {
-    const response = await invokePersonal('chooseModel');
-    if (response.canceled) {
-      renderModel(response.model, '已取消选择，模型绑定未更改。');
-    } else {
-      const notice = response.model.state === 'ready'
-        ? '模型已保存。重新打开个人媒体库时加载。'
-        : undefined;
-      renderModel(response.model, notice);
-    }
-  } catch (error) {
-    renderModelFailure(error);
-  } finally {
-    chooseModel.removeAttribute('aria-busy');
-    modelBusy = false;
-    syncControls();
-  }
-});
+chooseModel.addEventListener('click', () => updateModel('chooseModel',
+  '请在系统文件选择器中选择本地 .litertlm 模型…', chooseModel, response => {
+    if (response.canceled) return '已取消选择，模型绑定未更改。';
+    if (response.model.state === 'ready') return '模型已保存。重新打开个人媒体库时加载。';
+  }));
 
-clearModel.addEventListener('click', async () => {
-  modelBusy = true;
-  clearModel.setAttribute('aria-busy', 'true');
-  setModelMessage('正在清除模型绑定…');
-  syncControls();
-  try {
-    const response = await invokePersonal('clearModel');
-    renderModel(response.model, '模型绑定已清除。个人媒体库将只检索片名与字幕。');
-  } catch (error) {
-    renderModelFailure(error);
-  } finally {
-    clearModel.removeAttribute('aria-busy');
-    modelBusy = false;
-    syncControls();
-  }
-});
+clearModel.addEventListener('click', () => updateModel('clearModel', '正在清除模型绑定…', clearModel,
+  () => '模型绑定已清除。个人媒体库将只检索片名与字幕。'));
 
 team.addEventListener('submit', (event) => {
   event.preventDefault();
@@ -161,4 +130,6 @@ team.addEventListener('submit', (event) => {
     'connect_team', { address: address.value.trim() }, '正在打开团队窗口…', '请在团队窗口中登录。');
 });
 
-refreshModel();
+modelPanel.dataset.state = 'loading';
+modelBadge.textContent = modelLabels.loading;
+updateModel('modelStatus', '正在读取模型绑定…');

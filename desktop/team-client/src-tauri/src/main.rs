@@ -3,26 +3,17 @@
 #[path = "../../../shared/windows.rs"]
 mod shared_windows;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use tauri::{AppHandle, RunEvent, WebviewWindow, WindowEvent};
 
-static NEXT_WINDOW: AtomicUsize = AtomicUsize::new(1);
-
-fn next_label(prefix: &str) -> String {
-    format!("{prefix}-{}", NEXT_WINDOW.fetch_add(1, Ordering::Relaxed))
-}
-
+// Tauri cannot create a WebView2 window from a synchronous IPC command.
 #[tauri::command]
-fn connect_team(window: WebviewWindow, app: AppHandle, address: String) -> Result<(), String> {
+async fn connect_team(
+    window: WebviewWindow,
+    app: AppHandle,
+    address: String,
+) -> Result<(), String> {
     shared_windows::require_launcher(&window, "请从 CueBack 团队版启动器连接团队服务。")?;
-    let url = shared_windows::team_url(&address)?;
-    let builder = shared_windows::team_window(&app, next_label("team"), url);
-    #[cfg(windows)]
-    let builder = builder.drag_and_drop(false);
-    builder
-        .build()
-        .map_err(|e| format!("无法打开团队媒体库。{e}"))?;
-    Ok(())
+    shared_windows::open_team(&app, &address, false)
 }
 
 fn main() {

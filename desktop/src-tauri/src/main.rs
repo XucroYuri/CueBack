@@ -5,7 +5,6 @@ mod service;
 mod shared_windows;
 
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::ipc::CapabilityBuilder;
 use tauri::webview::NewWindowResponse;
 use tauri::{
@@ -14,12 +13,6 @@ use tauri::{
 use tauri_plugin_dialog::DialogExt;
 
 use service::{ModelStatus, PersonalService};
-
-static NEXT_WINDOW: AtomicU64 = AtomicU64::new(1);
-
-fn next_label(prefix: &str) -> String {
-    format!("{prefix}-{}", NEXT_WINDOW.fetch_add(1, Ordering::Relaxed))
-}
 
 fn require_launcher(window: &WebviewWindow) -> Result<(), String> {
     shared_windows::require_launcher(window, "请从 CueBack 启动器打开媒体库。")
@@ -163,7 +156,7 @@ async fn start_personal(
         }
         service.close(&label);
     }
-    let label = next_label("personal");
+    let label = shared_windows::next_label("personal");
     let startup = service.start(&app, &label)?;
     let result = service
         .ready(&label, startup)
@@ -215,11 +208,7 @@ async fn connect_team(
     address: String,
 ) -> Result<(), String> {
     require_launcher(&window)?;
-    let url = shared_windows::team_url(&address)?;
-    shared_windows::team_window(&app, next_label("team"), url)
-        .build()
-        .map_err(|e| format!("无法打开团队媒体库。{e}"))?;
-    Ok(())
+    shared_windows::open_team(&app, &address, true)
 }
 
 fn main() {

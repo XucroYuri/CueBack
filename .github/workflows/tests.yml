@@ -53,6 +53,8 @@ jobs:
           python -W error::ResourceWarning -m unittest discover -s tests -v
       - name: Check front-end syntax
         run: node --check cueback/web/app.js
+      - name: Exercise desktop launcher state transitions
+        run: node --test tests/launcher_personal.test.cjs
       - name: Exercise actual workbench in Chrome
         run: node tests/ui_workbench.mjs
       - name: Exercise team library onboarding in Chrome
