@@ -192,6 +192,15 @@ try {
   await waitFor("document.getElementById('favorite-filter').getAttribute('aria-pressed') === 'true'");
   assert.deepEqual(await js("Array.from(document.querySelectorAll('#hit-list [data-clip]'), row => row.dataset.clip)"), [manualId]);
   assert.equal(await js("document.getElementById('hit-count').textContent"), '1 段');
+  await js(`(() => {
+    const list = document.getElementById('hit-list');
+    window.focusedHitBeforeRefresh = list.firstElementChild;
+    window.focusedHitBeforeRefresh.focus();
+    document.getElementById('favorite-retry').click();
+  })()`);
+  await waitFor("document.querySelector('#hit-list [data-clip]') !== window.focusedHitBeforeRefresh");
+  assert.equal(await js("document.activeElement?.dataset.clip"), manualId);
+  assert.equal(await js("document.activeElement?.parentElement?.id"), 'hit-list');
   await click('#save');
   await waitFor("document.querySelectorAll('#result-list [data-clip]').length === 0 && document.getElementById('empty-title').textContent === '本次结果中没有收藏'");
   assert.equal(await js("document.querySelectorAll('#hit-list [data-clip]').length"), 0);
@@ -265,9 +274,13 @@ try {
         const data = await response.json();
         const hit = data.results[0];
         if (hit) window.longFixture = Object.assign(hit, {
-          start_ms: 360123456, play_start_ms: 360123456, end_ms: 360128456, duration_ms: 360130000
+          id: 'long-source-fixture', start_ms: 360123456, play_start_ms: 360123456,
+          end_ms: 360128456, duration_ms: 360130000
         });
         return new Response(JSON.stringify(data), {status: response.status, headers: {'Content-Type': 'application/json'}});
+      }
+      if (url === '/api/favorites' && options.method === 'POST' && JSON.parse(options.body).id === 'long-source-fixture') {
+        return new Response('{"saved":true}', {status: 200});
       }
       if (String(url).endsWith('/trim')) {
         window.longTrimRequest = JSON.parse(options.body);
@@ -283,12 +296,18 @@ try {
     document.getElementById('search-form').requestSubmit();
   })()`);
   await waitFor("document.getElementById('clock').textContent === '100:02:03.456'");
+  await click('#save');
+  await waitFor("document.getElementById('save').getAttribute('aria-pressed') === 'true'");
+  await click('#favorite-filter');
+  await waitFor("document.getElementById('favorite-filter').getAttribute('aria-pressed') === 'true'");
   await click('#trim-open');
   assert.equal(await js("document.getElementById('trim-start').value"), '100:02:03.456');
   assert.equal(await js("document.getElementById('trim-end').value"), '100:02:08.456');
   await click('#trim-submit');
   await waitFor("!document.getElementById('trim-dialog').open && Boolean(window.longTrimRequest)");
   assert.deepEqual(await js('window.longTrimRequest'), {start_ms: 360123456, end_ms: 360128456});
+  assert.equal(await js("document.getElementById('favorite-filter').getAttribute('aria-pressed')"), 'false');
+  assert.equal(await js("document.querySelector('#hit-list [aria-current=true]').dataset.clip"), 'long-trim-fixture');
   await js('window.restoreFixtureFetch()');
 
   await call('Emulation.setDeviceMetricsOverride',{width:375,height:820,deviceScaleFactor:1,mobile:true});

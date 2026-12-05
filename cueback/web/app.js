@@ -1026,8 +1026,8 @@
       releaseVideo();
       addManualClip(manual, context.groupKey);
       $('trim-dialog').close();
-      displayResults(manual.key, false);
-      if (state.clip?.key !== manual.key) selectClip(manual);
+      if (!state.favorites?.has(manual.key)) state.onlySaved = false;
+      displayResults(manual.key);
       text('trim-status', `已加入手动调整片段，${code(manual.start_ms)} 至 ${code(manual.end_ms)}，当前已选中。可按播放键试听。`);
     } catch (error) {
       if (error.name === 'AbortError' || request !== trimRequest || context.session !== session) return;
