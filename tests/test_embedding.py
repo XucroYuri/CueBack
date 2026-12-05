@@ -343,6 +343,16 @@ class EncoderTests(unittest.TestCase):
             with patch.object(embedding, '_QUERY_PREFIX', 'updated '):
                 self.assertNotEqual(baseline, embedding.make_encoder(first).fingerprint)
 
+            model_state = embedding._file_state(first)
+            changed_state = (*model_state[:-1], model_state[-1] + 1)
+            for backend in ('cpu', 'gpu'):
+                with self.subTest(changed_backend=backend), \
+                     patch.object(embedding, '_file_state', side_effect=(model_state, model_state, changed_state)):
+                    self.native.reset_mock()
+                    with self.assertRaisesRegex(embedding.EmbeddingError, '权重在加载期间发生变化'):
+                        embedding.make_encoder(first, backend=backend)
+                    self.native.close.assert_called_once_with()
+
 
 class DecodeTests(unittest.TestCase):
     def test_selects_video_excluding_cover_art_and_reports_audio(self):
