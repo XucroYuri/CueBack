@@ -390,6 +390,8 @@ class Handler(BaseHTTPRequestHandler):
                          "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
                          "img-src 'self' data:; media-src 'self' blob:; "
                          f"connect-src {connect}; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
+        # A failed socket write can still have delivered part of these headers.
+        self._response_started = True
         super().end_headers()
 
     def reply(self, status, body=None, headers=None):
@@ -416,9 +418,10 @@ class Handler(BaseHTTPRequestHandler):
                 start, stop, partial = byte_range(request_range, size)
             except ValueError:
                 return self.reply(416, headers={'Content-Range': f'bytes */{size}'})
+            remaining = stop - start
             self.send_response(206 if partial else 200)
             self.send_header('Content-Type', media_type or mimetypes.guess_type(str(path))[0] or 'application/octet-stream')
-            self.send_header('Content-Length', str(stop-start))
+            self.send_header('Content-Length', str(remaining))
             self.send_header('Accept-Ranges', 'bytes')
             self.send_header('ETag', tag)
             if partial:
@@ -426,24 +429,18 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             if self.command == 'HEAD':
                 return
-            remaining = stop-start
             # Large plain TCP responses can send directly from the verified handle.
             if (remaining >= 4 * 1024**2 and type(self.connection) is socket.socket
                     and hasattr(os, 'sendfile')):
                 self.wfile.flush()
-                try:
-                    if self.connection.sendfile(stream, offset=start, count=remaining) != remaining:
-                        self.close_connection = True
-                except OSError:
-                    self.close_connection = True
-                return
-            stream.seek(start)
-            while remaining:
-                block = stream.read(min(remaining, 256*1024))
-                if not block:
-                    break
-                self.wfile.write(block)
-                remaining -= len(block)
+                remaining -= self.connection.sendfile(stream, offset=start, count=remaining)
+            else:
+                stream.seek(start)
+                while remaining and (block := stream.read(min(remaining, 256*1024))):
+                    self.wfile.write(block)
+                    remaining -= len(block)
+            if remaining:
+                self.close_connection = True
 
     def body(self, *, unique_keys=False):
         if self.headers.get('Content-Length') is None and self.headers.get('Transfer-Encoding') is None:
@@ -768,31 +765,36 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header('Content-Type', 'video/mp4')
                 self.send_header('Connection', 'close')
                 self.end_headers()
-                self.close_connection = True
                 self.wfile.write(first)
-                for block in blocks:
-                    self.wfile.write(block)
+                self.wfile.writelines(blocks)
         finally:
             self.app.streams.release()
 
     def run_request(self):
+        self._response_started = False
         try:
-            self.dispatch()
+            return self.dispatch()
         except (ConnectionError, TimeoutError):
-            self.close_connection=True
+            self.close_connection = True
+            return
         except APIError as exc:
-            self.reply(exc.status,{'error':str(exc)})
+            status, message = exc.status, str(exc)
         except StaleGrants:
-            self.reply(409, {'error': '成员或授权已更新，请重新加载名单。'})
+            status, message = 409, '成员或授权已更新，请重新加载名单。'
         except PermissionError:
-            self.reply(403,{'error':'没有访问权限。'})
+            status, message = 403, '没有访问权限。'
         except (FileNotFoundError, KeyError):
-            self.reply(404,{'error':'素材或资源已不可用。'})
+            status, message = 404, '素材或资源已不可用。'
         except (ValueError, TypeError):
-            self.reply(400,{'error':'请求参数无效。'})
+            status, message = 400, '请求参数无效。'
         except Exception as exc:
             print(f'请求处理失败: {type(exc).__name__}: {exc}', file=sys.stderr,flush=True)
-            self.reply(500,{'error':'操作失败，请检查服务日志。'})
+            status, message = 500, '操作失败，请检查服务日志。'
+        if self._response_started:
+            self.close_connection = True
+        else:
+            self._headers_buffer = []  # Discard any headers staged by the failed response.
+            self.reply(status, {'error': message})
 
     do_GET = run_request
     do_HEAD = run_request

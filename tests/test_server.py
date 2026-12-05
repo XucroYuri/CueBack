@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import ctypes
 from contextlib import closing, contextmanager
-from http.client import IncompleteRead
+from http.client import HTTPConnection, IncompleteRead
 from http.cookiejar import CookieJar
 import os
 from pathlib import Path
@@ -141,6 +141,68 @@ class ServerTests(LocalServerTest):
         self.assertEqual(saved['results'], [])
         self.assertEqual(saved['unavailable'], 1)
 
+    def test_buffered_range_interruption_delivers_exactly_the_read_prefix(self):
+        source = Path(catalog.__file__).with_name('web') / 'app.js'
+        data = source.read_bytes()
+        open_file = Path.open
+        start, stop = 11, 19
+        handler = self.server.RequestHandlerClass
+
+        def open_interrupted(path, *args, **kwargs):
+            stream = open_file(path, *args, **kwargs)
+            if path == source:
+                original_read = stream.read
+
+                def read(count):
+                    available = start + prefix - stream.tell()
+                    if available > 0:
+                        return original_read(min(count, available))
+                    if eof:
+                        return b''
+                    raise FileNotFoundError('fixture read interrupted')
+
+                stream.read = read
+            return stream
+
+        with patch.object(handler, 'protocol_version', 'HTTP/1.1'):
+            for eof in (False, True):
+                for prefix in range(stop - start):
+                    with self.subTest(eof=eof, prefix=prefix), patch.object(Path, 'open', open_interrupted), \
+                         closing(HTTPConnection(*self.server.server_address[:2], timeout=2)) as connection:
+                        connection.request('GET', '/app.js', headers={'Range': f'bytes={start}-{stop-1}'})
+                        with closing(connection.getresponse()) as response:
+                            self.assertEqual((response.status, response.length), (206, stop - start))
+                            with self.assertRaises(IncompleteRead) as interrupted:
+                                response.read()
+                            self.assertEqual(interrupted.exception.partial, data[start:start + prefix])
+
+    def test_error_before_headers_are_flushed_replaces_staged_response_on_keepalive(self):
+        handler = self.server.RequestHandlerClass
+        send_header = handler.send_header
+
+        def interrupt_headers(request, name, value):
+            if name == 'Accept-Ranges':
+                raise ValueError('fixture header interrupted')
+            send_header(request, name, value)
+
+        with patch.object(handler, 'protocol_version', 'HTTP/1.1'), \
+             closing(HTTPConnection(*self.server.server_address[:2], timeout=2)) as connection:
+            connection.request('HEAD', '/app.js')
+            with closing(connection.getresponse()) as first:
+                self.assertEqual((first.status, first.read()), (200, b''))
+            original_socket = connection.sock
+            with patch.object(handler, 'send_header', interrupt_headers):
+                connection.request('GET', '/app.js', headers={'Range': 'bytes=0-7'})
+                with closing(connection.getresponse()) as response:
+                    self.assertEqual(response.status, 400)
+                    self.assertEqual(len(response.headers.get_all('Content-Length')), 1)
+                    self.assertEqual(json.load(response), {'error': '请求参数无效。'})
+            connection.request('GET', '/app.js', headers={'Range': 'bytes=0-7'})
+            with closing(connection.getresponse()) as final:
+                self.assertEqual((final.status, len(final.read())), (206, 8))
+            self.assertIsNotNone(original_socket)
+            self.assertIs(connection.sock, original_socket)
+
     @unittest.skipUnless(hasattr(os, 'sendfile'), 'requires socket file transfer support')
     def test_large_source_ranges_use_the_verified_open_file(self):
         fixture = self.media.resolve() / 'large.mp4'
@@ -238,6 +300,15 @@ class ServerTests(LocalServerTest):
 
         spawn, stop, preroll = subprocess.Popen, media._stop_continuation, media._seek_preroll
         initial_bytes = b'fixture output before the child fails'
+
+        def interrupted_blocks(clip):
+            yield initial_bytes
+            raise FileNotFoundError('fixture stream interrupted')
+
+        with patch('cueback.server.continuation_blocks', interrupted_blocks):
+            self.assertEqual(receive(), (200, initial_bytes))
+        self.assertTrue(self.app.streams.acquire(timeout=1))
+        self.app.streams.release()
         cases = (
             ('retry', 200, [True, False], expected),
             ('both empty', 500, [True, False], None),
