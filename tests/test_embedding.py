@@ -371,6 +371,29 @@ class DecodeTests(unittest.TestCase):
                 self.assertIsNotNone(process.poll())
                 self.assertTrue(process.stdout.closed and process.stderr.closed)
 
+    def test_pipe_reader_failure_reaps_child_before_joining(self):
+        for name in ('stdout', 'stderr'):
+            with self.subTest(pipe=name):
+                process = Mock(stdout=object(), stderr=object())
+                success, failure = Mock(), Mock()
+                success.result.return_value = b''
+                failure.result.side_effect = OSError('pipe read failed')
+                readers = Mock()
+                readers.submit.side_effect = (failure, success) if name == 'stdout' else (success, failure)
+
+                @contextmanager
+                def reader_group():
+                    try:
+                        yield readers
+                    finally:
+                        process.kill.assert_called_once()
+
+                with patch.object(embedding.subprocess, 'Popen', return_value=nullcontext(process)), \
+                     patch.object(embedding, 'ThreadPoolExecutor', return_value=reader_group()):
+                    with self.assertRaisesRegex(embedding.EmbeddingError, 'pipe read failed'):
+                        embedding._run(['ffmpeg'], '测试', 1024)
+                process.wait.assert_not_called()
+
     def test_reader_start_failure_kills_decoder_before_joining_readers(self):
         for started in (0, 1):
             with self.subTest(started=started):
