@@ -1039,9 +1039,15 @@ def _prepare_browse_scope(db, library_ids):
 
 
 def _browse_rows(db):
-    libraries = tuple(row[0] for row in db.execute(
-        'SELECT id FROM scope LIMIT ?', (_MAX_BROWSE_MERGE_LIBRARIES + 1,)))
-    if 0 < len(libraries) <= _MAX_BROWSE_MERGE_LIBRARIES:
+    getlimit = getattr(db, 'getlimit', None)
+    limit = _MAX_BROWSE_MERGE_LIBRARIES
+    if getlimit is not None:
+        limit = min(limit, getlimit(sqlite3.SQLITE_LIMIT_COMPOUND_SELECT),
+                    getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER))
+    if (str, sqlite3.PrepareProtocol) in sqlite3.adapters:
+        limit = 0  # Rebinding an ID for a UNION arm can adapt it a second time.
+    libraries = tuple(row[0] for row in db.execute(f'SELECT id FROM scope LIMIT {limit + 1}'))
+    if 0 < len(libraries) <= limit:
         # SQLite merges the sorted index scans as the result selector consumes rows.
         sources = ' UNION ALL '.join([_BROWSE_LIBRARY] * len(libraries))
         return db.execute(sources + ' ORDER BY title, asset_id', libraries)

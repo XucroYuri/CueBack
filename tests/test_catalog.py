@@ -261,6 +261,66 @@ class CatalogTests(unittest.TestCase):
                     self.assertTrue(all(hit['kind'] == 'window' and hit['start_ms'] == 0 for hit in hits))
         self.assertEqual(encoder.queries, [])
 
+    def test_sqlite_can_reverse_only_some_values_of_the_binary_collation(self):
+        def asymmetric(left, right):
+            sign = (left > right) - (left < right)
+            return -sign if '中' in left and '中' in right else sign
+
+        with closing(self.catalog._connect()) as db:
+            db.create_collation('BINARY', asymmetric)
+            probes = (('a', 'b'), ('a', 'A'), ('é', 'z'), ('a\x00x', 'a\x00'))
+            for left, right in probes:
+                relation = db.execute('SELECT ? COLLATE BINARY < ?', (left, right)).fetchone()[0]
+                self.assertEqual(bool(relation), left.encode('utf-8') < right.encode('utf-8'))
+            left, right = '中一', '中四'
+            relation = db.execute('SELECT ? COLLATE BINARY < ?', (left, right)).fetchone()[0]
+            self.assertNotEqual(bool(relation), left.encode('utf-8') < right.encode('utf-8'))
+
+    def test_browse_does_not_rebind_library_ids_through_custom_sqlite_adapters(self):
+        class FirstBind(str):
+            pass
+
+        (self.root / 'movie.mp4').write_bytes(b'fixture')
+        with patch.object(catalog, '_duration_ms', return_value=1000):
+            self.catalog.scan(self.lid)
+        before = sqlite3.adapters.get((str, sqlite3.PrepareProtocol))
+        sqlite3.register_adapter(FirstBind, lambda _: self.lid)
+        sqlite3.register_adapter(str, lambda _: 'not-a-library')
+        try:
+            for aliases in ([FirstBind('alias')], [FirstBind('alias'), FirstBind('alias')]):
+                with self.subTest(aliases=aliases):
+                    hits = self.catalog.search('', aliases, 1)
+                    self.assertEqual([row['title'] for row in hits], ['movie'])
+        finally:
+            sqlite3.adapters.pop((FirstBind, sqlite3.PrepareProtocol), None)
+            if before is None:
+                sqlite3.adapters.pop((str, sqlite3.PrepareProtocol), None)
+            else:
+                sqlite3.register_adapter(str, before)
+
+    def test_browse_obeys_runtime_sqlite_limits(self):
+        if not hasattr(sqlite3.Connection, 'setlimit'):
+            self.skipTest('SQLite limit controls require Python 3.11 or later')
+        roots = [self.root]
+        ids = [self.lid]
+        for index in range(2):
+            path = self.base / f'limit-library-{index}'
+            path.mkdir()
+            roots.append(path)
+            ids.append(self.catalog.add_library(str(path))['id'])
+        (roots[1] / 'movie.mp4').write_bytes(b'fixture')
+        with patch.object(catalog, '_duration_ms', return_value=1000):
+            self.catalog.scan(ids[1])
+        connect = self.catalog._connect
+        def limited(category, value):
+            db = connect()
+            db.setlimit(category, value)
+            return db
+        for category, value, selected in ((sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 2, ids),
+                                          (sqlite3.SQLITE_LIMIT_COMPOUND_SELECT, 2, ids)):
+            with self.subTest(category=category), patch.object(self.catalog, '_connect', side_effect=lambda: limited(category, value)):
+                self.assertEqual([row['title'] for row in self.catalog.search('', selected, 1)], ['movie'])
+
     def test_browse_checks_only_candidate_roots_and_still_validates_the_full_scope(self):
         libraries, paths = [self.lid], [self.root]
         for index in range(11):
