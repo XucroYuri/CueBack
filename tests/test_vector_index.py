@@ -15,7 +15,7 @@ import threading
 import time
 import unittest
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import fields, replace
 from itertools import product
 from pathlib import Path
 from unittest.mock import patch
@@ -92,6 +92,28 @@ class FakeIndex:
 
     def __len__(self):
         return len(self.vectors)
+
+
+class VectorShapeContractTests(unittest.TestCase):
+    def test_shape_and_content_are_stable_and_independently_sensitive(self):
+        record = vector_index._SourceRecord('片段', '素材', '版本', '签名', '标题', 'relative.mp4', '字幕',
+                                             12000, 1000, 2000, '窗边', 'a' * 64, bytes(range(16)))
+        expected = ['片段', '素材', '版本', '签名', '标题', 'relative.mp4', '字幕', 12000, 1000, 2000, '窗边', 16]
+        self.assertEqual(vector_index._canonical(vector_index._record_shape(record)), vector_index._canonical(expected))
+        library = vector_index._Library('library', '/media', 'ready', 'root-key', True)
+        shape = vector_index._shape_digest(library, 'model', 4, (record,))
+        state = vector_index._LibraryState(library, 4, (record,), shape)
+        for item in fields(record)[:-2]:
+            value = getattr(record, item.name)
+            changed = value + 1 if isinstance(value, int) else value + '-changed'
+            with self.subTest(field=item.name):
+                self.assertNotEqual(vector_index._shape_digest(library, 'model', 4,
+                                    (replace(record, **{item.name: changed}),)), shape)
+        self.assertNotEqual(vector_index._shape_digest(library, 'model', 4, (replace(record, blob=b'longer'),)), shape)
+        altered = replace(record, vector_sha256='b' * 64, blob=b'\xff' * 16)
+        self.assertEqual(vector_index._shape_digest(library, 'model', 4, (altered,)), shape)
+        self.assertNotEqual(vector_index._data_digest(state),
+                            vector_index._data_digest(replace(state, records=(altered,))))
 
 
 def _backend():

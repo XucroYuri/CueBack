@@ -20,7 +20,8 @@ import time
 import uuid
 from collections import OrderedDict
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, fields
+from operator import attrgetter
 from functools import lru_cache
 from pathlib import Path
 from secrets import token_hex
@@ -149,8 +150,12 @@ class _SourceRecord:
     start_ms: int
     end_ms: int
     evidence: str
-    vector_sha256: str
-    blob: bytes
+    # The content digest and blob length enter the cache key separately.
+    vector_sha256: str = field(metadata={'shape': False})
+    blob: bytes = field(metadata={'shape': False})
+
+
+_RECORD_SHAPE = attrgetter(*(item.name for item in fields(_SourceRecord) if item.metadata.get('shape', True)))
 
 
 @dataclass(frozen=True)
@@ -412,21 +417,8 @@ def _library_payload(library: _Library) -> dict[str, Any]:
     }
 
 
-def _record_shape(record: _SourceRecord) -> list[Any]:
-    return [
-        record.clip_id,
-        record.asset_id,
-        record.revision,
-        record.file_sig,
-        record.title,
-        record.relpath,
-        record.subtitle_sig,
-        record.duration_ms,
-        record.start_ms,
-        record.end_ms,
-        record.evidence,
-        len(record.blob),
-    ]
+def _record_shape(record: _SourceRecord) -> tuple[Any, ...]:
+    return (*_RECORD_SHAPE(record), len(record.blob))
 
 
 def _shape_digest(library: _Library, fingerprint: str, dimensions: int | None,
