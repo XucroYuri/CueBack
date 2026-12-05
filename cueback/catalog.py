@@ -18,6 +18,7 @@ import weakref
 from contextlib import closing, contextmanager
 from fractions import Fraction
 from io import TextIOWrapper
+from itertools import groupby
 from pathlib import Path
 
 from .media import _input_args, _open_verified_file, executable, file_signature, inspect_handle, inspect_path, pin_source
@@ -528,41 +529,39 @@ def _windows(duration_ms: int):
 _STAMP = r"(?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3}"
 _TIMING = re.compile(rf"^({_STAMP})\s*-->\s*({_STAMP})(?:\s|$)")
 _MARKUP = re.compile(r"</?[a-zA-Z][^>]*>|<\d[\d:.,]*>")
-_CUE_HEADERS = {"WEBVTT", "NOTE", "STYLE", "REGION"}
 
 
 def _milliseconds(stamp: str, ceiling: int | None = None) -> int:
-    clock, fraction = re.split(r"[.,]", stamp)
-    seconds = 0
-    for part in clock.split(":"):
-        if ceiling is not None and len(part) > 20:
-            # Avoid converting arbitrarily long digit strings, including non-ASCII zeros.
-            value = 0
-            for digit in part:
-                value = value * 10 + int(digit)
-                if value > ceiling // 1000:
-                    return ceiling
-        else:
-            value = int(part)
-        seconds = seconds * 60 + value
-        if ceiling is not None and seconds > ceiling // 1000:
-            return ceiling
-    value = seconds * 1000 + int(fraction.ljust(3, "0"))
+    clock, _, fraction = stamp.replace(',', '.').partition('.')
+    head, _, seconds = clock.rpartition(':')
+    hours, _, minutes = head.rpartition(':')
+    if ceiling is not None and len(hours) > 20:
+        # Long zero prefixes are legal; stop building the value once it exceeds the film.
+        limit = ceiling // 3_600_000
+        parsed_hours = 0
+        for digit in hours:
+            parsed_hours = parsed_hours * 10 + int(digit)
+            if parsed_hours > limit:
+                return ceiling
+    else:
+        parsed_hours = int(hours) if hours else 0
+    value = ((parsed_hours * 60 + int(minutes)) * 60 + int(seconds)) * 1000 + int(fraction.ljust(3, '0'))
     return min(value, ceiling) if ceiling is not None else value
 
 
 def _cue(block, duration_ms):
-    if not block or block[0].split(maxsplit=1)[0] in _CUE_HEADERS:
+    lines = iter(block)
+    first = next(lines, '')
+    if not first or first.split(maxsplit=1)[0] in {'WEBVTT', 'NOTE', 'STYLE', 'REGION'}:
         return
-    for index, line in enumerate(block[:2]):
-        match = _TIMING.match(line)
-        if match:
-            start, end = (_milliseconds(stamp, duration_ms) for stamp in match.groups())
-            text = html.unescape(_MARKUP.sub("", " ".join(block[index + 1:])))
-            text = " ".join(text.split())
-            if start < end and text:
+    match = _TIMING.match(first) or _TIMING.match(next(lines, ''))
+    if match:
+        start = _milliseconds(match[1], duration_ms)
+        end = _milliseconds(match[2], duration_ms)
+        if start < end:
+            text = html.unescape(_MARKUP.sub('', ' '.join(lines)))
+            if text := ' '.join(text.split()):
                 yield start, end, text
-            return
 
 
 def _cues(path: Path, duration_ms: int, expected: str):
@@ -579,20 +578,10 @@ def _cues(path: Path, duration_ms: int, expected: str):
         stream.seek(0)
         lines = TextIOWrapper(stream, encoding=encoding, errors="replace")
         try:
-            block = []
-            for line in lines:
-                line = line.strip()
-                if not line:
-                    if block:
-                        yield from _cue(block, duration_ms)
-                    block = []
-                elif block is not None:
-                    if not block and line.split(maxsplit=1)[0] in _CUE_HEADERS:
-                        block = None  # This block is ignored even if it contains apparent timings.
-                    else:
-                        block.append(line)
-            if block:
-                yield from _cue(block, duration_ms)
+            # Advancing groupby drains rejected blocks without storing their lines.
+            for nonempty, block in groupby(map(str.strip, lines), bool):
+                if nonempty:
+                    yield from _cue(block, duration_ms)
         finally:
             # Leave the binary stream open for the final identity check.
             lines.detach()

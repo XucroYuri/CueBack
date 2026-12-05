@@ -71,6 +71,29 @@ class SubtitleProperties(unittest.TestCase):
                                      '1', timings, '<v narrator>保留 &amp; 窗口</v>']) + last_separator
                 self.assertEqual(self.cues(text.encode(encoding)), [(100, 900, '保留 & 窗口')])
 
+    def test_utf8_sampling_accepts_every_split_of_a_multibyte_character(self):
+        prefix = b'NOTE fixture\n'
+        timing = b'\n\n00:00.100 --> 00:00.900\n'
+        for character in ('é', '雨', '🎥'):
+            encoded = character.encode('utf-8')
+            for split in range(1, len(encoded)):
+                with self.subTest(character=character, split=split):
+                    padding = 8192 - split - len(prefix) - len(timing)
+                    data = prefix + b'x'*padding + timing + encoded + b' retained\n'
+                    self.assertEqual(data[8192-split:8192-split+len(encoded)], encoded)
+                    self.assertEqual(self.cues(data), [(100, 900, character + ' retained')])
+
+    def test_ignored_cues_do_not_build_a_body_for_non_cues_or_out_of_range_intervals(self):
+        for first, second in (('NOTE generated', None), ('cue identifier', 'not a timing'),
+                              ('00:01.200 --> 00:01.900', None)):
+            def rejected():
+                yield first
+                if second is not None:
+                    yield second
+                self.fail('The rejected cue should not consume its body')
+            with self.subTest(first=first):
+                self.assertEqual(list(catalog._cue(rejected(), 1000)), [])
+
     def test_parser_checks_file_identity_after_ignored_blocks(self):
         path = self.base/'fixture.vtt'
         path.write_text('NOTE ignored\ncomment\n\n00:00.100 --> 00:00.900\nkept\n', encoding='utf-8')
