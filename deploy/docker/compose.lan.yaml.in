@@ -12,7 +12,7 @@ x-runtime: &runtime
   tmpfs:
     - /tmp:rw,nosuid,nodev,noexec,mode=1777
   # -c keeps the application's image working directory on Python's module path.
-  entrypoint: [python, -B, -c, "from runpy import run_path; run_path('/etc/cueback/lan_preflight.py', run_name='__main__')"]
+  entrypoint: [python, -B, -c, $preflight_runner]
   environment:
     HOME: /var/lib/cueback/storage
     CUEBACK_INSTANCE: $project

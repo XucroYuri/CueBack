@@ -196,7 +196,7 @@ class TeamGrantsTests(unittest.TestCase):
         self.api('/api/favorites', {'id': hit['id'], 'saved': True}, cookie=viewer)
         self.assertEqual(self.api('/api/favorites', actor='viewer')['ids'], [hit['id']])
         self.assertEqual(self.api('/api/favorites/clips', cookie=viewer)['results'][0]['id'], hit['id'])
-        with patch.object(self.app, 'scan') as enqueue:
+        with patch.object(self.app, 'scan', return_value={'id': 'test-scan-job', 'status': 'pending'}) as enqueue:
             self.api(scan, {}, actor='viewer', status=403)
             self.api(scan, {}, cookie=maintainer, status=202)
             self.api(self.route, cookie=maintainer, status=403)
@@ -309,10 +309,11 @@ class TeamGrantsTests(unittest.TestCase):
         page = self.save(['viewer'])
         original = self.app.access.grants.members
 
-        def revoke_admin(*args):
-            result = original(*args)
-            self.users['admin']['manage'] = False
-            self.configure()
+        def revoke_admin(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if not kwargs.get('validate_only'):
+                self.users['admin']['manage'] = False
+                self.configure()
             return result
 
         with patch.object(self.app.access.grants, 'members', side_effect=revoke_admin):
@@ -321,10 +322,11 @@ class TeamGrantsTests(unittest.TestCase):
         self.configure()
         self.assertEqual(self.api(self.route), page)
 
-        def rotate_recipient(*args):
-            result = original(*args)
-            self.users['maintainer']['token_sha256'] = digest('local-test-new')
-            self.configure()
+        def rotate_recipient(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if not kwargs.get('validate_only'):
+                self.users['maintainer']['token_sha256'] = digest('local-test-new')
+                self.configure()
             return result
 
         with patch.object(self.app.access.grants, 'members', side_effect=rotate_recipient):
@@ -337,8 +339,8 @@ class TeamGrantsTests(unittest.TestCase):
         page = self.save(['viewer'])
         original = self.app.access.grants.members
 
-        def replace_directory(*args):
-            result = original(*args)
+        def replace_directory(*args, **kwargs):
+            result = original(*args, **kwargs)
             self.first.rename(self.media / 'original')
             self.first.mkdir()
             return result

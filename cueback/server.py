@@ -1,7 +1,6 @@
 """Same-origin API and media transport for the CueBack desktop and team clients."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 import ctypes
 import hmac
@@ -16,15 +15,17 @@ import mimetypes
 from pathlib import Path
 import re
 import sqlite3
-from threading import BoundedSemaphore, Lock
+from threading import BoundedSemaphore, Condition, Lock
 import sys
-import time
 from urllib.parse import parse_qs, urlsplit
 
-from . import __version__
+from . import __version__, account_routes
 from .access import Access, digest
-from .catalog import Catalog, _id, _LIBRARY, _root_key
+from .browse import browse_page
+from .catalog import Catalog, ModelError, _fingerprint, _id, _LIBRARY, _root_key
 from .grants import StaleGrants
+from .index_checkpoint import WindowCheckpoints
+from .scan_jobs import ScanJobs
 from .media import (PreviewCache, _kernel32, _windows_final_path, _windows_handle_metadata, _windows_open, _windows_path,
                     file_signature, inspect_handle, inspect_path, open_continuation)
 
@@ -267,77 +268,152 @@ class TeamDirectories:
         return library
 
 
+@contextmanager
+def _encoders(encoder, query_encoder, model_path, separate_query_model):
+    """Own both instances from acquisition through the last in-flight operation."""
+    try:
+        if model_path is not None:
+            if encoder is not None or query_encoder is not None:
+                raise ValueError('模型路径和已加载的编码器只能选择一种。')
+            from .embedding import make_encoder
+            try:
+                weights = Path(model_path).expanduser().resolve(strict=True)
+                encoder = make_encoder(weights)
+                if separate_query_model:
+                    query_encoder = make_encoder(weights)
+            except Exception:
+                # Native loader errors may contain the private weights path.
+                role = '建库' if encoder is None else '独立查询'
+                raise RuntimeError(f'{role}模型加载失败。请检查本机权重、运行时和可用内存。') from None
+        if separate_query_model and (query_encoder is None or query_encoder is encoder):
+            raise ValueError('独立查询模式需要建库和查询各有一个模型实例。')
+        if query_encoder is not None and query_encoder is not encoder:
+            if encoder is None:
+                raise ValueError('独立查询模型需要同时提供建库模型。')
+            if _fingerprint(query_encoder) != _fingerprint(encoder):
+                raise ValueError('建库模型与独立查询模型的指纹不一致。')
+        yield encoder, encoder if query_encoder is None else query_encoder
+    finally:
+        with ExitStack() as cleanup:
+            instances = (encoder,) if query_encoder is encoder else (encoder, query_encoder)
+            for instance in instances:
+                close = getattr(instance, 'close', None)
+                if callable(close):
+                    cleanup.callback(_close_encoder, close)
+
+
+def _close_encoder(close):
+    try:
+        close()
+    except Exception:
+        raise RuntimeError('模型关闭失败。') from None
+
+
 class Application:
-    def __init__(self, data_dir: Path, team_config=None, encoder=None, *, vector_index=False):
-        data_dir.mkdir(parents=True, exist_ok=True)
-        self.data_dir = data_dir.resolve()
-        self.access = Access(team_config, self.data_dir / 'grants.sqlite3')
-        self.directories = TeamDirectories(self.access)
-        self.catalog = Catalog(data_dir)
-        self.previews = PreviewCache(data_dir)
-        self.encoder = encoder
-        self.candidate_index = None
-        if vector_index and encoder is not None:
-            from .vector_index import LiveCandidates
-            self.candidate_index = LiveCandidates(self.data_dir / 'catalog.sqlite3')
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='cueback-index')
-        self.lock = Lock()
-        self.queued = set()
-        self.failed_scans = set()
-        self.streams = BoundedSemaphore(4)
-        self.login_slots = BoundedSemaphore(4)
-        self.favorites = data_dir / 'favorites.sqlite3'
-        db = self.favorite_db()
-        try:
-            db.execute('CREATE TABLE IF NOT EXISTS favorite (owner TEXT, clip TEXT, library TEXT, PRIMARY KEY(owner,clip))')
-            db.commit()
-        finally:
-            db.close()
+    def __init__(self, data_dir: Path, team_config=None, encoder=None, *, query_encoder=None,
+                 vector_index=False, model_path=None, separate_query_model=False, scan_interval=0):
+        with ExitStack() as resources:
+            self.encoder, self.query_encoder = resources.enter_context(
+                _encoders(encoder, query_encoder, model_path, separate_query_model))
+            data_dir.mkdir(parents=True, exist_ok=True)
+            self.data_dir = data_dir.resolve()
+            self.access = Access(team_config, self.data_dir / 'grants.sqlite3')
+            self.directories = TeamDirectories(self.access)
+            resources.callback(self.directories.close)
+            self.catalog = Catalog(data_dir)
+            self.previews = PreviewCache(data_dir)
+            resources.callback(self.previews.close)
+            self.candidate_index = None
+            if vector_index and self.encoder is not None:
+                from .vector_index import LiveCandidates
+                self.candidate_index = LiveCandidates(self.data_dir / 'catalog.sqlite3', background=True)
+                resources.callback(self.candidate_index.close)
+                for library_id in self._scan_libraries():
+                    self.candidate_index.enqueue(library_id, _fingerprint(self.encoder))
+            self.checkpoints = WindowCheckpoints(self.data_dir / 'scan-jobs.sqlite3')
+            self.scan_jobs = ScanJobs(self.data_dir / 'scan-jobs.sqlite3', self._scan_library,
+                                      list_libraries=self._scan_libraries, interval_seconds=scan_interval)
+            resources.callback(self.scan_jobs.stop)
+            self.lock = Lock()
+            self._idle = Condition(self.lock)
+            self._close_lock = Lock()
+            self._closing = False
+            self._active_searches = 0
+            self.streams = BoundedSemaphore(4)
+            self.login_slots = BoundedSemaphore(4)
+            self.favorites = data_dir / 'favorites.sqlite3'
+            with closing(self.favorite_db()) as db, db:
+                db.execute('CREATE TABLE IF NOT EXISTS favorite (owner TEXT, clip TEXT, library TEXT, PRIMARY KEY(owner,clip))')
+            self.scan_jobs.start(wait_for_owner=True)
+            self._resources = resources.pop_all()
+
+    @property
+    def query_model_mode(self):
+        if self.encoder is None:
+            return 'none'
+        return 'shared' if self.query_encoder is self.encoder else 'separate'
 
     def favorite_db(self):
         return sqlite3.connect(self.favorites, timeout=10)
 
+    def _scan_libraries(self):
+        return (row['id'] for row in self.catalog.libraries(details=False))
+
+    def _scan_library(self, library_id, report_progress, *, source):
+        try:
+            if self.access.config:
+                library = next((row for row in self.catalog.libraries(details=False) if row['id'] == library_id), None)
+                if library is None:
+                    raise KeyError(library_id)
+                with self.directories.checked(Path(library['path'])):
+                    pass
+            result = self.catalog.scan(library_id, encoder=self.encoder, progress=report_progress,
+                                       checkpoints=self.checkpoints, prune_missing=not self.access.config)
+        except ModelError:
+            detail = '视频模型编码失败。'
+            print(f'索引任务失败 {library_id}: {detail}', file=sys.stderr, flush=True)
+            raise ModelError(detail) from None
+        if self.candidate_index is not None and result['status'] == 'ready':
+            self.candidate_index.enqueue(library_id, _fingerprint(self.encoder))
+        return result
+
     def scan(self, library_id):
-        def run():
-            failed = False
-            try:
-                if self.access.config:
-                    library = next((row for row in self.catalog.libraries(details=False) if row['id'] == library_id), None)
-                    if library is None:
-                        raise KeyError(library_id)
-                    with self.directories.checked(Path(library['path'])):
-                        pass
-                self.catalog.scan(library_id, encoder=self.encoder)
-            except Exception as exc:
-                failed = True
-                print(f'索引任务失败 {library_id}: {exc}', file=sys.stderr, flush=True)
-            finally:
-                with self.lock:
-                    self.queued.discard(library_id)
-                    if failed:
-                        self.failed_scans.add(library_id)
         with self.lock:
-            if library_id not in self.queued:
-                self.failed_scans.discard(library_id)
-                self.queued.add(library_id)
-                self.executor.submit(run)
+            if self._closing:
+                raise APIError(503, '服务正在关闭。')
+            return self.scan_jobs.enqueue(library_id)
+
+    def search(self, query, library_ids, limit):
+        with self._idle:
+            if self._closing:
+                raise APIError(503, '服务正在关闭。')
+            self._active_searches += 1
+        try:
+            return self.catalog.search(query, library_ids, limit, encoder=self.query_encoder,
+                                       candidate_index=self.candidate_index)
+        finally:
+            with self._idle:
+                self._active_searches -= 1
+                if not self._active_searches:
+                    self._idle.notify_all()
 
     def close(self):
-        self.executor.shutdown(wait=True, cancel_futures=True)
-        self.directories.close()
-        self.previews.close()
-        if self.candidate_index is not None:
-            self.candidate_index.close()
-        if self.encoder and callable(getattr(self.encoder, 'close', None)):
-            self.encoder.close()
+        # HTTP request threads are daemons. Drain admitted searches before releasing
+        # their index/encoder. The scan worker stops at a persisted checkpoint.
+        with self._close_lock:
+            with self._idle:
+                self._closing = True
+                self._idle.wait_for(lambda: self._active_searches == 0)
+            self._resources.close()
 
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, app, public_url=None):
+    def __init__(self, address, app, public_url=None, *, stop_requested=None):
         self.app = app
+        self.stop_requested = stop_requested
         if ':' in address[0]:
             self.address_family = socket.AF_INET6
         super().__init__(address, Handler)
@@ -348,6 +424,11 @@ class Server(ThreadingHTTPServer):
         self.hosts = {self.origin.netloc.lower(), bound_address.lower()}
         if host in ('127.0.0.1', 'localhost'):
             self.hosts.add(f'localhost:{port}')
+
+    def service_actions(self):
+        # Check at a safe point in serve_forever, outside request dispatch.
+        if self.stop_requested is not None and self.stop_requested():
+            raise KeyboardInterrupt
 
 
 def byte_range(value, size):
@@ -484,7 +565,8 @@ class Handler(BaseHTTPRequestHandler):
         return user
 
     def allowed_libraries(self, user, *, details=False):
-        libraries = [row for row in self.app.catalog.libraries(details=details) if user.allows(row['id'])]
+        catalog = self.app.catalog
+        libraries = [row for row in catalog.libraries(details=False) if user.allows(row['id'])]
         if self.app.access.config:
             directories = self.app.directories
             roots = directories.roots()
@@ -511,6 +593,8 @@ class Handler(BaseHTTPRequestHandler):
                 return available[root]
 
             libraries = [row for row in libraries if permitted(row)]
+        if details:
+            libraries = catalog.libraries(library_ids={row['id'] for row in libraries}, track_scans=False)
         return libraries
 
     def library_members(self, library_id, user):
@@ -524,14 +608,24 @@ class Handler(BaseHTTPRequestHandler):
 
         def require_manager(settings):
             current = self.principal(settings)
-            if current.name != user.name or not full_manager(current):
+            if current.account_id != user.account_id or not full_manager(current):
                 raise PermissionError()
 
+        # Verify the target and the submitted selection without holding a credentials write lock.
+        with self.app.directories.registered(self.app.catalog, library_id) as key:
+            if update:
+                with access.grants.transaction(access.settings) as (db, settings):
+                    require_manager(settings)
+                    access.grants.members(db, settings['users'], library_id, key, request, validate_only=True)
         with access.grants.transaction(access.settings, write=update) as (db, settings):
             require_manager(settings)
-            with self.app.directories.registered(self.app.catalog, library_id) as key:
-                page = access.grants.members(db, settings['users'], library_id, key, request)
-            # Configuration, sessions and mounts can change independently of the grants database.
+            page = access.grants.members(db, settings['users'], library_id, key, request)
+            with closing(self.app.catalog._connect()) as catalog_db:
+                row = catalog_db.execute('SELECT root_key FROM libraries WHERE id=?', (library_id,)).fetchone()
+                if not row or row['root_key'] != key:
+                    raise KeyError(library_id)
+            # The grant stays bound to the verified directory key. Admission also checks it on use.
+            # Configuration and sessions can change independently of the grants database.
             latest = access.settings()
             require_manager(latest)
             if latest != settings:
@@ -572,28 +666,20 @@ class Handler(BaseHTTPRequestHandler):
             if not session:
                 raise APIError(401, '启动链接已失效，请重新打开个人助手。')
             return self.reply(303, headers={**self.session_header(session), 'Location':'/'})
-        if read and route in ('/', '/index.html', '/app.js', '/style.css'):
+        if read and route in ('/', '/index.html', '/app.js', '/style.css', '/accounts.js', '/accounts.css'):
             return self.file(Path(__file__).parent/'web'/('index.html' if route=='/' else route[1:]))
         if route == '/api/session' and self.command == 'POST':
-            if not self.app.login_slots.acquire(blocking=False):
-                raise APIError(429, '登录请求过多，请稍后重试。')
-            try:
-                session = self.app.access.login(self.body().get('token',''))
-                if not session:
-                    time.sleep(0.25)
-            finally:
-                self.app.login_slots.release()
-            if not session:
-                raise APIError(401, '连接凭证无效。')
-            self.app.access.logout(self.session_key())
-            return self.reply(200, {'ok':True}, self.session_header(session))
+            return account_routes.login(self)
         user = self.principal()
+        if account_routes.dispatch(self, route, user):
+            return
         if route == '/api/logout' and self.command == 'POST':
             self.app.access.logout(self.session_key())
             return self.reply(200, {'ok':True})
         if route == '/api/capabilities' and read:
             return self.reply(200, {'version':__version__, 'protocol':1, 'mode':'team' if self.app.access.config else 'personal',
                                    'model_enabled':self.app.encoder is not None, 'can_manage':full_manager(user),
+                                   'query_model_mode':self.app.query_model_mode,
                                    'can_scan':user.manage, 'model_fingerprint':getattr(self.app.encoder, 'fingerprint', None),
                                    'team_url':self.server.public_url if self.app.access.config else None})
         if route == '/api/library-folders':
@@ -608,16 +694,20 @@ class Handler(BaseHTTPRequestHandler):
         if route == '/api/libraries':
             if read:
                 libraries = self.allowed_libraries(user, details=True)
-                with self.app.lock:
-                    for row in libraries:
-                        if row['id'] in self.app.queued:
-                            row['status'] = 'scanning'
-                        elif row['id'] in self.app.failed_scans and row['status'] != 'offline':
-                            row['status'] = 'error'
-                        if self.app.access.config:
-                            if row['name'] == row['path']:
-                                row['name'] = '媒体片库'
-                            row.pop('path', None)
+                jobs = self.app.scan_jobs.latest_for(row['id'] for row in libraries)
+                for row in libraries:
+                    job = jobs.get(row['id'])
+                    if job is not None and row['status'] != 'offline':
+                        if job['status'] in ('running', 'pending', 'failed'):
+                            row['status'] = {'running':'scanning', 'pending':'queued', 'failed':'error'}[job['status']]
+                            if job['status'] == 'pending' and job['error']:
+                                row['status'] = 'error'
+                                row['scan_retry_at'] = job['available_at']
+                            row['scan_progress'] = job['progress']
+                    if self.app.access.config:
+                        if row['name'] == row['path']:
+                            row['name'] = '媒体片库'
+                        row.pop('path', None)
                 return self.reply(200, {'libraries':libraries})
             if not full_manager(user):
                 raise PermissionError('需要全库管理员权限。')
@@ -648,10 +738,12 @@ class Handler(BaseHTTPRequestHandler):
                 library = self.app.directories.register(self.app.catalog, path, key, self.principal)
             else:
                 library = self.app.catalog.add_library(str(path))
-            self.app.scan(library['id'])
+            job = self.app.scan(library['id'])
+            if library['status'] != 'offline':
+                library['status'] = 'scanning' if job['status'] == 'running' else 'queued'
             if self.app.access.config:
                 library.pop('path', None)
-            return self.reply(201, {'library':library})
+            return self.reply(201, {'library':library, 'job_id':job['id']})
         members = re.fullmatch(r'/api/libraries/([\w-]+)/members', route)
         if members:
             return self.library_members(members[1], user)
@@ -661,25 +753,41 @@ class Handler(BaseHTTPRequestHandler):
                 raise PermissionError('无此目录的管理权限。')
             if scan[1] not in {row['id'] for row in self.allowed_libraries(user)}:
                 raise KeyError()
-            self.app.scan(scan[1])
-            return self.reply(202, {'status':'scanning'})
+            job = self.app.scan(scan[1])
+            return self.reply(202, {'status':'scanning' if job['status'] == 'running' else 'queued', 'job_id':job['id']})
+        scan_status = re.fullmatch(r'/api/libraries/([\w-]+)/scan-status', route)
+        if scan_status and read:
+            if scan_status[1] not in {row['id'] for row in self.allowed_libraries(user)}:
+                raise KeyError()
+            jobs = self.app.scan_jobs.list_jobs(library_id=scan_status[1], limit=1)
+            if not jobs:
+                return self.reply(200, {'job': None})
+            job = jobs[0]
+            public = {key: job[key] for key in ('id', 'library_id', 'status', 'progress', 'attempts', 'retries', 'available_at')}
+            public['error'] = bool(job['error'])
+            return self.reply(200, {'job': public})
+        if route == '/api/browse' and self.command == 'POST':
+            return browse_page(self, user)
         if route == '/api/search' and self.command == 'POST':
             req = self.body()
             query = req.get('query',''); ids = req.get('library_ids',[]); limit=req.get('limit',60)
             if not isinstance(query,str) or len(query)>2048 or not isinstance(ids,list) or not all(isinstance(k,str) for k in ids) or type(limit) is not int or limit<1:
                 raise ValueError('查询参数无效。')
             allowed = [r['id'] for r in self.allowed_libraries(user) if not ids or r['id'] in ids]
-            options = {'encoder': self.app.encoder}
-            if self.app.candidate_index is not None:
-                options['candidate_index'] = self.app.candidate_index
-            hits = self.app.catalog.search(query, allowed, min(limit, 200), **options) if allowed else []
+            hits = self.app.search(query, allowed, min(limit, 200)) if allowed else []
+            if hits and self.app.access.config:
+                current = self.principal()
+                if current.account_id != user.account_id:
+                    raise PermissionError()
+                visible = {row['id'] for row in self.allowed_libraries(current)}
+                hits = [clip for clip in hits if clip['library_id'] in visible]
             return self.reply(200, {'results':[self.result(c) for c in hits]})
         if route == '/api/favorites/clips' and read:
             allowed = {row['id'] for row in self.allowed_libraries(user)}
             db = self.app.favorite_db()
             try:
                 records = db.execute('SELECT clip,library FROM favorite WHERE owner=? ORDER BY rowid DESC',
-                                     (user.name,)).fetchall()
+                                     (user.favorite_owner,)).fetchall()
             finally:
                 db.close()
             clips, unavailable = [], 0
@@ -698,7 +806,7 @@ class Handler(BaseHTTPRequestHandler):
             db=self.app.favorite_db()
             try:
                 if read:
-                    records=db.execute('SELECT clip,library FROM favorite WHERE owner=? ORDER BY rowid DESC',(user.name,))
+                    records=db.execute('SELECT clip,library FROM favorite WHERE owner=? ORDER BY rowid DESC',(user.favorite_owner,))
                     allowed = {row['id'] for row in self.allowed_libraries(user)}
                     return self.reply(200,{'ids':[clip for clip,lib in records if lib in allowed]})
                 req=self.body(); clip_id=req.get('id'); saved=req.get('saved')
@@ -706,12 +814,12 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('收藏参数无效。')
                 if saved:
                     clip=self.clip(clip_id,user)
-                    db.execute('INSERT OR IGNORE INTO favorite VALUES (?,?,?)',(user.name,clip_id,clip['library_id']))
+                    db.execute('INSERT OR IGNORE INTO favorite VALUES (?,?,?)',(user.favorite_owner,clip_id,clip['library_id']))
                 else:
-                    record = db.execute('SELECT library FROM favorite WHERE owner=? AND clip=?', (user.name, clip_id)).fetchone()
+                    record = db.execute('SELECT library FROM favorite WHERE owner=? AND clip=?', (user.favorite_owner, clip_id)).fetchone()
                     if self.app.access.config and record and record[0] not in {row['id'] for row in self.allowed_libraries(user)}:
                         raise KeyError(clip_id)
-                    db.execute('DELETE FROM favorite WHERE owner=? AND clip=?',(user.name,clip_id))
+                    db.execute('DELETE FROM favorite WHERE owner=? AND clip=?',(user.favorite_owner,clip_id))
                 db.commit()
                 return self.reply(200,{'saved':saved})
             finally:
@@ -786,7 +894,8 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, TypeError):
             self.reply(400,{'error':'请求参数无效。'})
         except Exception as exc:
-            print(f'请求处理失败: {type(exc).__name__}: {exc}', file=sys.stderr,flush=True)
+            detail = '语义查询模型编码失败。' if isinstance(exc, ModelError) else str(exc)
+            print(f'请求处理失败: {type(exc).__name__}: {detail}', file=sys.stderr,flush=True)
             self.reply(500,{'error':'操作失败，请检查服务日志。'})
 
     do_GET = run_request

@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 
+if [ "${1:-}" != init ]; then
+    unset wizard_admin_password wizard_admin_password_confirm
+fi
 if [ -z "${TRIM_APPDEST:-}" ]; then
     printf '%s\n' '缺少飞牛应用目录 TRIM_APPDEST。' >&2
     exit 1

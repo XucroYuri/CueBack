@@ -19,8 +19,9 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -996,6 +997,8 @@ _LIVE_MIN_CANDIDATES = 64
 _LIVE_MAX_CANDIDATES = 1024
 _LIVE_OVERSAMPLE = 8
 _LIVE_BATCH = 256
+_LIVE_MAX_QUEUE = 32
+_LIVE_MAX_REJECTED = 32
 
 
 @dataclass(frozen=True)
@@ -1023,6 +1026,13 @@ class _LiveIndex:
     memory_bytes: int
 
 
+@dataclass(frozen=True)
+class _LiveJob:
+    key: tuple[str, str]
+    scope: tuple[str, ...]
+    observation: _LiveObservation | None
+
+
 def _live_generations(db: sqlite3.Connection, libraries: tuple[str, ...],
                       fingerprint: str) -> tuple[_LiveGeneration, ...] | None:
     # VACUUM can reassign clip rowids without firing the generation triggers.
@@ -1044,8 +1054,30 @@ def _live_generations(db: sqlite3.Connection, libraries: tuple[str, ...],
     return snapshots if tuple(item.library for item in snapshots) == libraries else None
 
 
+def _open_live_reader(database: Path, *, check_same_thread: bool = True) -> sqlite3.Connection:
+    return sqlite3.connect(
+        database.as_uri() + "?mode=ro&cache=private", uri=True,
+        isolation_level=None, timeout=0.1, check_same_thread=check_same_thread,
+    )
+
+
+def _live_index_size(db: sqlite3.Connection, generation: _LiveGeneration) -> tuple[int, int]:
+    size = db.execute("""
+        SELECT count(*) FROM (
+            SELECT 1 FROM main.assets a CROSS JOIN main.clips c
+            ON c.asset_id=a.id AND c.kind='window'
+            WHERE a.library_id=? LIMIT ?
+        )
+    """, (generation.library, _LIVE_MAX_WINDOWS + 1)).fetchone()[0]
+    if size == 0 or size > _LIVE_MAX_WINDOWS:
+        raise VectorIndexError("Invalid live index size")
+    # Allow for vector bytes, HNSW links and USearch's native allocation blocks.
+    return size, _LIVE_INDEX_OVERHEAD + size * (generation.dimensions * 4 + 1024)
+
+
 def _build_live_index(db: sqlite3.Connection, library: str, fingerprint: str, dimensions: int,
-                      size: int, backend: _Backend) -> Any:
+                      size: int, backend: _Backend, *, stopped: threading.Event | None = None,
+                      check_memory: Callable[[int], None] | None = None) -> Any:
     np = backend.numpy
     index = backend.Index(ndim=dimensions, metric=_METRIC, dtype=_DTYPE, connectivity=32,
                           expansion_add=128, expansion_search=128, enable_key_lookups=False)
@@ -1059,6 +1091,8 @@ def _build_live_index(db: sqlite3.Connection, library: str, fingerprint: str, di
         WHERE a.library_id=?
     """, (dimensions * 4, fingerprint, library))) as cursor:
         while rows := cursor.fetchmany(_LIVE_BATCH):
+            if stopped is not None and stopped.is_set():
+                raise VectorIndexError("Live index build was stopped")
             keys = np.empty(len(rows), dtype=np.int64)
             matrix = np.empty((len(rows), dimensions), dtype=np.float32)
             for number, (key, blob) in enumerate(rows):
@@ -1070,6 +1104,8 @@ def _build_live_index(db: sqlite3.Connection, library: str, fingerprint: str, di
             if not np.allclose(lengths, 1.0, rtol=1e-3, atol=0):
                 raise VectorIndexError("Invalid window vector norm")
             index.add(keys.view(np.uint64), matrix, threads=1)
+            if check_memory is not None:
+                check_memory(int(getattr(index, "memory_usage", 0)))
     if len(index) != size:
         raise VectorIndexError("USearch did not index every window")
     return index
@@ -1100,22 +1136,39 @@ def _live_window_ids(db: sqlite3.Connection, library: str, fingerprint: str, ind
 class LiveCandidates:
     """Process-local USearch window candidates for an authorized catalog snapshot."""
 
-    def __init__(self, database: Path | str):
+    def __init__(self, database: Path | str, *, background: bool = False):
         self._database = Path(database).expanduser().resolve()
         self._lock = threading.Lock()
         self._observer: sqlite3.Connection | None = None
         self._signature: dict[str, list[int] | None] | None = None
         self._data_version: int | None = None
         self._indexes: OrderedDict[tuple[str, str], _LiveIndex] = OrderedDict()
-        self._closed = False
+        self._closed = threading.Event()
+        self._executor = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="cueback-vector")
+                          if background else None)
+        self._jobs: OrderedDict[tuple[str, str], _LiveJob] = OrderedDict()
+        self._active: _LiveJob | None = None
+        self._draining = False
+        self._backend_result: tuple[_Backend | None, str | None] | None = None
+        self._rejected: OrderedDict[tuple[tuple[str, str], tuple[str, ...] | None], None] = OrderedDict()
 
     def close(self) -> None:
         with self._lock:
-            self._closed = True
+            self._closed.set()
+            self._jobs.clear()
+        if self._executor is not None:
+            self._executor.shutdown(wait=True, cancel_futures=True)
+        with self._lock:
             self._reset_observer()
+            self._backend_result = None
+            self._draining = False
+
+    def _clear_indexes(self) -> None:
+        self._indexes.clear()
+        self._rejected.clear()
 
     def _reset_observer(self) -> None:
-        self._indexes.clear()
+        self._clear_indexes()
         self._signature = None
         self._data_version = None
         if self._observer is not None:
@@ -1129,15 +1182,19 @@ class LiveCandidates:
             self._reset_observer()
         if signature["database"] is None:
             raise VectorIndexError("Catalog database is unavailable")
-        if self._observer is None:
-            self._observer = sqlite3.connect(
-                self._database.as_uri() + "?mode=ro&cache=private", uri=True,
-                isolation_level=None, timeout=0.1, check_same_thread=False,
-            )
+        opening = self._observer is None
+        if opening:
+            self._observer = _open_live_reader(self._database, check_same_thread=False)
         observer = self._observer
         version = observer.execute("PRAGMA main.data_version").fetchone()[0]
+        if opening and signature["wal"] is None:
+            # A reader can create an empty WAL when opening an idle catalog.
+            initialized = _source_signature(self._database)
+            wal = initialized["wal"]
+            if wal is not None and wal[2] == 0 and initialized["database"] == signature["database"]:
+                signature = initialized
         if version != self._data_version:
-            self._indexes.clear()
+            self._clear_indexes()
         observer.execute("BEGIN")
         try:
             generations = _live_generations(observer, libraries, fingerprint)
@@ -1145,21 +1202,156 @@ class LiveCandidates:
             observer.execute("ROLLBACK")
         if (observer.execute("PRAGMA main.data_version").fetchone()[0] != version
                 or _source_signature(self._database) != signature):
-            raise VectorIndexError("Catalog changed while checking index freshness")
+            raise _SourceChanged("Catalog changed while checking index freshness")
         self._signature = signature
         self._data_version = version
         return _LiveObservation(observer, signature, version, generations)
 
     def _make_room(self, scoped_keys: set[tuple[str, str]], pending: dict[tuple[str, str], _LiveIndex],
-                   memory_bytes: int) -> None:
-        used = sum(entry.memory_bytes for entry in self._indexes.values())
-        used += sum(entry.memory_bytes for entry in pending.values())
+                   memory_bytes: int) -> bool:
+        pinned = [entry for key, entry in self._indexes.items() if key in scoped_keys]
+        used = sum(entry.memory_bytes for entry in pending.values())
+        if (len(pinned) + len(pending) >= _LIVE_MAX_INDEXES
+                or used + sum(entry.memory_bytes for entry in pinned) + memory_bytes > _LIVE_MAX_BYTES):
+            return False
+        used += sum(entry.memory_bytes for entry in self._indexes.values())
         while (len(self._indexes) + len(pending) >= _LIVE_MAX_INDEXES
                or used + memory_bytes > _LIVE_MAX_BYTES):
-            evict = next((key for key in self._indexes if key not in scoped_keys), None)
-            if evict is None:
-                raise VectorIndexError("Live index capacity exceeded")
+            evict = next(key for key in self._indexes if key not in scoped_keys)
             used -= self._indexes.pop(evict).memory_bytes
+        return True
+
+    def _observation_matches(self, observation: _LiveObservation) -> bool:
+        return (self._observer is observation.observer and self._signature == observation.signature
+                and self._data_version == observation.data_version)
+
+    def _is_rejected(self, job: _LiveJob) -> bool:
+        return (job.key, None) in self._rejected or (job.key, job.scope) in self._rejected
+
+    def _reject(self, key: tuple[str, str], scope: tuple[str, ...] | None = None) -> None:
+        self._rejected[key, scope] = None
+        if len(self._rejected) > _LIVE_MAX_REJECTED:
+            self._rejected.popitem(last=False)
+
+    def _schedule(self, job: _LiveJob) -> None:
+        key = job.key
+        if key in self._indexes or self._is_rejected(job):
+            return
+        prior = self._jobs.get(key)
+        if prior is None and self._active is not None and self._active.key == key:
+            prior = self._active
+        if prior is not None:
+            if prior.observation is None or prior.observation == job.observation:
+                return
+            if job.observation is None and self._observation_matches(prior.observation):
+                return
+        if key not in self._jobs and len(self._jobs) >= _LIVE_MAX_QUEUE:
+            return
+        self._jobs[key] = job
+        if not self._draining:
+            try:
+                self._executor.submit(self._drain)
+                self._draining = True
+            except RuntimeError:
+                self._jobs.pop(key, None)
+
+    def enqueue(self, library_id: str, fingerprint: str) -> None:
+        """Request optional prewarming for a server-selected library and model."""
+        if self._executor is None:
+            return
+        with self._lock:
+            if self._closed.is_set() or (self._backend_result is not None and self._backend_result[0] is None):
+                return
+            if self._observer is not None:
+                try:
+                    # A scan may have changed a cached library since the last search.
+                    if (_source_signature(self._database) != self._signature
+                            or self._observer.execute("PRAGMA main.data_version").fetchone()[0] != self._data_version):
+                        self._reset_observer()
+                except (OSError, sqlite3.Error):
+                    self._reset_observer()
+            self._schedule(_LiveJob((library_id, fingerprint), (library_id,), None))
+
+    def _drain(self) -> None:
+        if self._backend_result is None:
+            try:
+                backend_result = _load_backend()
+            except Exception as exc:
+                backend_result = None, str(exc)
+            with self._lock:
+                self._backend_result = backend_result
+        backend, _ = self._backend_result
+        while True:
+            with self._lock:
+                self._active = None
+                if backend is None or self._closed.is_set():
+                    self._jobs.clear()
+                if not self._jobs:
+                    self._draining = False
+                    return
+                _, job = self._jobs.popitem(last=False)
+                self._active = job
+            try:
+                self._build_job(job, backend)
+            except Exception:
+                # A failed read can be retried on a later request.
+                continue
+
+    def _build_job(self, job: _LiveJob, backend: _Backend) -> None:
+        library, fingerprint = job.key
+        with self._lock:
+            if self._closed.is_set():
+                return
+            before = self._observe((library,), fingerprint)
+            if (job.key in self._indexes or self._is_rejected(job)
+                    or (job.observation is not None and before != job.observation)):
+                return
+            if before.generations is None:
+                self._reject(job.key)
+                return
+            self._active = replace(job, observation=before)
+        generation, = before.generations
+        scoped_keys = {(scoped_library, fingerprint) for scoped_library in job.scope}
+
+        def reserve(memory_bytes: int) -> bool:
+            # The caller holds the lock. A single worker owns all graph allocations.
+            if self._closed.is_set() or self._observe((library,), fingerprint) != before:
+                return False
+            if self._make_room(scoped_keys, {}, memory_bytes):
+                return True
+            self._reject(job.key, job.scope)
+            return False
+
+        try:
+            with closing(_open_live_reader(self._database)) as db:
+                db.execute("BEGIN")
+                if _live_generations(db, (library,), fingerprint) != before.generations:
+                    return
+                size, estimate = _live_index_size(db, generation)
+                with self._lock:
+                    if not reserve(estimate):
+                        return
+                # Check for native growth beyond the estimate between batches.
+                def check_memory(memory_bytes: int) -> None:
+                    nonlocal estimate
+                    if memory_bytes > estimate:
+                        with self._lock:
+                            if not reserve(memory_bytes):
+                                raise _SourceChanged("Live index reservation cannot be extended")
+                            estimate = memory_bytes
+
+                index = _build_live_index(db, library, fingerprint, generation.dimensions,
+                                          size, backend, stopped=self._closed, check_memory=check_memory)
+            memory_bytes = max(estimate, int(getattr(index, "memory_usage", estimate)))
+            with self._lock:
+                if reserve(memory_bytes):
+                    self._indexes[job.key] = _LiveIndex(generation, index, memory_bytes)
+        except (OSError, sqlite3.Error, _SourceChanged):
+            raise
+        except Exception:
+            with self._lock:
+                if not self._closed.is_set() and self._observation_matches(before):
+                    self._reject(job.key)
 
     def window_ids(self, db: sqlite3.Connection, fingerprint: str, unit: Iterable[float],
                    limit: int) -> tuple[int, ...] | None:
@@ -1172,7 +1364,7 @@ class LiveCandidates:
         if count > _LIVE_MAX_CANDIDATES or not self._lock.acquire(blocking=False):
             return None
         try:
-            if self._closed or not db.in_transaction:
+            if self._closed.is_set() or not db.in_transaction:
                 return None
             database = db.execute("PRAGMA database_list").fetchone()[2]
             if not database or Path(database).resolve() != self._database:
@@ -1184,17 +1376,33 @@ class LiveCandidates:
                 return ()
             if len(libraries) > _LIVE_MAX_INDEXES:
                 return None
-            backend, _ = _load_backend()
-            if backend is None:
+            backend_result = _load_backend() if self._executor is None else self._backend_result
+            backend = backend_result[0] if backend_result is not None else None
+            if backend_result is not None and backend is None:
                 return None
             snapshot = _live_generations(db, libraries, fingerprint)
             before = self._observe(libraries, fingerprint)
             if snapshot is None or before.generations != snapshot:
                 return None
-            query = backend.numpy.asarray(unit, dtype=backend.numpy.float32)
-            if query.shape != (snapshot[0].dimensions,) or not backend.numpy.isfinite(query).all():
+
+            missing = []
+            for generation in snapshot:
+                key = generation.library, fingerprint
+                entry = self._indexes.get(key)
+                if entry is not None and entry.generation != generation:
+                    del self._indexes[key]
+                if key not in self._indexes:
+                    missing.append(generation)
+            if missing and self._executor is not None:
+                for generation in missing:
+                    observed = replace(before, generations=(generation,))
+                    self._schedule(_LiveJob((generation.library, fingerprint), libraries, observed))
                 return None
-            if not query.any():
+            if backend is None:
+                return None
+            query = backend.numpy.asarray(unit, dtype=backend.numpy.float32)
+            if (query.shape != (snapshot[0].dimensions,) or not backend.numpy.isfinite(query).all()
+                    or not query.any()):
                 return None
 
             scoped_keys = {(library, fingerprint) for library in libraries}
@@ -1203,29 +1411,25 @@ class LiveCandidates:
             for generation in snapshot:
                 key = generation.library, fingerprint
                 entry = self._indexes.get(key)
-                if entry is not None and entry.generation != generation:
-                    del self._indexes[key]
-                    entry = None
                 if entry is None:
-                    size = db.execute("""
-                        SELECT count(*) FROM (
-                            SELECT 1 FROM main.assets a CROSS JOIN main.clips c
-                            ON c.asset_id=a.id AND c.kind='window'
-                            WHERE a.library_id=? LIMIT ?
-                        )
-                    """, (generation.library, _LIVE_MAX_WINDOWS + 1)).fetchone()[0]
-                    if size == 0 or size > _LIVE_MAX_WINDOWS:
+                    size, estimate = _live_index_size(db, generation)
+                    if not self._make_room(scoped_keys, pending, estimate):
                         return None
-                    # Allow for vector bytes, HNSW links and USearch's native allocation blocks.
-                    estimate = _LIVE_INDEX_OVERHEAD + size * (generation.dimensions * 4 + 1024)
-                    self._make_room(scoped_keys, pending, estimate)
                     index = _build_live_index(db, generation.library, fingerprint, generation.dimensions,
                                               size, backend)
                     memory_bytes = max(estimate, int(getattr(index, "memory_usage", estimate)))
-                    self._make_room(scoped_keys, pending, memory_bytes)
+                    if not self._make_room(scoped_keys, pending, memory_bytes):
+                        return None
                     entry = pending[key] = _LiveIndex(generation, index, memory_bytes)
-                candidates.extend(_live_window_ids(db, generation.library, fingerprint, entry.index,
-                                                   query, count, backend))
+                try:
+                    candidates.extend(_live_window_ids(db, generation.library, fingerprint, entry.index,
+                                                       query, count, backend))
+                except VectorIndexError:
+                    if self._executor is None:
+                        raise
+                    del self._indexes[key]
+                    self._reject(key)
+                    return None
 
             # Publish only after the fresh catalog still agrees with the ranking snapshot.
             if self._observe(libraries, fingerprint) != before:

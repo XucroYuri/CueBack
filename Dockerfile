@@ -28,7 +28,7 @@ RUN groupadd --gid 10001 cueback \
 
 WORKDIR /app
 COPY cueback/*.py ./cueback/
-COPY cueback/web/index.html cueback/web/app.js cueback/web/style.css ./cueback/web/
+COPY cueback/web/*.html cueback/web/*.js cueback/web/*.css ./cueback/web/
 RUN chmod 0444 /app/cueback/*.py /app/cueback/web/*
 USER 10001:10001
 EXPOSE 8312/tcp

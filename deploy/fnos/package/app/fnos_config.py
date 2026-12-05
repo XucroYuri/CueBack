@@ -16,11 +16,12 @@ import tempfile
 from urllib.parse import urlsplit
 
 from cueback.access import Access
+from cueback.accounts import checked_name, hash_password
 from cueback.media import inspect_path
 
 DEFAULTS = {
     'host': '127.0.0.1', 'port': 8312, 'public_url': '', 'allow_insecure_lan': False,
-    'model': '', 'data_dir': '', 'tls_cert': '', 'tls_key': '',
+    'model': '', 'data_dir': '', 'tls_cert': '', 'tls_key': '', 'separate_query_model': False,
 }
 CONFIGS = ('team.json', 'server.json')
 PENDING = '.first-install'
@@ -37,6 +38,7 @@ def json_write(path, value):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode='w', encoding='utf-8') as stream:
         name = Path(stream.name)
         try:
+            os.fchmod(stream.fileno(), 0o600)
             json.dump(value, stream, ensure_ascii=False, indent=2)
             stream.write('\n')
             stream.close()
@@ -207,15 +209,34 @@ def absolute_path(value, label):
     return path
 
 
-def check_grant(path, label, var):
+class GrantRequired(ValueError):
+    pass
+
+
+def path_error(message, error):
+    if isinstance(error, PermissionError) or getattr(error, 'errno', None) == errno.EROFS:
+        return GrantRequired(message)
+    return ValueError(message)
+
+
+def checked_path(path, label, var, check_files):
+    # Deferred installation checks path syntax and overlap without following the path.
+    lexical = Path(os.path.normpath(path))
+    if not check_files:
+        return lexical
     keys = ('TRIM_DATA_ACCESSIBLE_PATHS', 'TRIM_DATA_SHARE_PATHS')
-    if any(key in os.environ for key in keys):
-        grants = [var, *(Path(p) for key in keys for p in os.environ.get(key, '').split(':') if p.startswith('/'))]
-        if not any(path.resolve().is_relative_to(grant.resolve()) for grant in grants):
-            raise ValueError(f'{label}未获授权。请在应用设置 → 授权目录添加对应目录，再检查配置。')
+    grants = [var, *(Path(p) for key in keys for p in os.environ.get(key, '').split(':') if p.startswith('/'))]
+    package_var = os.environ.get('TRIM_PKGVAR', '')
+    if package_var.startswith('/'):
+        grants.append(Path(package_var))  # fnOS also exposes the package directory through a symlink.
+    if any(lexical.is_relative_to(grant) or lexical.is_relative_to(grant.resolve()) for grant in grants):
+        resolved = path.resolve()
+        if any(resolved.is_relative_to(grant.resolve()) for grant in grants):
+            return resolved
+    raise GrantRequired(f'{label}未获授权。请在应用设置 → 授权目录添加对应目录，再检查配置。')
 
 
-def settings_args(etc, var, *, stage=None, check_files=True, probe=False):
+def settings_args(etc, var, *, stage=None, check_files=True, probe=False, extra_root=''):
     def config(name):
         return stage / name if stage and (stage / name).is_file() else etc / name
 
@@ -230,30 +251,28 @@ def settings_args(etc, var, *, stage=None, check_files=True, probe=False):
     fresh = stage is not None and all((stage / name).is_file() for name in CONFIGS)
     team = config('team.json')
     roots = Access(team).settings().get('roots', [])
+    if extra_root and extra_root not in roots:
+        roots.append(extra_root)
     data = absolute_path(settings['data_dir'], '数据目录') if settings['data_dir'] else var / 'data'
-    data = data.resolve()
+    data = checked_path(data, '数据目录', var, check_files)
     if fresh:
         internal = (etc, var / 'control', Path(__file__).resolve().parent)
         if any(data.is_relative_to(path) or path.is_relative_to(data) for path in internal):
             raise ValueError('持久数据目录须与应用安装、配置和运行控制目录分开。')
     for root_name in roots:
         root = absolute_path(root_name, '媒体根目录')
-        resolved = root.resolve()
+        resolved = checked_path(root, '媒体根目录', var, check_files)
         if data.is_relative_to(resolved) or resolved.is_relative_to(data):
             raise ValueError('媒体根目录与持久数据目录须分开，不能相同或互相包含。')
         if check_files:
-            if fresh:
-                check_grant(root, '媒体根目录', var)
             try:
                 inspect_path(root, directory=True)
                 with os.scandir(root):
                     if not os.access(root, os.X_OK):
                         raise PermissionError()
             except OSError as exc:
-                raise ValueError(f'媒体根目录不可用：{root}。请检查挂载、符号链接及 cueback_team 的读取和遍历权限。') from exc
+                raise path_error(f'媒体根目录不可用：{root}。请检查挂载、符号链接及 cueback_team 的读取和遍历权限。', exc) from exc
     if check_files:
-        if fresh and settings['data_dir']:
-            check_grant(data, '数据目录', var)
         try:
             # The service creates its private default on first start. Installation
             # can probe the parent without leaving a data directory on failure.
@@ -263,7 +282,7 @@ def settings_args(etc, var, *, stage=None, check_files=True, probe=False):
             if fresh and any(os.path.lexists(data / name) for name in SERVICE_DATA):
                 raise ValueError('数据目录已有 CueBack 数据。请恢复原配置、升级已有应用，或选择新的数据目录。')
         except OSError as exc:
-            raise ValueError(f'数据目录不可写：{data}。请先创建目录，并授予 cueback_team 读写权限。') from exc
+            raise path_error(f'数据目录不可写：{data}。请先创建目录，并授予 cueback_team 读写权限。', exc) from exc
     args = ['serve', '--team-config', str(team), '--data-dir', str(data), '--host', str(host), '--port', str(port)]
     if settings['public_url']:
         args += ['--public-url', settings['public_url']]
@@ -274,31 +293,33 @@ def settings_args(etc, var, *, stage=None, check_files=True, probe=False):
         if model.suffix.lower() != '.litertlm':
             raise ValueError('模型应指向可读取的 EmbeddingGemma 2 .litertlm 普通文件。')
         if check_files:
-            if fresh:
-                check_grant(model, '模型目录', var)
+            model = checked_path(model, '模型目录', var, True)
             try:
                 if not model.is_file():
                     raise FileNotFoundError()
                 with model.open('rb'):
                     pass
             except OSError as exc:
-                raise ValueError(f'模型文件不可读：{model}。请检查模型路径并授权其所在目录。') from exc
+                raise path_error(f'模型文件不可读：{model}。请检查模型路径并授权其所在目录。', exc) from exc
             if fresh:
                 check_model(model, var)
         args += ['--model', str(model)]
+    if settings['separate_query_model']:
+        if not settings['model']:
+            raise ValueError('独立查询模型需要配置 model。')
+        args.append('--separate-query-model')
     if settings['tls_cert']:
         cert = absolute_path(settings['tls_cert'], 'TLS 证书')
         key = absolute_path(settings['tls_key'], 'TLS 私钥')
         if check_files:
-            if fresh:
-                check_grant(cert, '证书目录', var)
-                check_grant(key, '私钥目录', var)
+            cert = checked_path(cert, '证书目录', var, True)
+            key = checked_path(key, '私钥目录', var, True)
             try:
                 if not (cert.is_file() and key.is_file()):
                     raise FileNotFoundError()
                 ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key, password='')
             except (OSError, ValueError) as exc:
-                raise ValueError('TLS 证书或私钥不可用，请检查授权及 PEM 格式，并使用匹配的无口令私钥。') from exc
+                raise path_error('TLS 证书或私钥不可用，请检查授权及 PEM 格式，并使用匹配的无口令私钥。', exc) from exc
         args += ['--cert', str(cert), '--key', str(key)]
     if probe:
         probe_listener(host, port, local_only=fresh and settings['allow_insecure_lan'])
@@ -358,14 +379,46 @@ def publish(etc, stage):
     stage.rmdir()
 
 
-def finish_pending(etc, var):
+def finish_pending(etc, var, *, extra_root=''):
     stage = pending_stage(etc)
     if stage is not None:
-        _, entry = settings_args(etc, var, stage=stage, probe=True)
+        _, entry = settings_args(etc, var, stage=stage, probe=True, extra_root=extra_root)
         publish(etc, stage)
         print(f'配置已生效。服务启动后的入口为 {entry}')
         return entry
     return None
+
+
+def add_media_root(etc, var, value):
+    root = str(absolute_path(value, '媒体根目录'))
+    team = etc / 'team.json'
+    config = json.loads(team.read_text(encoding='utf-8'))
+    roots = config.setdefault('roots', [])
+    if root not in roots:
+        settings_args(etc, var, extra_root=root)
+        roots.append(root)
+        json_write(team, config)
+
+
+def wizard_admin():
+    name = checked_name(os.environ.get('wizard_admin_username', 'admin'))
+    password = os.environ.pop('wizard_admin_password', '')
+    confirmation = os.environ.pop('wizard_admin_password_confirm', '')
+    digest = os.environ.get('wizard_admin_sha256', '')
+    admin = {'name': name, 'libraries': ['*'], 'manage': True}
+    if digest:
+        if not re.fullmatch(r'[a-fA-F0-9]{64}', digest):
+            raise ValueError('旧环境文件的 wizard_admin_sha256 需要 64 位十六进制摘要。')
+        admin['token_sha256'] = digest.lower()
+    if password or confirmation:
+        if not password or not confirmation:
+            raise ValueError('请填写管理员密码和确认密码。')
+        if password != confirmation:
+            raise ValueError('两次输入的管理员密码不一致。')
+        admin['password_hash'] = hash_password(password)
+    elif not digest:
+        raise ValueError('请填写管理员密码和确认密码。旧环境文件可使用 wizard_admin_sha256 摘要。')
+    return admin
 
 
 def initialize(etc, var):
@@ -380,22 +433,19 @@ def initialize(etc, var):
     if not missing:
         return
     fresh = len(missing) == len(CONFIGS)
-    timing = (os.environ.get('wizard_path_check') or 'now') if fresh else 'now'
+    timing = (os.environ.get('wizard_path_check') or 'after_grant') if fresh else 'now'
     if timing not in ('now', 'after_grant'):
         raise ValueError('请选择安装时核验，或安装授权后核验。')
-    deferred = timing == 'after_grant'
+    path_fields = ('wizard_media_root', 'wizard_model', 'wizard_data_dir', 'wizard_tls_cert', 'wizard_tls_key')
+    deferred = timing == 'after_grant' and any(os.environ.get(field) for field in path_fields)
     with tempfile.TemporaryDirectory(dir=etc) as folder:
         stage = Path(folder) / 'setup'
         stage.mkdir(mode=0o700)
         if 'team.json' in missing:
-            digest = os.environ.get('wizard_admin_sha256', '')
-            if not re.fullmatch(r'[a-fA-F0-9]{64}', digest):
-                raise ValueError('请在安装向导中填写管理员 token_sha256（64 位十六进制）。')
+            admin = wizard_admin()
             raw = os.environ.get('wizard_media_root', '') if fresh else ''
             roots = [str(absolute_path(raw, '媒体根目录'))] if raw else []
-            json_write(stage / 'team.json', {'roots': roots, 'users': [
-                {'name': 'admin', 'token_sha256': digest.lower(), 'libraries': ['*'], 'manage': True},
-            ]})
+            json_write(stage / 'team.json', {'roots': roots, 'users': [admin]})
         if 'server.json' in missing:
             json_write(stage / 'server.json', wizard_server() if fresh else DEFAULTS)
         if fresh:

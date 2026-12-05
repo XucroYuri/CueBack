@@ -1,0 +1,512 @@
+"""Generated contracts for release packaging, media identity, and scan intervals."""
+from http.cookiejar import CookieJar
+import hashlib
+import json
+import math
+import os
+import struct
+import unicodedata
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+from urllib.parse import urlencode
+from urllib.request import HTTPCookieProcessor, Request, build_opener
+
+try:
+    from hypothesis import example, given, settings, strategies as st
+    import yaml
+    import z3
+except ImportError as exc:
+    raise unittest.SkipTest('install requirements-properties.txt to run the property suite') from exc
+
+from cueback import catalog, embedding
+from cueback.access import Principal
+from cueback.catalog import Catalog
+from cueback.media import file_signature, inspect_handle, inspect_path, pin_source
+from cueback.server import Application, Server, byte_range, full_manager, valid_directory_path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class HistoricalRegressions(unittest.TestCase):
+    def test_each_mac_installer_matrix_row_retains_the_application_bundle(self):
+        workflow = yaml.safe_load((ROOT / '.github/workflows/desktop.yml').read_text(encoding='utf-8'))
+        for job in ('bundle', 'team-bundle'):
+            matrix = workflow['jobs'][job]['strategy']['matrix']['include']
+            apple = [row for row in matrix if row['target'].endswith('-apple-darwin')]
+            self.assertTrue({'aarch64-apple-darwin', 'x86_64-apple-darwin'} <= {r['target'] for r in apple})
+            for row in apple:
+                with self.subTest(job=job, target=row['target']):
+                    self.assertTrue({'app', 'dmg'} <= set(row['bundle'].split(',')))
+                    self.assertTrue(row['artifact'].endswith('*.dmg'))
+
+    @settings(max_examples=32, deadline=None)
+    @given(name=st.text(alphabet='abcXYZ09片段é🎥', min_size=1, max_size=12), data=st.binary(max_size=4096))
+    def test_path_handle_hash_and_model_agree_on_media_revision(self, name, data):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            source = root / ('clip-' + name + '.mp4')
+            source.write_bytes(data)
+            expected = file_signature(inspect_path(source))
+            self.assertEqual(catalog._media_hash(source, expected), hashlib.sha256(data).hexdigest())
+            with pin_source({'path': str(source), 'file_sig': expected}) as (clip, options):
+                self.assertEqual(embedding._pinned_signature(options), expected)
+                if os.name == 'nt':
+                    self.assertEqual(clip['path'], embedding.WINDOWS_FD_INPUT)
+                    self.assertEqual(file_signature(inspect_handle(options['stdin'])), expected)
+                    self.assertEqual(options['stdin'].read(), data)
+                else:
+                    self.assertEqual(Path(clip['path']).read_bytes(), data)
+                embedding._rewind_source(options)
+            if os.name == 'nt':
+                alias = source.with_name(source.name.swapcase())
+                if alias.exists():  # Windows directories can also have per-directory case sensitivity.
+                    self.assertEqual(file_signature(inspect_path(alias)), expected)
+            fields = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
+            original = inspect_path(source)
+            for field in fields:
+                changed = SimpleNamespace(**{key: getattr(original, key) + (key == field) for key in fields})
+                with patch.object(catalog, 'inspect_handle', side_effect=[original, changed]), self.assertRaises(FileNotFoundError):
+                    catalog._media_hash(source, expected)
+            source.write_bytes(data + b'!')
+            with self.assertRaises(FileNotFoundError):
+                catalog._media_hash(source, expected)
+            encoder = embedding._Encoder(Mock(), Mock(), 'fixture', 'ffmpeg', 'ffprobe')
+            with patch.object(embedding, '_streams') as probe, self.assertRaises(embedding.EmbeddingError):
+                encoder._encode_clip_for_catalog(source, 0, 1000, expected_file_sig=expected)
+            probe.assert_not_called()
+
+
+class IntervalContracts(unittest.TestCase):
+    @given(duration=st.integers(min_value=1, max_value=8_000_000))
+    @example(duration=15999)
+    @example(duration=16000)
+    @example(duration=16001)
+    @example(duration=24001)
+    def test_windows_match_the_closed_form(self, duration):
+        last = max(0, duration - 16000)
+        count = (last + 7999) // 8000
+        expected = [(8000*i, 8000*i + 16000) for i in range(count)] + [(last, duration)]
+        self.assertEqual(list(catalog._windows(duration)), expected)
+
+    def test_window_geometry_has_no_integer_counterexample(self):
+        # Match range(0, last, 8000) followed by (last, duration).
+        duration, i = z3.Ints('duration i')
+        last = z3.If(duration > 16000, duration - 16000, 0)
+        count = (last + 7999) / 8000
+        start = lambda k: z3.If(k < count, k * 8000, last)
+        end = lambda k: z3.If(k < count, k * 8000 + 16000, duration)
+        solver = z3.Solver()
+        solver.add(duration > 0, i >= 0, i <= count)
+        properties = [start(0) == 0, end(count) == duration,
+                      start(i) >= 0, start(i) < end(i), end(i) <= duration,
+                      end(i) - start(i) <= 16000,
+                      z3.Implies(i < count, z3.And(start(i) < start(i+1), start(i+1) <= end(i)))]
+        solver.add(z3.Not(z3.And(*properties)))
+        self.assertEqual(solver.check(), z3.unsat)
+
+    @given(size=st.integers(1, 100_000), a=st.integers(0, 200_000), b=st.integers(0, 200_000))
+    def test_http_ranges_match_python_half_open_intervals(self, size, a, b):
+        for header, left, right in ((f'bytes={a}-{b}', a, min(size, b+1)),
+                                    (f'bytes={a}-', a, size),
+                                    (f'bytes=-{b}', max(0, size-b), size)):
+            if left < right:
+                self.assertEqual(byte_range(header, size), (left, right, True))
+            else:
+                with self.assertRaises(ValueError):
+                    byte_range(header, size)
+
+
+def _rank(lexical, similarity):
+    """Same arithmetic as the SQL ORDER BY in catalog._ranked_rows."""
+    if lexical > 0:
+        return lexical + 0.9 * max(0.0, 0.0 if similarity is None else similarity)
+    return 0.9 * similarity
+
+
+class RankingContracts(unittest.TestCase):
+    def test_exact_phrase_outranks_every_visual_only_hit(self):
+        supported, visual = z3.Reals('supported visual')
+        exact = 1 + z3.Q(9, 10) * z3.If(supported > 0, supported, 0)
+        lone = z3.Q(9, 10) * visual
+        solver = z3.Solver()
+        solver.add(supported >= -1, supported <= 1, visual > 0, visual <= 1, exact <= lone)
+        self.assertEqual(solver.check(), z3.unsat)
+        scorer = catalog._lexical_scorer('窗边的两人')
+        self.assertEqual(scorer('窗边的两人靠近'), 1.0)
+
+    def test_partial_lexical_hit_can_rank_below_a_visual_match(self):
+        # The full phrase is absent, so one of two terms scores 0.375. A lone
+        # visual match of cosine 0.9 scores 0.81 and therefore ranks higher.
+        self.assertEqual(catalog._lexical_scorer('blue train')('blue platform'), 0.375)
+        self.assertLess(_rank(0.375, None), _rank(0.0, 0.9))
+
+    def test_retained_windows_need_not_be_pairwise_disjoint(self):
+        # Half-overlap suppression does not imply disjoint intervals.
+        self.assertFalse(catalog._overlaps(9_000, 19_000, ((0, 10_000),)))
+        self.assertTrue(catalog._overlaps(5_000, 15_000, ((0, 10_000),)))
+
+    def test_overlap_rule_is_symmetric_and_keeps_nested_intervals(self):
+        a0, a1, b0, b1 = z3.Ints('a0 a1 b0 b1')
+
+        def overlaps(x0, x1, y0, y1):
+            overlap = z3.If(x1 < y1, x1, y1) - z3.If(x0 > y0, x0, y0)
+            shorter = z3.If(x1 - x0 < y1 - y0, x1 - x0, y1 - y0)
+            return 2 * overlap >= shorter
+
+        solver = z3.Solver()
+        solver.add(a0 < a1, b0 < b1, overlaps(a0, a1, b0, b1) != overlaps(b0, b1, a0, a1))
+        self.assertEqual(solver.check(), z3.unsat)
+        nested = z3.Solver()
+        nested.add(a0 <= b0, b1 <= a1, b0 < b1, z3.Not(overlaps(a0, a1, b0, b1)))
+        self.assertEqual(nested.check(), z3.unsat)
+
+    @given(a=st.integers(0, 50_000), b=st.integers(1, 50_000),
+           c=st.integers(0, 50_000), d=st.integers(1, 50_000))
+    def test_overlap_implementation_matches_the_integer_rule(self, a, b, c, d):
+        start, end = a, a + b
+        left, right = c, c + d
+        overlap = min(end, right) - max(start, left)
+        expected = overlap > 0 and 2 * overlap >= min(end - start, right - left)
+        self.assertEqual(catalog._overlaps(start, end, ((left, right),)), expected)
+
+    def test_overlap_relation_is_not_transitive(self):
+        self.assertTrue(catalog._overlaps(5, 15, ((0, 10),)))
+        self.assertTrue(catalog._overlaps(10, 20, ((5, 15),)))
+        self.assertFalse(catalog._overlaps(10, 20, ((0, 10),)))
+
+    def test_preview_preroll_is_at_most_three_seconds(self):
+        start = z3.Int('start')
+        play = z3.If(start >= 3000, start - 3000, 0)
+        bounds = z3.Solver()
+        bounds.add(start >= 0, z3.Or(play < 0, play > start, start - play > 3000))
+        self.assertEqual(bounds.check(), z3.unsat)
+        shorter = z3.Solver()
+        shorter.add(start >= 0, start - play < 3000)
+        self.assertEqual(shorter.check(), z3.sat)
+        row = {'kind': 'window', 'start_ms': 1000, 'end_ms': 2000, 'duration_ms': 5000,
+               'id': 'clip', 'library_id': 'library', 'asset_id': 'asset',
+               'revision': 'revision', 'title': 'title', 'evidence': 'window'}
+        self.assertEqual(catalog._result(row)['play_start_ms'], 0)
+
+
+class SearchScopeContracts(unittest.TestCase):
+    def test_catalog_does_not_encode_before_any_vector_exists(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            media = root / 'media'
+            media.mkdir()
+            (media / 'scene.mp4').write_bytes(b'not a decoded movie')
+            library = Catalog(root / 'data')
+            library_id = library.add_library(str(media))['id']
+            with patch('cueback.catalog._duration_ms', return_value=1000):
+                self.assertEqual(library.scan(library_id)['asset_count'], 1)
+            encoder = Mock(fingerprint='no-vectors')
+            hits = library.search('scene', [library_id], 5, encoder)
+            encoder.encode_query.assert_not_called()
+            self.assertTrue(hits)
+
+    def test_empty_library_list_means_none_in_catalog_and_all_over_http(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            media = root / 'media'
+            media.mkdir()
+            app = Application(root / 'data')
+            library_id = app.catalog.add_library(str(media))['id']
+            server = Server(('127.0.0.1', 0), app)
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                client = build_opener(HTTPCookieProcessor(CookieJar()))
+                client.open(server.public_url + '/launch?' + urlencode({'ticket': app.access.ticket}))
+                with patch.object(app.catalog, 'search', return_value=[]) as search:
+                    request = Request(server.public_url + '/api/search',
+                                      data=json.dumps({'query': '蓝色', 'library_ids': []}).encode(),
+                                      headers={'Content-Type': 'application/json'})
+                    self.assertEqual(client.open(request, timeout=5).status, 200)
+                self.assertEqual(search.call_args.args[1], [library_id])
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
+                app.close()
+            encoder = Mock(fingerprint='unused')
+            self.assertEqual(Catalog(root / 'data').search('蓝色', [], 5, encoder), [])
+            encoder.encode_query.assert_not_called()
+
+
+class LexicalScoreContracts(unittest.TestCase):
+    def test_nonempty_scores_stay_between_zero_and_one(self):
+        covered, total = z3.Ints('covered total')
+        partial = z3.Q(3, 4) * z3.ToReal(covered) / z3.ToReal(total)
+        bounds = z3.Solver()
+        bounds.add(total >= 1, covered >= 0, covered <= total,
+                   z3.Or(partial < 0, partial > z3.Q(3, 4)))
+        self.assertEqual(bounds.check(), z3.unsat)
+        phrase = z3.Solver()
+        phrase.add(z3.Q(3, 4) >= 1)
+        self.assertEqual(phrase.check(), z3.unsat)
+
+    @given(query=st.text(max_size=12), title=st.text(max_size=24))
+    def test_generated_scores_match_the_proven_cases(self, query, title):
+        score = catalog._lexical_scorer(query)(title)
+        phrase = catalog._normalized(query)
+        if not phrase:
+            self.assertEqual(score, 1.0)
+        elif phrase in catalog._normalized(title):
+            self.assertEqual(score, 1.0)
+        else:
+            self.assertGreaterEqual(score, 0.0)
+            self.assertLessEqual(score, 0.75)
+
+    def test_blank_scorer_matches_everything_but_search_does_not_use_it(self):
+        self.assertEqual(catalog._lexical_scorer('   ')('任意片名'), 1.0)
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            media = root / 'media'
+            media.mkdir()
+            (media / 'scene.mp4').write_bytes(b'fixture')
+            library = Catalog(root / 'data')
+            library_id = library.add_library(str(media))['id']
+            with patch('cueback.catalog._duration_ms', return_value=1000):
+                library.scan(library_id)
+            encoder = Mock(fingerprint='blank-query')
+            hits = library.search('   ', [library_id], 5, encoder)
+            encoder.encode_query.assert_not_called()
+            self.assertEqual([hit['kind'] for hit in hits], ['window'])
+
+
+def _candidate(**values):
+    values.setdefault('library_id', 'library')
+    values.setdefault('revision', 'revision')
+    values.setdefault('title', 'title')
+    values.setdefault('duration_ms', 60_000)
+    values.setdefault('evidence', 'window')
+    values.setdefault('kind', 'window')
+    values.setdefault('lex', 0)
+    values.setdefault('similarity', 1)
+    return values
+
+
+class ResultBoundContracts(unittest.TestCase):
+    def test_clamped_cosine_stays_inside_the_unit_interval(self):
+        dot = z3.Real('dot')
+        clamped = z3.If(dot > 1, z3.RealVal(1), z3.If(dot < -1, z3.RealVal(-1), dot))
+        outside = z3.Solver()
+        outside.add(z3.Or(clamped < -1, clamped > 1))
+        self.assertEqual(outside.check(), z3.unsat)
+
+    def test_float32_rounding_can_exceed_one_before_clamping(self):
+        value = 1 / 20_000
+        stored = struct.unpack('<2f', struct.pack('<2f', value, math.sqrt(1 - value * value)))
+        raw = math.fsum(item * item for item in stored)
+        self.assertGreater(raw, 1.0)
+        self.assertEqual(min(1.0, max(-1.0, raw)), 1.0)
+
+    def test_overlap_removal_keeps_a_later_lower_ranked_window(self):
+        rows = [
+            _candidate(id='high', asset_id='film', start_ms=0, end_ms=10_000),
+            _candidate(id='middle', asset_id='film', start_ms=5_000, end_ms=15_000),
+            _candidate(id='later', asset_id='film', start_ms=20_000, end_ms=30_000),
+        ]
+        with patch('cueback.catalog._current_path', return_value=Path('scene.mp4')):
+            selected = catalog._select_results(rows, '', 2)
+        self.assertEqual([row['id'] for row in selected], ['high', 'later'])
+
+    @given(limit=st.integers(1, 5),
+           starts=st.lists(st.integers(0, 40_000), min_size=1, max_size=8),
+           widths=st.lists(st.integers(1, 16_000), min_size=1, max_size=8))
+    def test_selected_count_and_remaining_windows_obey_the_overlap_rule(self, limit, starts, widths):
+        count = min(len(starts), len(widths))
+        rows = [_candidate(id=f'clip-{index}', asset_id='film', start_ms=starts[index],
+                           end_ms=starts[index] + widths[index]) for index in range(count)]
+        with patch('cueback.catalog._current_path', return_value=Path('scene.mp4')):
+            selected = catalog._select_results(rows, '', limit)
+        self.assertLessEqual(len(selected), limit)
+        ranges = [(row['start_ms'], row['end_ms']) for row in selected]
+        for index, (start, end) in enumerate(ranges):
+            self.assertFalse(catalog._overlaps(start, end, ranges[:index]))
+
+
+def _manual_range_accepted(start, end, duration):
+    try:
+        catalog._manual_range(start, end, duration)
+    except ValueError:
+        return False
+    return True
+
+
+class ManualRangeContracts(unittest.TestCase):
+    def test_accepted_ranges_have_exact_integer_bounds(self):
+        start, end, duration = z3.Ints('start end duration')
+        length = end - start
+        accepted = z3.And(start >= 0, end >= 0, length >= 1, end <= duration, length <= 120_000)
+        outside = z3.Solver()
+        outside.add(accepted, z3.Not(z3.And(
+            start >= 0, start < end, end <= duration, length >= 1, length <= 120_000)))
+        self.assertEqual(outside.check(), z3.unsat)
+        impossible = z3.Solver()
+        impossible.add(duration < 1, accepted)
+        self.assertEqual(impossible.check(), z3.unsat)
+
+    def test_a_film_longer_than_two_minutes_cannot_be_one_manual_clip(self):
+        self.assertFalse(_manual_range_accepted(0, 120_001, 120_001))
+        self.assertTrue(_manual_range_accepted(0, 120_000, 120_001))
+        with self.assertRaises(ValueError):
+            catalog._manual_range(True, 2, 10)
+
+    @given(start=st.integers(-10, 130_000), length=st.integers(-5, 130_000),
+           extra=st.integers(0, 20_000))
+    def test_generated_ranges_match_the_integer_predicate(self, start, length, extra):
+        end = start + length
+        duration = max(start, end, 0) + extra
+        expected = (type(start) is int and type(end) is int and start >= 0 and end >= 0
+                    and end - start >= 1 and end <= duration and end - start <= 120_000)
+        self.assertEqual(_manual_range_accepted(start, end, duration), expected)
+
+
+class AccessContracts(unittest.TestCase):
+    def test_access_is_exactly_one_of_three_grants(self):
+        wildcard, listed, workspace = z3.Bools('wildcard listed workspace')
+        allowed = z3.Or(wildcard, listed, workspace)
+        missing = z3.Solver()
+        missing.add(wildcard, z3.Not(allowed))
+        self.assertEqual(missing.check(), z3.unsat)
+        extra = z3.Solver()
+        extra.add(z3.Not(wildcard), z3.Not(listed), z3.Not(workspace), allowed)
+        self.assertEqual(extra.check(), z3.unsat)
+
+    def test_empty_grants_do_not_mean_every_library(self):
+        user = Principal('editor', (), False)
+        self.assertFalse(user.allows('library-a'))
+        self.assertFalse(full_manager(user))
+        scoped_admin = Principal('scoped-admin', ('library-a',), True)
+        self.assertTrue(scoped_admin.allows('library-a'))
+        self.assertFalse(scoped_admin.allows('library-b'))
+        self.assertFalse(full_manager(scoped_admin))
+
+    @given(library=st.text(min_size=1, max_size=24))
+    def test_wildcard_allows_every_generated_library(self, library):
+        admin = Principal('admin', ('*',), True)
+        self.assertTrue(admin.fixed(library))
+        self.assertTrue(admin.allows(library))
+        self.assertTrue(full_manager(admin))
+        delegated = Principal('editor', (), False, {library: 'root-key'})
+        self.assertTrue(delegated.allows(library))
+        self.assertFalse(delegated.allows(library + '-other'))
+        self.assertFalse(full_manager(delegated))
+
+
+class SubtitleContracts(unittest.TestCase):
+    def test_retained_cues_stay_inside_the_film(self):
+        start, raw_end, duration = z3.Ints('start raw_end duration')
+        end = z3.If(raw_end < duration, raw_end, duration)
+        retained = z3.And(start >= 0, raw_end >= 0, duration >= 0, start < end)
+        outside = z3.Solver()
+        outside.add(retained, z3.Not(z3.And(start >= 0, start < end, end <= duration)))
+        self.assertEqual(outside.check(), z3.unsat)
+
+    def test_late_markup_and_header_cues_are_not_preserved_verbatim(self):
+        duration = 2_000
+        kept = list(catalog._cue(['00:00:01,000 --> 00:00:09,000', '窗边'], duration))
+        self.assertEqual(kept, [(1_000, duration, '窗边')])
+        self.assertEqual(list(catalog._cue(['00:00:02,000 --> 00:00:03,000', '片尾之后'], duration)), [])
+        self.assertEqual(list(catalog._cue(['00:00:00,000 --> 00:00:01,000', '<i></i>'], duration)), [])
+        combined = ['WEBVTT', '00:00:00,500 --> 00:00:01,000', '同一块里的字幕']
+        self.assertEqual(list(catalog._cue(combined, duration)), [])
+
+    def test_one_fraction_digit_means_tenths_not_milliseconds(self):
+        self.assertEqual(catalog._milliseconds('00:00:01.5'), 1_500)
+        self.assertNotEqual(catalog._milliseconds('00:00:01.5'), 1_005)
+
+
+class LibraryIdentityContracts(unittest.TestCase):
+    def test_identifier_is_a_stable_sha256(self):
+        first = catalog._id('library', '/影片')
+        self.assertEqual(first, catalog._id('library', '/影片'))
+        self.assertEqual(len(first), 64)
+        self.assertNotEqual(first, catalog._id('library', '/影片/子目录'))
+
+    def test_unicode_normalization_and_posix_case_do_not_share_an_identifier(self):
+        composed = unicodedata.normalize('NFC', 'café')
+        decomposed = unicodedata.normalize('NFD', 'café')
+        self.assertNotEqual(composed, decomposed)
+        self.assertNotEqual(catalog._id('library', composed), catalog._id('library', decomposed))
+        if os.name != 'nt':
+            self.assertEqual(os.path.normcase('Library'), 'Library')
+            self.assertNotEqual(
+                catalog._id('library', os.path.normcase('/Library')),
+                catalog._id('library', os.path.normcase('/library')),
+            )
+
+    def test_registering_one_directory_twice_keeps_one_identifier(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve() / 'films'
+            root.mkdir()
+            library = Catalog(Path(temp).resolve() / 'data')
+            first = library.add_library(str(root))
+            second = library.add_library(str(root))
+            self.assertEqual(first['id'], second['id'])
+            self.assertEqual(library.libraries()[0]['id'], first['id'])
+
+
+def _attachments(root):
+    return {movie.name: [item.name for item in sidecars] for movie, sidecars in catalog._walk(root)}
+
+
+class SubtitleAttachmentContracts(unittest.TestCase):
+    def test_a_language_suffix_attaches_to_the_longest_existing_stem(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            for name in ('film.mp4', 'film.en.mp4', 'film.en.srt', 'film.srt', 'notes.srt'):
+                (root / name).write_bytes(b'fixture')
+            attached = _attachments(root)
+            self.assertEqual(attached['film.en.mp4'], ['film.en.srt'])
+            self.assertEqual(attached['film.mp4'], ['film.srt'])
+            self.assertNotIn('notes.srt', attached['film.mp4'] + attached['film.en.mp4'])
+
+    def test_a_sidecar_does_not_cross_directories_or_shorter_prefixes(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            (root / 'film.mp4').write_bytes(b'fixture')
+            nested = root / 'film'
+            nested.mkdir()
+            (nested / 'film.srt').write_bytes(b'fixture')
+            self.assertEqual(_attachments(root)['film.mp4'], [])
+            self.assertEqual(_attachments(root), {'film.mp4': []})
+
+
+class PathBoundaryContracts(unittest.TestCase):
+    def test_parent_segments_are_rejected_before_normalization(self):
+        parent = Path('/films/../private')
+        self.assertFalse(valid_directory_path(parent))
+        self.assertEqual(parent.resolve(), Path('/private').resolve())
+        with self.assertRaises(FileNotFoundError):
+            catalog._current_path({'relpath': '../private.mp4', 'root': '/films',
+                                   'file_sig': 'unused'})
+
+    def test_a_name_containing_dots_is_not_a_parent_segment(self):
+        accepted = Path('/films/episode..1')
+        self.assertTrue(valid_directory_path(accepted))
+        self.assertNotIn('..', accepted.parts)
+        self.assertFalse(valid_directory_path(Path('films/episode..1')))
+
+
+class ByteRangeContracts(unittest.TestCase):
+    def test_an_open_range_reads_through_the_last_byte(self):
+        start, size = z3.Ints('start size')
+        accepted = z3.And(size >= 1, start >= 0, start < size)
+        outside = z3.Solver()
+        outside.add(accepted, z3.Not(z3.And(start >= 0, start < size, size - start >= 1)))
+        self.assertEqual(outside.check(), z3.unsat)
+        first, stop, partial = byte_range('bytes=0-', 100)
+        self.assertEqual((first, stop, partial), (0, 100, True))
+
+    def test_http_end_is_inclusive_but_python_stop_is_exclusive(self):
+        start, stop, partial = byte_range('bytes=0-0', 100)
+        self.assertEqual((start, stop, partial), (0, 1, True))
+        with self.assertRaises(ValueError):
+            byte_range('bytes=100-100', 100)

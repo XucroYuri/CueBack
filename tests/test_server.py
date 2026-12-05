@@ -340,7 +340,7 @@ class TeamDirectoryTests(LocalServerTest):
         with patch.object(self.app.directories, 'checked', swap_before_final_check):
             self.forbidden(409, 'POST', '/api/libraries', {'folder': folder})
         self.assertEqual(self.app.catalog.libraries(), [])
-        self.assertFalse(self.app.queued)
+        self.assertEqual(self.app.scan_jobs.list_jobs(), [])
 
     def test_switching_session_retires_the_previous_cookie(self):
         cookies = CookieJar()

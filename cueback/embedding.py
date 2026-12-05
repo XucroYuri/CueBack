@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -12,7 +13,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
-from threading import Lock
+from threading import Condition
 from types import ModuleType
 from typing import TYPE_CHECKING, BinaryIO, Sequence
 import wave
@@ -186,12 +187,15 @@ def _audio(command: list[str], stream: int, duration_ms: int,
 
 class _Encoder:
     _catalog_clip_protocol = 1
+    _schedules_inference = True
 
     def __init__(self, native: litert_lm.EmbeddingEngine, api: ModuleType, fingerprint: str,
                  ffmpeg: str, ffprobe: str):
         self._native: litert_lm.EmbeddingEngine | None = native
         self._api = api
-        self._lock = Lock()
+        self._condition = Condition()
+        self._active = False
+        self._waiting_queries = 0
         self._fingerprint = fingerprint
         self._ffmpeg = ffmpeg
         self._ffprobe = ffprobe
@@ -205,8 +209,26 @@ class _Encoder:
     def fingerprint(self) -> str:
         return self._fingerprint
 
+    @contextmanager
+    def _inference_turn(self, *, interactive=False):
+        with self._condition:
+            if interactive:
+                self._waiting_queries += 1
+            try:
+                self._condition.wait_for(lambda: not self._active and (interactive or not self._waiting_queries))
+                self._active = True
+            finally:
+                if interactive:
+                    self._waiting_queries -= 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._active = False
+                self._condition.notify_all()
+
     def close(self) -> None:
-        with self._lock:
+        with self._inference_turn(interactive=True):
             if self._native is not None:
                 self._native.close()
                 self._native = None
@@ -237,7 +259,7 @@ class _Encoder:
         text = text.strip()
         if not text or '\0' in text:
             raise ValueError('请输入非空且不含空字节的查询。')
-        with self._lock:
+        with self._inference_turn(interactive=True):
             return self._encode(_QUERY_PREFIX + text)
 
     def encode_clip(self, path: Path, start_ms: int, end_ms: int) -> tuple[float, ...]:
@@ -260,7 +282,7 @@ class _Encoder:
         clip = {'path': str(path)}
         if expected_file_sig is not None:
             clip['file_sig'] = expected_file_sig
-        with self._lock:
+        with self._inference_turn():
             self._engine()
             try:
                 with pin_source(clip) as (pinned, process_options):

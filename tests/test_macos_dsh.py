@@ -18,7 +18,6 @@ import tempfile
 import threading
 import time
 import unittest
-import zipfile
 
 if sys.platform in ('linux', 'darwin'):
     import fcntl
@@ -33,9 +32,8 @@ KIT = ROOT / 'client/macos-test'
 ARCH = {'x86_64': 'amd64', 'aarch64': 'arm64', 'arm64': 'arm64'}.get(platform.machine())
 TARGET = f'{sys.platform}-{ARCH}'
 CLI = ROOT / 'client/dist' / f'cueback-{TARGET}'
-DARWIN_RELEASES = {
-    arch: ROOT / 'client/dist' / f'cueback-darwin-{arch}' for arch in ('amd64', 'arm64')
-}
+RELEASE_DIR = Path(os.environ.get('CUEBACK_MAC_RELEASE_DIR', ROOT / 'client/dist'))
+DARWIN_RELEASES = {arch: RELEASE_DIR / f'cueback-darwin-{arch}' for arch in ('amd64', 'arm64')}
 QUERY = '观众走到窗前'
 PRIVATE_EVIDENCE = '私密测试字幕只应留在检索进程'
 PRIVATE_TITLE = '测试专用保密素材名'
@@ -296,6 +294,8 @@ exec {shlex.quote(str(self.cli))} "$@"''')
         launcher = (KIT / 'run.sh').read_text()
         if not all(binary.is_file() and sha(binary) in launcher for binary in DARWIN_RELEASES.values()):
             self.skipTest('matches only the pinned macOS release artifacts')
+        if not all((RELEASE_DIR / f'CueBack-CLI-macOS-{name}.zip').is_file() for name in ('Apple-Silicon', 'Intel')):
+            self.skipTest('set CUEBACK_MAC_RELEASE_DIR to the released macOS ZIP directory')
         executable(self.bin / 'ditto', '''printf '%s\\n' "$*" >> "$TRACE_DIR/ditto.calls"
 if [ "$1" = --qtn ]; then cp -p "$2" "$3"; else
     [ "$1" = -x ] && [ "$2" = -k ] && [ "$3" = --qtn ] || exit 81
@@ -308,12 +308,7 @@ fi''')
                 archive = self.share / f'CueBack-CLI-macOS-{name}.zip'
                 binary = DARWIN_RELEASES[arch]
                 if not archive.is_file():
-                    with zipfile.ZipFile(archive, 'x', compression=zipfile.ZIP_DEFLATED) as z:
-                        for member, data, mode in [('cueback', binary, 0o755), ('SKILL.md', ROOT / 'client/skill/SKILL.md', 0o644)]:
-                            info = zipfile.ZipInfo(member, date_time=(2026, 12, 4, 0, 0, 0))
-                            info.create_system = 3
-                            info.external_attr = (stat.S_IFREG | mode) << 16
-                            z.writestr(info, data.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+                    shutil.copyfile(RELEASE_DIR / archive.name, archive)
                 code, report = self.run_kit(installed=True, env={'TEST_ARCH': display, 'TEST_TRANSLATED': translated})
                 # The genuine Mach-O is installed and selected; Linux cannot execute it.
                 self.assertEqual(report['error']['stage'], '--version')

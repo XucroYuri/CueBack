@@ -129,6 +129,7 @@ type capabilities struct {
 	ModelEnabled     bool    `json:"model_enabled"`
 	ModelFingerprint *string `json:"model_fingerprint"`
 	CanManage        bool    `json:"can_manage"`
+	QueryModelMode   string  `json:"query_model_mode,omitempty"`
 }
 
 func (a *apiClient) capabilities(ctx context.Context) (capabilities, error) {

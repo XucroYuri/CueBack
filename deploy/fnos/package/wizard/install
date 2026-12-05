@@ -3,17 +3,30 @@
     "stepTitle": "设置 CueBack 团队管理员",
     "items": [
       {
-        "type": "tips",
-        "helpText": "先在可信电脑上运行 python3 -m cueback team-token。保留 token 用于登录，在此仅填写 token_sha256。"
+        "type": "text",
+        "field": "wizard_admin_username",
+        "label": "管理员用户名",
+        "initValue": "admin",
+        "rules": [{"required": true, "message": "请输入管理员用户名"}]
       },
       {
         "type": "password",
-        "field": "wizard_admin_sha256",
-        "label": "管理员令牌的 SHA-256 摘要",
+        "field": "wizard_admin_password",
+        "label": "管理员密码",
         "rules": [
-          {"required": true, "message": "请输入 token_sha256"},
-          {"pattern": "^[a-fA-F0-9]{64}$", "message": "请输入 64 位十六进制 SHA-256 摘要"}
+          {"required": true, "message": "请输入管理员密码"},
+          {"min": 8, "max": 1024, "message": "密码至少 8 个字符，UTF-8 编码最多 1024 字节"}
         ]
+      },
+      {
+        "type": "password",
+        "field": "wizard_admin_password_confirm",
+        "label": "确认管理员密码",
+        "rules": [{"required": true, "message": "请再次输入管理员密码"}]
+      },
+      {
+        "type": "tips",
+        "helpText": "用户名为 1–64 个可显示字符，首尾不能有空白。安装后用这个账号登录 CueBack 工作台，在网页中创建成员并分配片库。"
       }
     ]
   },
@@ -29,7 +42,7 @@
           {"label": "仅 NAS 本机（默认）", "value": "loopback"},
           {"label": "同机 HTTPS 反向代理", "value": "proxy"},
           {"label": "直接 HTTPS（提供证书和私钥）", "value": "https"},
-          {"label": "可信内网 HTTP（明文传输令牌）", "value": "lan"}
+          {"label": "可信内网 HTTP（明文传输登录凭证）", "value": "lan"}
         ]
       },
       {
@@ -92,15 +105,15 @@
         "type": "select",
         "field": "wizard_path_check",
         "label": "目录核验时机",
-        "initValue": "now",
+        "initValue": "after_grant",
         "options": [
-          {"label": "安装时核验（已授权或全部留空）", "value": "now"},
-          {"label": "安装后核验（需要先到应用设置授权）", "value": "after_grant"}
+          {"label": "安装后核验（默认，先安装再授权）", "value": "after_grant"},
+          {"label": "安装时核验（目录已授权）", "value": "now"}
         ]
       },
       {
         "type": "tips",
-        "helpText": "选安装后核验时，安装完成后到应用设置 → 授权目录，授予媒体、模型和证书所在目录读取权限，授予外置持久数据目录读写权限，再提交「检查配置」并启动。持久目录须已存在，并与媒体根目录分开。"
+        "helpText": "可先留空媒体根目录，授权后在「检查配置」中补填。选择安装后核验时，自动启动会等待所填目录的授权。请在应用设置 → 授权目录给媒体、模型和证书所在目录授予读取权限，给外置持久数据目录授予读写权限，再提交「检查配置」或重新启动。持久目录须已存在，并与媒体根目录分开。"
       }
     ]
   }

@@ -15,10 +15,11 @@ import threading
 import unicodedata
 import uuid
 import weakref
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from fractions import Fraction
 from pathlib import Path
 
+from .browse import cursor_position, next_cursor, validate_options
 from .media import executable, file_signature, inspect_handle, inspect_path
 
 
@@ -357,11 +358,20 @@ SELECT l.id, l.name, l.path, l.status,
         WHERE a.library_id = l.id) AS clip_count
 FROM libraries l
 """
-_RESULT = """
+_RESULT_FIELDS = """
 SELECT c.id, a.library_id, a.id AS asset_id, a.revision, a.title,
        c.start_ms, c.end_ms, a.duration_ms, c.evidence, c.kind,
        l.path AS root, a.relpath, a.file_sig
-FROM clips c JOIN assets a ON a.id = c.asset_id JOIN libraries l ON l.id = a.library_id
+"""
+_RESULT = _RESULT_FIELDS + "FROM clips c JOIN assets a ON a.id = c.asset_id JOIN libraries l ON l.id = a.library_id "
+_BROWSE = _RESULT_FIELDS + """
+FROM assets a INDEXED BY asset_browse_order
+CROSS JOIN libraries l ON l.id = a.library_id
+CROSS JOIN clips c ON c.id = (
+    SELECT w.id FROM clips w WHERE w.asset_id=a.id AND w.kind='window' AND w.start_ms=0
+    ORDER BY w.end_ms, w.id LIMIT 1
+)
+WHERE a.library_id IN (SELECT id FROM scope)
 """
 _LOCKS = weakref.WeakValueDictionary()
 _LOCK_GUARD = threading.Lock()
@@ -726,11 +736,11 @@ def _ensure_vector_generation(db, library_id, fingerprint):
                    (library_id, fingerprint, library_id, fingerprint))
 
 
-def _index_file(db, library_id, token, root, source, sidecars, encoder):
+def _index_file(db, library_id, token, root, source, sidecars):
     relpath = source.relative_to(root).as_posix()
     asset_id = _id(library_id, relpath)
     with db:
-        db.execute("INSERT INTO seen VALUES (?)", (asset_id,))
+        db.execute("INSERT INTO seen(id) VALUES (?)", (asset_id,))
     old = db.execute("SELECT * FROM assets WHERE id=?", (asset_id,)).fetchone()
     file_sig = _signature(_stat(source))
     sub_sig = _subtitle_signature(sidecars)
@@ -767,8 +777,7 @@ def _index_file(db, library_id, token, root, source, sidecars, encoder):
             raise CatalogError("素材在扫描期间发生变化")
         with _publication(db, library_id, token):
             db.execute("UPDATE assets SET file_sig=? WHERE id=?", (file_sig, asset_id))
-    if encoder is not None:
-        _index_vectors(db, library_id, token, asset_id, revision, duration_ms, source, file_sig, encoder)
+    return asset_id, revision, file_sig, relpath
 
 
 def _fingerprint(encoder) -> str:
@@ -783,8 +792,9 @@ def _fingerprint(encoder) -> str:
 
 def _encode(encoder, method, *args, **kwargs):
     try:
-        # A single runtime can serve background scans and interactive queries.
-        with _lock_for(id(encoder)):
+        # Let the native runtime schedule queries and video windows. Other adapters still need a lock.
+        schedules_inference = getattr(type(encoder), '_schedules_inference', False)
+        with nullcontext() if schedules_inference else _lock_for(id(encoder)):
             raw = getattr(encoder, method)(*args, **kwargs)
             if isinstance(raw, (str, bytes, bytearray)):
                 raise ValueError("向量须为数值序列")
@@ -811,31 +821,50 @@ def _encode_clip(encoder, source, start, end, file_sig):
     return _encode(encoder, "encode_clip", source, start, end)
 
 
-def _index_vectors(db, library_id, token, asset_id, revision, duration_ms, source, file_sig, encoder):
+def _index_vectors(db, library_id, token, asset_id, revision, source, file_sig, encoder, *,
+                   checkpoints, root_key, progress):
     fingerprint = _fingerprint(encoder)
     _ensure_vector_generation(db, library_id, fingerprint)
-    missing = db.execute("""SELECT 1 FROM clips c WHERE asset_id=? AND kind='window'
-                          AND NOT EXISTS (SELECT 1 FROM vectors v WHERE v.clip_id=c.id AND v.fingerprint=?)
-                          LIMIT 1""", (asset_id, fingerprint)).fetchone()
-    if not missing:
+    # The pilot team's repair case found that a partially indexed film was re-encoding all windows.
+    # Snapshot just the missing IDs into TEMP before inference and atomically publish this film's repair.
+    with db:
+        db.execute('DELETE FROM missing_windows')
+        db.execute('''INSERT INTO missing_windows SELECT c.id,c.start_ms,c.end_ms FROM clips c
+                      WHERE asset_id=? AND kind='window' AND NOT EXISTS (
+                          SELECT 1 FROM vectors v WHERE v.clip_id=c.id AND v.fingerprint=?)
+                      ORDER BY c.start_ms,c.id''', (asset_id, fingerprint))
+    total = db.execute('SELECT count(*) FROM missing_windows').fetchone()[0]
+    if not total:
         return
     model = db.execute("SELECT dimensions FROM models WHERE fingerprint=?", (fingerprint,)).fetchone()
     dimensions = model[0] if model else None
-    # The staging transaction writes only the connection's disk-backed TEMP database.
-    # Neither slow inference nor a failure halfway through a film locks out another library.
+    checkpoint = checkpoints.open(library_id=library_id, root_key=root_key, asset_id=asset_id,
+                                  media_revision=revision, file_signature=file_sig,
+                                  model_fingerprint=fingerprint) if checkpoints is not None else None
+    if progress is not None:
+        progress(windows_done=0, windows_total=total)
+    # Only the TEMP rows are eligible for atomic publication. The side database survives interruption.
     with db:
         db.execute("DELETE FROM staged_vectors")
-        for start, end in _windows(duration_ms):
+        for count, (clip_id, start, end) in enumerate(db.execute(
+                'SELECT clip_id,start_ms,end_ms FROM missing_windows ORDER BY start_ms,clip_id'), 1):
             if _signature(_stat(source)) != file_sig:
                 raise CatalogError("素材在编码期间发生变化")
-            unit = _encode_clip(encoder, source, start, end, file_sig)
+            data = checkpoint.get(start, end, dimensions=dimensions) if checkpoint is not None else None
+            if data is None:
+                unit = _encode_clip(encoder, source, start, end, file_sig)
+                if dimensions is not None and len(unit) != dimensions:
+                    raise ModelError("同一模型指纹产生了不同维数的向量")
+                data = struct.pack(f"<{len(unit)}f", *unit)
+                if _signature(_stat(source)) != file_sig:
+                    raise CatalogError("素材在编码期间发生变化")
+                if checkpoint is not None:
+                    checkpoint.put(start, end, data)
             if dimensions is None:
-                dimensions = len(unit)
-            if len(unit) != dimensions:
-                raise ModelError("同一模型指纹产生了不同维数的向量")
-            data = struct.pack(f"<{dimensions}f", *unit)
-            clip_id = _id(asset_id, revision, "window", start, end)
+                dimensions = len(data) // 4
             db.execute("INSERT INTO staged_vectors VALUES (?,?)", (clip_id, data))
+            if progress is not None:
+                progress(windows_done=count, windows_total=total)
     if _signature(_stat(source)) != file_sig:
         raise CatalogError("素材在编码期间发生变化")
     with _publication(db, library_id, token):
@@ -852,6 +881,8 @@ def _index_vectors(db, library_id, token, asset_id, revision, duration_ms, sourc
                 WHERE current.clip_id=staged.clip_id
                   AND current.fingerprint=?
             )""", (fingerprint, fingerprint))
+    if checkpoint is not None:
+        checkpoint.discard()
 
 
 def _normalized(text):
@@ -921,6 +952,17 @@ def _add_semantic_hits(db, fingerprint, unit, candidates=None):
                   SELECT max(w.similarity) FROM hits w WHERE w.asset_id=cue.asset_id AND w.kind='window'
                   AND w.start_ms>cue.start_ms-16000 AND w.start_ms<cue.end_ms AND w.end_ms>cue.start_ms
                   ) WHERE cue.kind='subtitle'""")
+
+
+def _search_scope(db, library_ids):
+    db.execute('CREATE TEMP TABLE scope (id TEXT PRIMARY KEY)')
+    for library_id in dict.fromkeys(library_ids):
+        lib = db.execute('SELECT path,status,root_key FROM libraries WHERE id=?', (library_id,)).fetchone()
+        if lib is None:
+            raise KeyError(library_id)
+        root_info = _root_info(Path(lib['path']))
+        if lib['status'] != 'offline' and root_info is not None and lib['root_key'] == _root_key(root_info):
+            db.execute('INSERT INTO scope VALUES (?)', (library_id,))
 
 
 def _ranked_rows(db, query, model_query, candidates=None):
@@ -994,6 +1036,9 @@ class Catalog:
         with _lock_for(self._database), closing(self._connect()) as db:
             db.execute("PRAGMA journal_mode=WAL")
             _migrate_generations(db)
+            db.execute('CREATE INDEX IF NOT EXISTS asset_browse_order ON assets(title, id, library_id)')
+            db.execute('CREATE TABLE IF NOT EXISTS browse_cursor_key AS SELECT randomblob(32) AS secret')
+            self._browse_secret = db.execute('SELECT secret FROM browse_cursor_key').fetchone()[0]
 
     def _connect(self):
         db = sqlite3.connect(self._database, timeout=30)
@@ -1020,17 +1065,19 @@ class Catalog:
                        (library_id, str(root), root.name or str(root), _root_key(info)))
             return dict(db.execute(_LIBRARY + " WHERE l.id=?", (library_id,)).fetchone())
 
-    def libraries(self, *, details=True) -> list[dict]:
+    def libraries(self, *, details=True, library_ids=None, track_scans=True) -> list[dict]:
         with closing(self._connect()) as db:
             if not details:
                 # Authorization only needs the registered scope. Search and resolve
                 # each verify the selected library and files in their own snapshot.
                 return [dict(row) for row in db.execute('SELECT id,path FROM libraries')]
             rows = [dict(row) for row in db.execute(_LIBRARY + " ORDER BY l.name,l.path")]
+        if library_ids is not None:
+            rows = [row for row in rows if row['id'] in library_ids]
         for row in rows:
             if _root_info(Path(row["path"])) is None:
                 row["status"] = "offline"
-            elif _lock_for(self._database, row["id"]).locked():
+            elif track_scans and _lock_for(self._database, row["id"]).locked():
                 row["status"] = "scanning"
         return rows
 
@@ -1105,7 +1152,7 @@ class Catalog:
 
     get_generation = generation
 
-    def scan(self, library_id: str, encoder=None) -> dict:
+    def scan(self, library_id: str, encoder=None, *, checkpoints=None, progress=None, prune_missing=True) -> dict:
         if not isinstance(library_id, str):
             raise ValueError("片库 ID 无效")
         with _lock_for(self._database, library_id), closing(self._connect()) as db:
@@ -1116,12 +1163,22 @@ class Catalog:
             token = uuid.uuid4().hex
             with db:
                 db.execute("UPDATE libraries SET scan_token=? WHERE id=?", (token, library_id))
-            db.executescript("""CREATE TEMP TABLE seen (id TEXT PRIMARY KEY);
+            db.executescript("""CREATE TEMP TABLE seen (id TEXT PRIMARY KEY, revision TEXT, file_sig TEXT, relpath TEXT);
                               CREATE TEMP TABLE staged_clips AS SELECT * FROM clips WHERE 0;
                               CREATE UNIQUE INDEX temp.staged_id ON staged_clips(id);
+                              CREATE TEMP TABLE missing_windows (clip_id TEXT, start_ms INTEGER, end_ms INTEGER);
                               CREATE TEMP TABLE staged_vectors (clip_id TEXT PRIMARY KEY, embedding BLOB NOT NULL);""")
             initial = _root_info(root)
             error, error_count, complete = None, 0, False
+            files_done = files_seen = 0
+            phase = 'discovering'
+
+            def report(**windows):
+                if progress is not None:
+                    progress({'phase': phase, 'files_seen': files_seen, 'files_done': files_done,
+                              'files_failed': error_count, **windows})
+
+            report()
             if initial is not None and row['root_key'] != _root_key(initial):
                 # A replaced mount must never inherit the previous library's grants.
                 initial = None
@@ -1130,19 +1187,55 @@ class Catalog:
                     for source, sidecars in _walk(root):
                         if _root_key(_stat(root, directory=True)) != _root_key(initial):
                             raise OSError("片库根目录在扫描期间发生变化")
+                        files_seen += 1
+                        report()
                         try:
-                            _index_file(db, library_id, token, root, source, sidecars, encoder)
+                            identity = _index_file(db, library_id, token, root, source, sidecars)
+                            if encoder is not None:
+                                asset_id, revision, file_sig, relpath = identity
+                                with db:
+                                    db.execute('UPDATE seen SET revision=?,file_sig=?,relpath=? WHERE id=?',
+                                               (revision, file_sig, relpath, asset_id))
+                            files_done += 1
                         except _Superseded:
                             raise
                         except (OSError, CatalogError) as exc:
                             error = error or exc
                             error_count += 1
+                        report()
                     complete = True
                 except _Superseded:
                     raise
                 except OSError as exc:
                     error = error or exc
                     error_count += 1
+            if encoder is not None and initial is not None:
+                # Publish metadata across the library first so titles and subtitles can be searched during inference.
+                phase = 'embedding'
+                files_done = 0
+                report()
+                for asset_id, revision, file_sig, relpath in db.execute(
+                        'SELECT id,revision,file_sig,relpath FROM seen WHERE relpath IS NOT NULL ORDER BY rowid'):
+                    current = _root_info(root)
+                    if current is None or row['root_key'] != _root_key(current):
+                        complete = False
+                        error = error or CatalogError('片库根目录在编码期间发生变化')
+                        error_count += 1
+                        break
+                    try:
+                        source = root / relpath
+                        if _signature(_stat(source)) != file_sig:
+                            raise CatalogError('素材在等待编码时发生变化')
+                        _index_vectors(db, library_id, token, asset_id, revision, source, file_sig, encoder,
+                                       checkpoints=checkpoints, root_key=row['root_key'],
+                                       progress=report if progress is not None else None)
+                        files_done += 1
+                    except _Superseded:
+                        raise
+                    except (OSError, CatalogError) as exc:
+                        error = error or exc
+                        error_count += 1
+                    report()
             current = _root_info(root)
             online = initial and current and _root_key(current) == _root_key(initial)
             # A disconnected mount can leave an empty directory at the same pathname.
@@ -1151,7 +1244,7 @@ class Catalog:
                     online = False
             status = "offline" if not online else "error" if error else "ready"
             with _publication(db, library_id, token, require_root=bool(online)):
-                if online and complete:
+                if online and complete and prune_missing:
                     db.execute("DELETE FROM assets WHERE library_id=? AND id NOT IN (SELECT id FROM seen)", (library_id,))
                 db.execute("UPDATE libraries SET status=?, scan_token=NULL, root_key=coalesce(?,root_key) WHERE id=?",
                            (status, _root_key(current) if online else None, library_id))
@@ -1159,6 +1252,29 @@ class Catalog:
                 failure_type = ModelError if isinstance(error, ModelError) else CatalogError
                 raise failure_type(f"扫描有 {error_count} 项失败。{error}") from error
             return dict(db.execute(_LIBRARY + " WHERE l.id=?", (library_id,)).fetchone())
+
+    def browse(self, library_ids: list[str], limit: int, cursor: str | None = None) -> tuple[list[dict], str | None]:
+        """Return one available opening clip per film in the supplied, already authorized scope."""
+        validate_options(library_ids, limit)
+        position = cursor_position(self._browse_secret, library_ids, cursor)
+        if not library_ids:
+            return [], None
+        after = ' AND (a.title, a.id) > (?, ?)' if position is not None else ''
+        with closing(self._connect()) as db:
+            db.execute('BEGIN')
+            _search_scope(db, library_ids)
+            rows = db.execute(_BROWSE + after + ' ORDER BY a.title, a.id', position or ())
+            results = []
+            for row in rows:
+                try:
+                    _current_path(row)
+                except FileNotFoundError:
+                    continue
+                # A live lookahead distinguishes a full final page from a page with a successor.
+                if len(results) == limit:
+                    return results, next_cursor(self._browse_secret, library_ids, results[-1])
+                results.append(_result(row))
+            return results, None
 
     def search(self, query: str, library_ids: list[str], limit: int, encoder=None,
                *, candidate_index=None) -> list[dict]:
@@ -1172,16 +1288,7 @@ class Catalog:
         with closing(self._connect()) as db:
             # Hold one read snapshot across selecting scope, ranking and resolving candidate metadata.
             db.execute("BEGIN")
-            db.execute("CREATE TEMP TABLE scope (id TEXT PRIMARY KEY)")
-            for library_id in dict.fromkeys(library_ids):
-                lib = db.execute("SELECT path,status FROM libraries WHERE id=?", (library_id,)).fetchone()
-                if lib is None:
-                    raise KeyError(library_id)
-                root_info = _root_info(Path(lib['path']))
-                if lib['status'] != 'offline' and root_info is not None:
-                    stored = db.execute('SELECT root_key FROM libraries WHERE id=?', (library_id,)).fetchone()
-                    if stored and stored['root_key'] == _root_key(root_info):
-                        db.execute('INSERT INTO scope VALUES (?)', (library_id,))
+            _search_scope(db, library_ids)
             if not query:
                 rows = db.execute(_RESULT + """ WHERE a.library_id IN (SELECT id FROM scope)
                                   AND c.kind='window' AND c.start_ms=0 ORDER BY a.title,a.id""")
@@ -1198,7 +1305,11 @@ class Catalog:
                         CROSS JOIN vectors v ON v.clip_id=c.id AND v.fingerprint=g.fingerprint
                         LIMIT 1''', (fingerprint,)).fetchone()
                 if has_vector:
+                    # Release the read snapshot while waiting for the shared model.
+                    db.rollback()
                     model_query = fingerprint, _encode(encoder, 'encode_query', query)
+                    db.execute('BEGIN')
+                    _search_scope(db, library_ids)
             if model_query and candidate_index is not None:
                 # The provider oversamples within each library and validates rowids against
                 # this read snapshot before handing them to the exact ranker.

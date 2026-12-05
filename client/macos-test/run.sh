@@ -82,13 +82,13 @@ case $arch in
     arm64|aarch64)
         arch=arm64
         archive=CueBack-CLI-macOS-Apple-Silicon.zip
-        zip_hash=45efcf66ef2a4d71bbb137783e10e61410ee1e05f6922d2bd3590f20482b0c63
-        cli_hash=9769bb33a8e5b665a3db8f7ae2c07ab5d098cbeb7294e2bf6e1d8576ca5a133f ;;
+        zip_hash=bb95aac9a4b4459e605056b0ecf1a792a584582a3c6888335f94b67b8aca5b3f
+        cli_hash=4075615e6c56f2537b02c308c4233a9f7a450aaf0294a1f61484d01309d9a7e6 ;;
     x86_64)
         arch=amd64
         archive=CueBack-CLI-macOS-Intel.zip
-        zip_hash=2a218ee63a3eccb490ce05ef785b31d795d6986e39add2585000bbcbd548f160
-        cli_hash=9e4923be59c86018bf783b9a250e107698864901f3321b8e37780845288ea038 ;;
+        zip_hash=92627d516f36a83cad01e79eeaeafd6d33bd38fd70d24293aabc4d452f45faf3
+        cli_hash=081f8126bbda3accd473cde7068c51d0036bfb4584786a8b41937c9d5f1436c1 ;;
     *) fail '只支持 Apple Silicon 和 Intel Mac。' ;;
 esac
 # Read via stdin so shasum never has to encode a pathname in its output.
