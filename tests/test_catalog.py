@@ -862,6 +862,62 @@ print(json.dumps(catalog.generation(sys.argv[2], sys.argv[3]), ensure_ascii=True
                 self.assertEqual(len(probes), 1)
                 self.assertEqual('INDEXED BY vector_model_keys' in probes[0], available)
 
+    def test_complete_vector_preflight_observes_changes_between_assets(self):
+        self.movie('a.mp4', b'first')
+        self.movie('b.mp4', b'second')
+        self.scan(TestEncoder(), duration=1000)
+        before = self.generation()
+        with closing(self.connect()) as db:
+            clip = db.execute("SELECT c.id FROM clips c JOIN assets a ON a.id=c.asset_id WHERE a.title='b'").fetchone()[0]
+        connect = self.catalog._connect
+        for change in ('none', 'delete_vector', 'remove_baseline', 'concurrent_baseline', 'switch_model'):
+            with self.subTest(change=change):
+                encoder = TestEncoder()
+                progress, statements = [], []
+
+                def notify(*event):
+                    progress.append(event)
+                    if len(progress) != 1:
+                        return
+                    if change == 'switch_model':
+                        encoder.fingerprint = 'next-model'
+                    elif change != 'none':
+                        with closing(self.connect()) as db, db:
+                            db.execute('DELETE FROM vectors WHERE clip_id=? AND fingerprint=?', (clip, encoder.fingerprint))
+                            if change in ('remove_baseline', 'concurrent_baseline'):
+                                db.execute('DELETE FROM vector_generations WHERE library_id=? AND fingerprint=?',
+                                           (self.lid, encoder.fingerprint))
+
+                def trace():
+                    db = connect()
+                    db.set_trace_callback(statements.append)
+                    return db
+
+                initialize = catalog._initialize_vector_generation
+
+                def init(db, library_id, fingerprint):
+                    if change == 'concurrent_baseline':
+                        with closing(self.connect()) as writer, writer:
+                            writer.execute('INSERT INTO vector_generations VALUES (?,?,100,1)',
+                                           (library_id, fingerprint))
+                    initialize(db, library_id, fingerprint)
+
+                with patch.object(self.catalog, '_connect', side_effect=trace), \
+                     patch.object(catalog, '_initialize_vector_generation', side_effect=init):
+                    status = self.catalog.scan(self.lid, encoder, on_windows=notify)
+                self.assertEqual(status['status'], 'ready')
+                changed = change != 'none'
+                self.assertEqual(progress, [(0, 0), (0, 1), (1, 1)] if changed else [(0, 0)] * 2)
+                self.assertEqual(encoder.clips, [('b', 0, 1000)] if changed else [])
+                writes = [sql for sql in statements if sql.startswith('INSERT INTO missing_windows')]
+                self.assertEqual(len(writes), int(changed))
+                generation = self.generation(encoder.fingerprint)
+                self.assertEqual(generation['missing_vectors'], int(change == 'switch_model'))
+                if not changed:
+                    self.assertEqual(generation, before)
+                elif change == 'concurrent_baseline':
+                    self.assertEqual(generation['generation'], 101)
+
     def test_asset_delete_removes_missing_windows_and_changes_index_revision(self):
         self.movie('indexed.mp4')
         self.scan(TestEncoder())

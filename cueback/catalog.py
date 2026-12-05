@@ -706,13 +706,8 @@ def _migrate_generations(db):
         db.execute(f"PRAGMA user_version={_GENERATION_SCHEMA_VERSION}")
 
 
-def _ensure_vector_generation(db, library_id, fingerprint):
-    """Initialize a model's missing-vector baseline before any vector is written."""
-    row = db.execute("""SELECT 1 FROM vector_generations
-                        WHERE library_id=? AND fingerprint=?""",
-                     (library_id, fingerprint)).fetchone()
-    if row is not None:
-        return
+def _initialize_vector_generation(db, library_id, fingerprint):
+    """Initialize a missing model baseline without replacing a concurrent initialization."""
     with db:
         db.execute("""INSERT OR IGNORE INTO vector_generations(
                           library_id, fingerprint, generation, missing_vectors)
@@ -812,14 +807,22 @@ def _encode_clip(encoder, source, start, end, file_sig):
 
 def _index_vectors(db, library_id, token, asset_id, source, file_sig, encoder, on_windows, *, vector_lookup):
     fingerprint = _fingerprint(encoder)
-    _ensure_vector_generation(db, library_id, fingerprint)
-    # Snapshot only missing intervals into TEMP, releasing the main read snapshot before inference.
-    with db:
-        db.execute('DELETE FROM missing_windows')
-        missing = db.execute(f"""INSERT INTO missing_windows SELECT c.id,c.start_ms,c.end_ms FROM clips c
-                                 WHERE asset_id=? AND kind='window' AND NOT EXISTS (
-                                     SELECT 1 FROM {vector_lookup} WHERE v.clip_id=c.id AND v.fingerprint=?)
-                                 ORDER BY c.start_ms""", (asset_id, fingerprint)).rowcount
+    missing_filter = f"""FROM clips c WHERE asset_id=? AND kind='window' AND NOT EXISTS (
+                             SELECT 1 FROM {vector_lookup} WHERE v.clip_id=c.id AND v.fingerprint=?)"""
+    needs_snapshot = db.execute(f"""SELECT CASE WHEN EXISTS (
+                                     SELECT 1 FROM vector_generations WHERE library_id=? AND fingerprint=?
+                                 ) THEN EXISTS (SELECT 1 {missing_filter}) END""",
+                                (library_id, fingerprint, asset_id, fingerprint)).fetchone()[0]
+    if needs_snapshot is None:
+        _initialize_vector_generation(db, library_id, fingerprint)
+        needs_snapshot = True
+    missing = 0
+    if needs_snapshot:
+        # Snapshot missing intervals into TEMP and release the main read snapshot before inference.
+        with db:
+            db.execute('DELETE FROM missing_windows')
+            missing = db.execute(f"""INSERT INTO missing_windows SELECT c.id,c.start_ms,c.end_ms
+                                     {missing_filter} ORDER BY c.start_ms""", (asset_id, fingerprint)).rowcount
     if on_windows is not None:
         on_windows(0, missing)
     if not missing:
