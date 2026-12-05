@@ -6,9 +6,11 @@ import hashlib
 import io
 import json
 import math
+import os
 from importlib.metadata import version
 from pathlib import Path
 import re
+import selectors
 import stat
 import subprocess
 from threading import Lock
@@ -17,7 +19,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING, BinaryIO, Sequence
 import wave
 
-from .media import (WINDOWS_FD_INPUT, _MAX_PROBE_ALLOC, _MAX_PROBE_STREAMS, _ffprobe_command, _input_args,
+from .media import (WINDOWS_FD_INPUT, _MAX_PROBE_ALLOC, _MAX_PROBE_STREAMS, _PLATFORM, _ffprobe_command, _input_args,
                     _pinned_signature, _rewind_source, _select_tracks, _take_tracks, executable,
                     file_signature, inspect_path, pin_source)
 
@@ -60,38 +62,86 @@ class EmbeddingError(RuntimeError):
     """A local model, media tool, or inference failure."""
 
 
+class _PipeLimitError(Exception):
+    pass
+
+
+def _threaded_pipes(process, output_limit: int, deadline: float) -> tuple[bytes, bytes, int]:
+    # Windows selectors do not accept anonymous pipes.
+    def read(pipe: BinaryIO, limit: int) -> bytes:
+        data = pipe.read(limit + 1)
+        if len(data) > limit:
+            process.kill()
+        return data
+
+    with ThreadPoolExecutor(2) as readers:
+        try:
+            stdout = readers.submit(read, process.stdout, output_limit)
+            stderr = readers.submit(read, process.stderr, 256 * 1024)
+            data = stdout.result(timeout=max(0, deadline - monotonic()))
+            diagnostics = stderr.result(timeout=max(0, deadline - monotonic()))
+            code = process.wait(timeout=max(0, deadline - monotonic()))
+        except BaseException:
+            process.kill()
+            raise
+    return data, diagnostics, code
+
+
+def _selected_pipes(process, output_limit: int, deadline: float) -> tuple[bytes, bytes]:
+    # The caller closes both readers after this deadline, even if a descendant holds a write end.
+    data, diagnostics = io.BytesIO(), io.BytesIO()
+    with selectors.DefaultSelector() as ready:
+        for pipe, buffer, limit in ((process.stdout, data, output_limit), (process.stderr, diagnostics, 256 * 1024)):
+            os.set_blocking(pipe.fileno(), False)
+            ready.register(pipe, selectors.EVENT_READ, (buffer, limit))
+        while ready.get_map():
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(process.args, _MEDIA_TIMEOUT_SECONDS)
+            try:
+                events = ready.select(remaining)
+            except InterruptedError:
+                continue
+            for key, _ in events:
+                buffer, limit = key.data
+                try:
+                    chunk = os.read(key.fd, min(64 * 1024, limit + 1 - buffer.tell()))
+                except (BlockingIOError, InterruptedError):
+                    continue
+                if not chunk:
+                    ready.unregister(key.fileobj)
+                else:
+                    buffer.write(chunk)
+                    if buffer.tell() > limit:
+                        raise _PipeLimitError
+    return data.getvalue(), diagnostics.getvalue()
+
+
 def _run(command: list[str], action: str, output_limit: int,
          **process_options) -> tuple[bytes, bytes]:
-    # Drain both pipes while enforcing byte limits and a wall clock deadline.
     try:
         options = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.PIPE,
                    'stderr': subprocess.PIPE}
         options.update(process_options)
-        with subprocess.Popen(command, **options) as process, ThreadPoolExecutor(2) as readers:
-            def read(pipe: BinaryIO, limit: int) -> bytes:
-                data = pipe.read(limit + 1)
-                if len(data) > limit:
-                    process.kill()
-                return data
-
+        with subprocess.Popen(command, **options) as process:
             assert process.stdout is not None and process.stderr is not None
-            diagnostic_limit = 256 * 1024
             deadline = monotonic() + _MEDIA_TIMEOUT_SECONDS
             try:
-                stdout = readers.submit(read, process.stdout, output_limit)
-                stderr = readers.submit(read, process.stderr, diagnostic_limit)
-                # Pipe EOF normally arrives with exit, avoiding timed wait polling on POSIX.
-                data = stdout.result(timeout=max(0, deadline - monotonic()))
-                diagnostics = stderr.result(timeout=max(0, deadline - monotonic()))
-                code = process.wait(timeout=max(0, deadline - monotonic()))
+                if _PLATFORM == 'posix':
+                    data, diagnostics = _selected_pipes(process, output_limit, deadline)
+                    code = process.wait(timeout=max(0, deadline - monotonic()))
+                else:
+                    data, diagnostics, code = _threaded_pipes(process, output_limit, deadline)
             except BaseException:
                 process.kill()
                 raise
+    except _PipeLimitError as exc:
+        raise EmbeddingError(f'{action}超过输出上限。') from exc
     except (subprocess.TimeoutExpired, ReaderTimeout) as exc:
         raise EmbeddingError(f'{action}超时。') from exc
     except OSError as exc:
         raise EmbeddingError(f'{action}失败。{exc}') from exc
-    if len(data) > output_limit or len(diagnostics) > diagnostic_limit:
+    if len(data) > output_limit or len(diagnostics) > 256 * 1024:
         raise EmbeddingError(f'{action}超过输出上限。')
     if code:
         detail = diagnostics[-1500:].decode('utf-8', errors='replace').strip()

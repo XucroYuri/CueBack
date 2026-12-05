@@ -5,11 +5,14 @@ import io
 import json
 import math
 import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
+import threading
 from tempfile import TemporaryDirectory
 from threading import Event
+from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -371,6 +374,161 @@ class DecodeTests(unittest.TestCase):
                 self.assertIsNotNone(process.poll())
                 self.assertTrue(process.stdout.closed and process.stderr.closed)
 
+    @unittest.skipUnless(os.name == 'posix', 'Anonymous-pipe selectors require POSIX')
+    def test_inherited_stdout_and_stderr_obey_deadline_without_leaking_threads(self):
+        spawn = '''
+import os, subprocess, sys
+path, retained = sys.argv[1:]
+for fd, mode in ((1, 'err'), (2, 'out')):
+    if retained == mode:
+        os.close(fd)
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])
+with open(path, 'w') as out:
+    out.write(str(child.pid))
+'''
+        for retained, wrapper_exits in product(('out', 'err', 'both'), (False, True)):
+            with self.subTest(retained=retained, wrapper_exits=wrapper_exits), TemporaryDirectory() as folder:
+                pidfile = Path(folder) / 'child.pid'
+                parent = spawn + ('' if wrapper_exits else '\nimport time; time.sleep(10)')
+                children = []
+                before = {t.ident for t in threading.enumerate() if t.name.startswith('ThreadPoolExecutor')}
+                create = subprocess.Popen
+                def remember(*args, **kwargs):
+                    process = create(*args, **kwargs)
+                    children.append(process)
+                    return process
+                try:
+                    with patch.object(embedding, '_MEDIA_TIMEOUT_SECONDS', 0.4), \
+                         patch.object(embedding.subprocess, 'Popen', side_effect=remember):
+                        started = monotonic()
+                        with self.assertRaisesRegex(embedding.EmbeddingError, '超时'):
+                            embedding._run([sys.executable, '-c', parent, str(pidfile), retained], '测试', 1024)
+                        self.assertLess(monotonic() - started, 1.5)
+                    self.assertTrue(pidfile.exists(), 'fixture must launch its inherited writer')
+                    process, = children
+                    self.assertIsNotNone(process.poll())
+                    self.assertTrue(process.stdout.closed and process.stderr.closed)
+                    self.assertEqual({t.ident for t in threading.enumerate() if t.name.startswith('ThreadPoolExecutor')}, before)
+                finally:
+                    if pidfile.exists():
+                        child = int(pidfile.read_text())
+                        if child > 1:
+                            try:
+                                os.kill(child, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+
+    @unittest.skipUnless(os.name == 'posix', 'Anonymous-pipe selectors require POSIX')
+    def test_inherited_writer_output_above_limit_takes_precedence_over_timeout(self):
+        code = '''
+import os, subprocess, sys
+path = sys.argv[1]
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])
+with open(path, 'w') as out:
+    out.write(str(child.pid))
+os.write(1, b'x' * 4097)
+'''
+        with TemporaryDirectory() as folder:
+            pidfile = Path(folder) / 'child.pid'
+            try:
+                with patch.object(embedding, '_MEDIA_TIMEOUT_SECONDS', 1):
+                    started = monotonic()
+                    with self.assertRaisesRegex(embedding.EmbeddingError, '超过输出上限'):
+                        embedding._run([sys.executable, '-c', code, str(pidfile)], '测试', 4096)
+                    self.assertLess(monotonic() - started, 0.8)
+                self.assertTrue(pidfile.exists())
+            finally:
+                if pidfile.exists():
+                    child = int(pidfile.read_text())
+                    if child > 1:
+                        try:
+                            os.kill(child, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+
+    @unittest.skipUnless(os.name == 'posix', 'Anonymous-pipe selectors require POSIX')
+    def test_nonblocking_selector_tolerates_transient_interruptions(self):
+        child = [sys.executable, '-c', 'import os; os.write(1,b"ok"); os.write(2,b"note")']
+        original_select, original_read = embedding.selectors.DefaultSelector.select, os.read
+        select_calls, read_calls = [], []
+        def interrupted_select(selector, timeout=None):
+            select_calls.append(timeout)
+            if len(select_calls) == 1:
+                raise InterruptedError('signal')
+            return original_select(selector, timeout)
+        def interrupted_read(fd, size):
+            read_calls.append(fd)
+            if len(read_calls) == 1:
+                raise BlockingIOError('retry')
+            return original_read(fd, size)
+        process = subprocess.Popen(child, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            with patch.object(embedding.selectors.DefaultSelector, 'select', autospec=True, side_effect=interrupted_select), \
+                 patch.object(embedding.os, 'read', side_effect=interrupted_read):
+                self.assertEqual(embedding._selected_pipes(process, 10, monotonic()+3), (b'ok', b'note'))
+            self.assertEqual(process.wait(timeout=3), 0)
+            self.assertGreaterEqual(len(select_calls), 2)
+            self.assertGreaterEqual(len(read_calls), 2)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            process.stdout.close()
+            process.stderr.close()
+
+    @unittest.skipUnless(os.name == 'posix', 'Anonymous-pipe selectors require POSIX')
+    def test_selector_registration_and_reads_clean_up_without_waiting_for_a_child(self):
+        child_code = 'import time; time.sleep(10)'
+        create = subprocess.Popen
+        for fail_on in ('register-first', 'register-second', 'select', 'read'):
+            with self.subTest(fail_on=fail_on):
+                children = []
+                def remember(*args, **kwargs):
+                    process = create(*args, **kwargs)
+                    children.append(process)
+                    return process
+                registered = 0
+                def fail_registration(selector, fileobj, events, data=None):
+                    nonlocal registered
+                    registered += 1
+                    if fail_on == f'register-{("first", "second")[registered - 1]}':
+                        raise OSError('fixture registration failure')
+                    return original_registration(selector, fileobj, events, data)
+                original_registration = embedding.selectors.DefaultSelector.register
+                command = [sys.executable, '-c', child_code if fail_on != 'read' else 'import os,time; os.write(1,b"x"); time.sleep(10)']
+                def read_failure(fd, size):
+                    if children and fd in (children[0].stdout.fileno(), children[0].stderr.fileno()):
+                        raise OSError('fixture read failure')
+                    return original_read(fd, size)
+                original_read = os.read
+                with patch.object(embedding.subprocess, 'Popen', side_effect=remember), \
+                     patch.object(embedding.selectors.DefaultSelector, 'register', autospec=True, side_effect=fail_registration):
+                    if fail_on == 'select':
+                        fail = patch.object(embedding.selectors.DefaultSelector, 'select', side_effect=OSError('fixture select failure'))
+                    elif fail_on == 'read':
+                        fail = patch.object(embedding.os, 'read', side_effect=read_failure)
+                    else:
+                        fail = nullcontext()
+                    with fail, self.assertRaisesRegex(embedding.EmbeddingError, 'fixture .* failure'):
+                        embedding._run(command, '测试', 1024)
+                process, = children
+                self.assertIsNotNone(process.poll())
+                self.assertTrue(process.stdout.closed and process.stderr.closed)
+
+    def test_fallback_reader_preserves_limits_and_output(self):
+        commands = [
+            ([sys.executable, '-c', 'import sys; sys.stdout.buffer.write(b"out"); sys.stderr.buffer.write(b"err")'], (b'out', b'err')),
+            ([sys.executable, '-c', 'print("x" * 20)'], None),
+        ]
+        with patch.object(embedding, '_PLATFORM', 'nt'):
+            for command, expected in commands:
+                with self.subTest(command=command):
+                    if expected is None:
+                        with self.assertRaisesRegex(embedding.EmbeddingError, '超过输出上限'):
+                            embedding._run(command, '测试', 4)
+                    else:
+                        self.assertEqual(embedding._run(command, '测试', 4), expected)
+
     def test_pipe_reader_failure_reaps_child_before_joining(self):
         for name in ('stdout', 'stderr'):
             with self.subTest(pipe=name):
@@ -389,7 +547,8 @@ class DecodeTests(unittest.TestCase):
                         process.kill.assert_called_once()
 
                 with patch.object(embedding.subprocess, 'Popen', return_value=nullcontext(process)), \
-                     patch.object(embedding, 'ThreadPoolExecutor', return_value=reader_group()):
+                     patch.object(embedding, 'ThreadPoolExecutor', return_value=reader_group()), \
+                 patch.object(embedding, '_PLATFORM', 'nt'):
                     with self.assertRaisesRegex(embedding.EmbeddingError, 'pipe read failed'):
                         embedding._run(['ffmpeg'], '测试', 1024)
                 process.wait.assert_not_called()
@@ -409,7 +568,8 @@ class DecodeTests(unittest.TestCase):
                         process.kill.assert_called_once()
 
                 with patch.object(embedding.subprocess, 'Popen', return_value=nullcontext(process)), \
-                     patch.object(embedding, 'ThreadPoolExecutor', return_value=reader_group()):
+                     patch.object(embedding, 'ThreadPoolExecutor', return_value=reader_group()), \
+                 patch.object(embedding, '_PLATFORM', 'nt'):
                     with self.assertRaisesRegex(RuntimeError, 'reader could not start'):
                         embedding._run(['ffmpeg'], '测试', 1024)
                 process.wait.assert_not_called()
@@ -427,6 +587,7 @@ class DecodeTests(unittest.TestCase):
         pool.submit.side_effect = (stdout, stderr)
         with patch.object(embedding.subprocess, 'Popen', return_value=process), \
              patch.object(embedding, 'ThreadPoolExecutor', return_value=pool), \
+             patch.object(embedding, '_PLATFORM', 'nt'), \
              patch.object(embedding, 'monotonic', side_effect=(0, 1, 4, 7)), \
              patch.object(embedding, '_MEDIA_TIMEOUT_SECONDS', 10):
             self.assertEqual(embedding._run(['ffmpeg'], '测试', 1024), (b'video', b''))
