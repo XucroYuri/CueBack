@@ -45,15 +45,15 @@ def serve(args):
         raise ValueError('启用 TLS 时请传入 --public-url https://主机:端口。')
     if not args.team_config and url:
         raise ValueError('个人助手通过本机随机地址启动，不接受外部入口。')
+    model_path = args.model or os.environ.get('CUEBACK_MODEL')
+    if args.model_backend == 'gpu' and not model_path:
+        raise ValueError('选择 GPU 后端需要提供模型路径。')
     # A packaged helper can keep media tools next to its executable or inside the bundle.
     bundled = [Path(sys.executable).parent, Path(getattr(sys, '_MEIPASS', sys.executable))]
     os.environ['PATH'] = os.pathsep.join([*(str(p) for p in bundled if p.is_dir()), os.environ.get('PATH', '')])
     for tool in ('ffmpeg', 'ffprobe'):
         executable(tool)
     encoder = None
-    model_path = args.model or os.environ.get('CUEBACK_MODEL')
-    if args.model_backend == 'gpu' and not model_path:
-        raise ValueError('选择 GPU 后端需要提供模型路径。')
     if model_path:
         from .embedding import make_encoder
         encoder = make_encoder(model_path, backend=args.model_backend)

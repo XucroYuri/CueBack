@@ -388,6 +388,7 @@ def make_encoder(model_path: str | Path, *, backend: str = 'cpu') -> _Encoder:
         'dimension': _DIMENSION,
     }
     if backend == 'cpu':
+        # Keep existing CPU vectors addressable under the same fingerprint.
         identity['threads'] = _CPU_THREADS
     fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode('utf-8')).hexdigest()
     if _file_state(path) != model_state:

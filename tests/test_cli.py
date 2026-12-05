@@ -52,13 +52,18 @@ class CLITests(unittest.TestCase):
 import json, sys
 from unittest.mock import patch
 import cueback.__main__ as main
-class Captured(Exception): pass
+class Captured(Exception):
+    pass
+
 def capture(path, **options):
     print(json.dumps({'path': str(path), **options}))
     raise Captured()
-with patch('cueback.embedding.make_encoder', side_effect=capture):
-    try: main.main()
-    except Captured: pass
+
+with patch('cueback.media.executable'), patch('cueback.embedding.make_encoder', side_effect=capture):
+    try:
+        main.main()
+    except Captured:
+        pass
 '''
         with TemporaryDirectory() as folder:
             model = Path(folder) / 'fixture.litertlm'
