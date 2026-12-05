@@ -735,20 +735,22 @@ def _index_file(db, library_id, token, root, source, sidecars):
     file_sig = _signature(_stat(source))
     sub_sig = _subtitle_signature(sidecars)
     same_file = old is not None and old["file_sig"] == file_sig
+    if same_file and sub_sig == old["subtitle_sig"]:
+        return asset_id, file_sig
     revision = old["revision"] if same_file else _media_hash(source, file_sig)
     new_revision = old is None or old["revision"] != revision
     if new_revision and _signature(_stat(source)) != file_sig:
         raise CatalogError("素材在扫描期间发生变化")
-    duration_ms = _duration_ms(source) if new_revision else old["duration_ms"]
-    if new_revision or sub_sig != old["subtitle_sig"]:
+    rebuild_clips = new_revision or sub_sig != old["subtitle_sig"]
+    if rebuild_clips:
+        duration_ms = _duration_ms(source) if new_revision else old["duration_ms"]
         # Only TEMP receives writes while reading subtitles or generating windows.
         with db:
             db.execute("DELETE FROM staged_clips")
             db.executemany("INSERT OR IGNORE INTO staged_clips VALUES (?,?,?,?,?,?)",
                            _clip_rows(asset_id, revision, duration_ms, sidecars, new_revision))
-        if _subtitle_signature(sidecars) != sub_sig or _signature(_stat(source)) != file_sig:
-            raise CatalogError("素材在扫描期间发生变化")
-        with _publication(db, library_id, token):
+    with _publication(db, library_id, token):
+        if rebuild_clips:
             updated = db.execute("""UPDATE assets
                                     SET revision=?, file_sig=?, subtitle_sig=?, duration_ms=?
                                     WHERE id=?""",
@@ -762,11 +764,10 @@ def _index_file(db, library_id, token, root, source, sidecars):
             else:
                 db.execute("DELETE FROM clips WHERE asset_id=? AND kind='subtitle'", (asset_id,))
             db.execute("INSERT INTO clips SELECT * FROM staged_clips")
-    elif not same_file:
-        if _signature(_stat(source)) != file_sig:
-            raise CatalogError("素材在扫描期间发生变化")
-        with _publication(db, library_id, token):
+        else:
             db.execute("UPDATE assets SET file_sig=? WHERE id=?", (file_sig, asset_id))
+        if _subtitle_signature(sidecars) != sub_sig or _signature(_stat(source)) != file_sig:
+            raise CatalogError("素材在扫描期间发生变化")
     return asset_id, file_sig
 
 

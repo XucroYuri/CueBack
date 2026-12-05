@@ -13,6 +13,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 
@@ -688,6 +689,65 @@ print(json.dumps(catalog.generation(sys.argv[2], sys.argv[3]), ensure_ascii=True
             db.execute("UPDATE libraries SET scan_token='token-only', status='scanning' WHERE id=?",
                        (self.lid,))
         self.assertEqual(self.catalog.generation(self.lid, encoder.fingerprint), before)
+
+    def test_metadata_changes_during_publication_roll_back_and_retry(self):
+        connect = self.catalog._connect
+        tables = ('assets', 'clips', 'vectors', 'models', 'library_generations', 'vector_generations')
+
+        def snapshot():
+            with closing(self.connect()) as db:
+                return [db.execute(f'SELECT * FROM {table} ORDER BY 1,2').fetchall() for table in tables]
+
+        for change, raced in product(('new', 'source', 'subtitle', 'signature'), ('source', 'subtitle')):
+            with self.subTest(change=change, raced=raced), patch.object(catalog, '_duration_ms', return_value=6000):
+                root = self.base / f'{change}-{raced}'
+                root.mkdir()
+                source, subtitle = root / 'scene.mp4', root / 'scene.srt'
+                source.write_bytes(b'initial source')
+                cue = '1\n00:00:01,000 --> 00:00:02,000\n'
+                subtitle.write_text(cue + '旧台词', encoding='utf-8')
+                library = self.catalog.add_library(str(root))['id']
+                encoder = TestEncoder()
+                if change != 'new':
+                    self.catalog.scan(library, encoder)
+                    window, = self.catalog.search('', [library], 1)
+                    self.catalog.create_manual_clip(window['id'], 1000, 1500)
+                if change == 'source':
+                    source.write_bytes(b'new media contents')
+                elif change == 'subtitle':
+                    subtitle.write_text(cue + '暂存台词', encoding='utf-8')
+                elif change == 'signature':
+                    info = source.stat()
+                    os.utime(source, ns=(info.st_atime_ns, info.st_mtime_ns + 2_000_000_000))
+
+                path = source if raced == 'source' else subtitle
+                size, marker = path.stat().st_size, b' changed during publication'
+                event = ('AFTER UPDATE OF file_sig ON main.assets' if change == 'signature' else
+                         "AFTER INSERT ON main.clips WHEN NEW.kind='subtitle'")
+
+                def mutate():
+                    with path.open('ab') as stream:
+                        stream.write(marker)
+
+                def connection_with_trigger():
+                    db = connect()
+                    db.create_function('edit_fixture', 0, mutate)
+                    db.execute(f'CREATE TEMP TRIGGER edit_input {event} BEGIN SELECT edit_fixture(); END')
+                    return db
+
+                before, encoded = snapshot(), len(encoder.clips)
+                with patch.object(self.catalog, '_connect', connection_with_trigger):
+                    with self.assertRaisesRegex(CatalogError, '素材在扫描期间发生变化'):
+                        self.catalog.scan(library, encoder)
+                self.assertEqual(path.stat().st_size, size + len(marker))
+                self.assertEqual(snapshot(), before)
+                self.assertEqual(len(encoder.clips), encoded)
+                self.assertEqual(self.catalog.scan(library, encoder)['status'], 'ready')
+                self.assertEqual(self.catalog.generation(library, encoder.fingerprint)['missing_vectors'], 0)
+                needs_vector = change in ('new', 'source') or raced == 'source'
+                self.assertEqual(len(encoder.clips) - encoded, int(needs_vector))
+                expected = subtitle.read_text(encoding='utf-8').splitlines()[-1]
+                self.assertEqual(self.catalog.search(expected, [library], 1)[0]['evidence'], expected)
 
     def test_subtitle_and_source_changes_are_monotonic_and_atomic(self):
         source = self.movie()
