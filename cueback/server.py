@@ -485,9 +485,11 @@ class Handler(BaseHTTPRequestHandler):
             raise APIError(401, '请连接团队服务或使用个人助手的新启动链接。')
         return user
 
-    def allowed_libraries(self, user, *, details=False, library_id=None):
+    def allowed_libraries(self, user, *, details=False, library_id=None, scope=None):
         allows = None if user.fixed('*') else user.allows
         libraries = self.app.catalog.libraries(details=details, allows=allows, library_id=library_id)
+        if scope is not None:
+            libraries = [row for row in libraries if row['id'] in scope]
         if self.app.access.config:
             directories = self.app.directories
             roots = directories.roots()
@@ -672,25 +674,24 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(query,str) or len(query)>2048 or not isinstance(ids,list) or not all(isinstance(k,str) for k in ids) or type(limit) is not int or limit<1:
                 raise ValueError('查询参数无效。')
             target = ids[0] if len(ids) == 1 else None
-            requested = set(ids)
-            allowed = [r['id'] for r in self.allowed_libraries(user, library_id=target) if not requested or r['id'] in requested]
+            requested = set(ids) if ids else None
+            allowed = [r['id'] for r in self.allowed_libraries(user, library_id=target, scope=requested)]
             options = {'encoder': self.app.encoder}
             if self.app.candidate_index is not None:
                 options['candidate_index'] = self.app.candidate_index
             hits = self.app.catalog.search(query, allowed, min(limit, 200), **options) if allowed else []
             return self.reply(200, {'results':[self.result(c) for c in hits]})
-        if route == '/api/favorites/clips' and read:
-            allowed = {row['id'] for row in self.allowed_libraries(user)}
-            db = self.app.favorite_db()
-            try:
+        if read and route in ('/api/favorites', '/api/favorites/clips'):
+            with closing(self.app.favorite_db()) as db:
                 records = db.execute('SELECT clip,library FROM favorite WHERE owner=? ORDER BY rowid DESC',
                                      (user.name,)).fetchall()
-            finally:
-                db.close()
+            scope = {library for _, library in records}
+            allowed = {row['id'] for row in self.allowed_libraries(user, scope=scope)}
+            records = [(clip, library) for clip, library in records if library in allowed]
+            if route == '/api/favorites':
+                return self.reply(200, {'ids': [clip for clip, _ in records]})
             clips, unavailable = [], 0
             for clip_id, library_id in records:
-                if library_id not in allowed:
-                    continue
                 try:
                     clip = self.app.catalog.resolve(clip_id)
                 except (FileNotFoundError, KeyError):
@@ -702,10 +703,6 @@ class Handler(BaseHTTPRequestHandler):
         if route == '/api/favorites':
             db=self.app.favorite_db()
             try:
-                if read:
-                    records=db.execute('SELECT clip,library FROM favorite WHERE owner=? ORDER BY rowid DESC',(user.name,))
-                    allowed = {row['id'] for row in self.allowed_libraries(user)}
-                    return self.reply(200,{'ids':[clip for clip,lib in records if lib in allowed]})
                 req=self.body(); clip_id=req.get('id'); saved=req.get('saved')
                 if not isinstance(clip_id,str) or type(saved) is not bool:
                     raise ValueError('收藏参数无效。')

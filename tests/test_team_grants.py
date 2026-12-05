@@ -15,7 +15,7 @@ from threading import Barrier, Thread
 import unittest
 from unittest.mock import patch
 
-from cueback import catalog
+from cueback import catalog, server as server_module
 from cueback.access import Access, Principal, digest
 from cueback.server import Application, Server, full_manager
 
@@ -369,6 +369,10 @@ class TeamGrantsTests(unittest.TestCase):
         self.api('/api/favorites', {'id': 'missing-owner-library', 'saved': False}, actor='viewer', status=404)
         with closing(self.app.favorite_db()) as db:
             self.assertIsNotNone(db.execute('SELECT 1 FROM favorite WHERE clip=?', ('missing-owner-library',)).fetchone())
+        with patch.object(server_module, 'open_directory', wraps=server_module.open_directory) as opened:
+            result = self.api('/api/search', {'query': '', 'library_ids': [self.library, self.library]})
+            self.assertEqual([item['id'] for item in result['results']], [first['id']])
+            self.assertEqual(len(opened.call_args_list), 1)
         self.save([])
         for route, body in (('/api/clips/' + first['id'], None),
                             ('/api/favorites', {'id': first['id'], 'saved': False})):
@@ -381,6 +385,50 @@ class TeamGrantsTests(unittest.TestCase):
             self.app.catalog.resolve(first['id'])
         for actor in ('fixed', 'admin', 'viewer'):
             self.api('/api/clips/' + first['id'], actor=actor, status=404)
+
+    def test_favorites_snapshot_checks_only_referenced_dynamic_libraries(self):
+        self.save(['viewer'])
+        self.save(['viewer'], route=f'/api/libraries/{self.other}/members')
+        with patch.object(catalog, '_duration_ms', return_value=2000):
+            (self.first / 'first.mp4').write_bytes(b'first fixture')
+            (self.second / 'second.mp4').write_bytes(b'second fixture')
+            self.app.catalog.scan(self.library)
+            self.app.catalog.scan(self.other)
+        first, = self.app.catalog.search('', [self.library], 1)
+        second, = self.app.catalog.search('', [self.other], 1)
+        self.api('/api/favorites', {'id': first['id'], 'saved': True}, actor='viewer')
+        first_url = '/api/favorites'
+
+        def checked(route):
+            with patch.object(server_module, 'open_directory', wraps=server_module.open_directory) as opened:
+                response = self.api(route, actor='viewer')
+            return response, [call.args[0] for call in opened.call_args_list]
+
+        ids, opened = checked(first_url)
+        self.assertEqual(ids['ids'], [first['id']])
+        self.assertEqual(opened, [self.first])
+        clips, opened = checked(first_url + '/clips')
+        self.assertEqual([clip['id'] for clip in clips['results']], [first['id']])
+        self.assertEqual(clips['unavailable'], 0)
+        self.assertEqual(opened, [self.first])
+
+        # The snapshot predates authorization; a later addition appears on the next request.
+        original = self.app.catalog.libraries
+        added = []
+        def add_during_check(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if not added:
+                with closing(self.app.favorite_db()) as db, db:
+                    db.execute('INSERT INTO favorite VALUES (?,?,?)', ('viewer', second['id'], self.other))
+                added.append(True)
+            return result
+        with patch.object(self.app.catalog, 'libraries', side_effect=add_during_check):
+            self.assertEqual(self.api(first_url, actor='viewer')['ids'], [first['id']])
+        self.assertEqual(self.api(first_url, actor='viewer')['ids'], [second['id'], first['id']])
+        self.save([])
+        self.assertEqual(self.api(first_url, actor='viewer')['ids'], [second['id']])
+        self.save([], route=f'/api/libraries/{self.other}/members')
+        self.assertEqual(self.api(first_url + '/clips', actor='viewer'), {'results': [], 'unavailable': 0})
 
     def test_existing_credentials_reread_a_changed_fixed_grant_scope(self):
         with patch.object(catalog, '_duration_ms', return_value=2000):
@@ -408,6 +456,30 @@ class TeamGrantsTests(unittest.TestCase):
         self.users['fixed']['libraries'] = [self.library]
         self.configure()
         check({self.library}, first, second)
+
+    @unittest.skipIf(os.name == 'nt', 'Windows holds directory handles that prevent replacement')
+    def test_scoped_search_checks_its_root_after_unrelated_library_changes(self):
+        self.users['fixed']['libraries'] = [self.library, self.other]
+        self.configure()
+        matching_root = self.app.directories.matching_root
+        scanned = []
+        parked = self.root / 'parked-media-root'
+
+        def replace_before_target(path, roots):
+            scanned.append(path)
+            if path == self.second:
+                self.assertEqual(self.media.resolve(strict=True), self.root / 'media')
+                self.assertFalse(parked.exists())
+                self.media.rename(parked)
+                self.media.mkdir()
+            return matching_root(path, roots)
+
+        with patch.object(self.app.directories, 'matching_root', side_effect=replace_before_target), \
+             patch.object(self.app.catalog, 'search') as search:
+            result = self.api('/api/search', {'query': '', 'library_ids': [self.other, self.other]}, actor='fixed')
+        self.assertEqual(result['results'], [])
+        search.assert_not_called()
+        self.assertEqual(scanned, [self.second])
 
     def test_restart_opt_out_rotation_deletion_and_identity_reuse(self):
         self.save(['viewer', 'maintainer'])
