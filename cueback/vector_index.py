@@ -916,8 +916,10 @@ class VectorIndex:
         for match in matches:
             candidate, _ = match
             by_library.setdefault(candidate.library_id, []).append(match)
-        accepted = []
         for library_id, items in by_library.items():
+            library, = _libraries(db, (library_id,))
+            if not library.eligible:
+                raise VectorIndexError("候选片库已更换或离线")
             valid_files = set()
             placeholders = ",".join("?" for _ in items)
             rows = db.execute(
@@ -947,8 +949,7 @@ class VectorIndex:
                     except FileNotFoundError as exc:
                         raise VectorIndexError("候选素材已不可用") from exc
                     valid_files.add(item.asset_id)
-                accepted.append(item)
-        return tuple(accepted)
+        return tuple(candidate for candidate, _ in matches)
 
 
 _LIVE_MAX_INDEXES = 8

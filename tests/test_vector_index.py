@@ -251,7 +251,7 @@ class VectorIndexTests(unittest.TestCase):
             )
             db.execute(
                 "INSERT INTO vectors VALUES (?,?,?)",
-                ("clip-other", FINGERPRINT, struct.pack("<4f", 1, 0, 0, 0)),
+                ("clip-other", FINGERPRINT, struct.pack("<4f", 3, 4, 0, 0)),
             )
         index = vector_index.VectorIndex(self.catalog._database, self.cache)
         with patch.object(vector_index, "_load_backend", return_value=(_backend(), None)):
@@ -266,6 +266,74 @@ class VectorIndexTests(unittest.TestCase):
         self.assertEqual({item.library_id for item in only_a.candidates}, {self.library_id})
         self.assertEqual({item.library_id for item in both.candidates}, {self.library_id, other_id})
         self.assertTrue(all(item.library_id in {self.library_id, other_id} for item in both.candidates))
+        self.assertEqual([item.clip_id for item in both.candidates], ['clip-0', 'clip-other', 'clip-1'])
+        for query in ((1, 0, 0, 0), (0, 1, 0, 0), (1, 1, 0, 0), (-1, 0, 0, 0)):
+            for limit in (1, 2, 3):
+                with self.subTest(query=query, limit=limit), \
+                     patch.object(vector_index, '_load_backend', return_value=(_backend(), None)):
+                    result = index.search('query', [self.library_id, other_id], limit, Encoder(query=query),
+                                          allowed_library_ids=[self.library_id, other_id], fallback=False)
+                ordered = sorted(result.candidates, key=lambda item: (-item.similarity, item.library_id, item.clip_id))
+                self.assertEqual(list(result.candidates), ordered)
+                self.assertEqual(len(result.candidates), limit)
+
+    def test_final_validation_rejects_changed_root_and_offline_status(self):
+        asset = self.add_asset()
+        clip, = self.add_vectors(asset, [[1, 0, 0, 0]])
+        spare = self.base / 'spare'
+        spare.mkdir()
+        try:
+            os.link(self.root / 'movie.mp4', spare / 'movie.mp4')
+        except OSError as exc:
+            self.skipTest(f'hard links unavailable: {exc}')
+        # Linking changes the original file's ctime; the catalog must bind the new signature.
+        with closing(self.catalog._connect()) as db, db:
+            db.execute('UPDATE assets SET file_sig=? WHERE id=?', (_signature(_stat(self.root / 'movie.mp4')), asset))
+        original = self.base / 'parked'
+        index = vector_index.VectorIndex.from_catalog(self.catalog, self.cache)
+        scope = [self.library_id]
+        validate = index._validate_candidates
+        signature = _signature(_stat(self.root / 'movie.mp4'))
+        for change, fallback in product(('replace', 'missing', 'offline'), (False, True)):
+            with self.subTest(change=change, fallback=fallback), \
+                 patch.object(vector_index, '_load_backend', return_value=(_backend(), None)):
+                expected = index.search('query', scope, 1, self.encoder, allowed_library_ids=scope, fallback=False)
+                self.assertEqual([item.clip_id for item in expected.candidates], [clip])
+                fired = []
+
+                def change_before_validation(*args):
+                    fired.append(True)
+                    if change == 'offline':
+                        with closing(self.catalog._connect()) as writer, writer:
+                            writer.execute("UPDATE libraries SET status='offline' WHERE id=?", (self.library_id,))
+                    else:
+                        self.assertEqual(self.root.resolve(strict=True), self.base / 'root')
+                        self.assertFalse(original.exists())
+                        self.root.rename(original)
+                        if change == 'replace':
+                            spare.rename(self.root)
+                            self.assertEqual(_signature(_stat(self.root / 'movie.mp4')), signature)
+                    return validate(*args)
+
+                try:
+                    with patch.object(index, '_validate_candidates', side_effect=change_before_validation):
+                        if fallback:
+                            result = index.search('query', scope, 1, self.encoder, allowed_library_ids=scope)
+                            self.assertTrue(result.exact)
+                            self.assertEqual(result.catalog_results, ())
+                            self.assertIn('片库', result.fallback_reason)
+                        else:
+                            with self.assertRaisesRegex(vector_index.VectorIndexError, '候选片库'):
+                                index.search('query', scope, 1, self.encoder, allowed_library_ids=scope, fallback=False)
+                    self.assertEqual(fired, [True])
+                finally:
+                    if change == 'offline':
+                        with closing(self.catalog._connect()) as writer, writer:
+                            writer.execute("UPDATE libraries SET status='new' WHERE id=?", (self.library_id,))
+                    elif original.exists():
+                        if change == 'replace' and self.root.exists():
+                            self.root.rename(spare)
+                        original.rename(self.root)
 
     def test_model_fingerprint_partitions_indexes_and_invalidates(self):
         asset_id = self.add_asset()
