@@ -66,41 +66,46 @@ func flags(name string) *flag.FlagSet {
 	return fs
 }
 
-// Permit flags on either side of the clip ID or query, and -- before a literal query.
-func arguments(fs *flag.FlagSet, args []string, count int) ([]string, error) {
-	var options, positional []string
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
+// Commands take zero or one positional value. A -- leaves the remaining arguments literal.
+func arguments(fs *flag.FlagSet, args []string, remaining int) (string, error) {
+	var options []string
+	var value string
+	for len(args) > 0 {
+		arg := args[0]
+		args = args[1:]
 		if arg == "--" {
-			positional = append(positional, args[i+1:]...)
 			break
 		}
 		if arg == "-" || !strings.HasPrefix(arg, "-") {
-			positional = append(positional, arg)
+			value = arg
+			remaining--
 			continue
 		}
-		name, _, inline := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"), "=")
+		name, _, inline := strings.Cut(strings.TrimPrefix(arg[1:], "-"), "=")
 		if name == "help" || name == "h" {
-			return nil, flag.ErrHelp
+			return "", flag.ErrHelp
 		}
 		f := fs.Lookup(name)
 		if f == nil {
-			return nil, failure("usage", "Unknown option. Run cueback --help.")
+			return "", failure("usage", "Unknown option. Run cueback --help.")
 		}
 		options = append(options, arg)
 		boolean, ok := f.Value.(interface{ IsBoolFlag() bool })
 		if !inline && !(ok && boolean.IsBoolFlag()) {
-			i++
-			if i == len(args) {
-				return nil, failure("usage", "Missing value for --"+name+".")
+			if len(args) == 0 {
+				return "", failure("usage", "Missing value for --"+name+".")
 			}
-			options = append(options, args[i])
+			options = append(options, args[0])
+			args = args[1:]
 		}
 	}
-	if err := fs.Parse(options); err != nil || len(positional) != count {
-		return nil, failure("usage", "Invalid arguments for cueback "+fs.Name()+". Run cueback --help.")
+	if err := fs.Parse(options); err != nil || len(args) != remaining {
+		return "", failure("usage", "Invalid arguments for cueback "+fs.Name()+". Run cueback --help.")
 	}
-	return positional, nil
+	if len(args) == 1 {
+		return args[0], nil
+	}
+	return value, nil
 }
 
 func skill(args []string) error {
@@ -157,15 +162,16 @@ func network(command string, args []string) error {
 	var libraries []string
 	var limit int
 	var startMS, endMS int64
-	count := 0
+	count := 1
 	switch command {
 	case "login":
+		count = 0
 		fs.StringVar(&address, "url", "", "service origin")
 		fs.BoolVar(&allowLAN, "allow-insecure-lan", false, "trust this private IP over HTTP")
 		fs.BoolVar(&tokenStdin, "token-stdin", false, "read token from a pipe or file")
 	case "status", "libraries":
+		count = 0
 	case "search":
-		count = 1
 		fs.IntVar(&limit, "limit", 20, "maximum results")
 		fs.Func("library", "limit to this library ID (repeatable)", func(id string) error {
 			if !validID(id) {
@@ -174,22 +180,18 @@ func network(command string, args []string) error {
 			libraries = append(libraries, id)
 			return nil
 		})
-	case "clip":
-		count = 1
+	case "clip": // Only the ID and common timeout option.
 	case "prepare":
-		count = 1
 		fs.BoolVar(&wait, "wait", false, "wait until the preview is ready")
 	case "preview":
-		count = 1
 		fs.StringVar(&out, "output", "", "path to a new MP4 file")
 	case "trim":
-		count = 1
 		fs.Int64Var(&startMS, "start-ms", -1, "inclusive source start in ms")
 		fs.Int64Var(&endMS, "end-ms", -1, "exclusive source end in ms")
 	default:
 		return failure("usage", "Unknown command. Run cueback --help.")
 	}
-	pos, err := arguments(fs, args, count)
+	value, err := arguments(fs, args, count)
 	if err != nil {
 		return err
 	}
@@ -199,16 +201,12 @@ func network(command string, args []string) error {
 	if command == "login" {
 		return login(address, allowLAN, tokenStdin, time.Duration(*timeout)*time.Second)
 	}
-	var value string
-	if count > 0 {
-		value = pos[0]
-		if command == "search" {
-			if strings.TrimSpace(value) == "" || utf8.RuneCountInString(value) > 2048 || limit < 1 || limit > 200 {
-				return failure("usage", "Provide a query of 1–2048 characters and --limit between 1 and 200.")
-			}
-		} else if !validID(value) {
-			return failure("usage", "Expected a clip ID returned by cueback search.")
+	if command == "search" {
+		if strings.TrimSpace(value) == "" || utf8.RuneCountInString(value) > 2048 || limit < 1 || limit > 200 {
+			return failure("usage", "Provide a query of 1–2048 characters and --limit between 1 and 200.")
 		}
+	} else if count == 1 && !validID(value) {
+		return failure("usage", "Expected a clip ID returned by cueback search.")
 	}
 	if command == "preview" && out == "" {
 		return failure("usage", "Provide --output with a new file path.")

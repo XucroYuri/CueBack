@@ -78,24 +78,22 @@ func (a *apiClient) request(ctx context.Context, method, path string, body objec
 		}
 		return nil, failure("connection", "Cannot connect to the service. Check its address, reachability and TLS certificate.")
 	}
-	if resp.StatusCode >= 300 && resp.StatusCode <= 399 {
-		resp.Body.Close()
-		return nil, &clientError{"redirect", "The service redirected the request. Configure its final trusted origin.", resp.StatusCode}
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if status := resp.StatusCode; status < 200 || status >= 300 {
 		resp.Body.Close()
 		code, message := "http_error", "The service rejected the request."
-		switch resp.StatusCode {
-		case 401:
+		switch {
+		case status >= 300 && status < 400:
+			code, message = "redirect", "The service redirected the request. Configure its final trusted origin."
+		case status == 401:
 			code, message = "unauthorized", "The service did not accept this credential."
-		case 403:
+		case status == 403:
 			code, message = "forbidden", "The service denied access. Check the account scope and service origin."
-		case 404:
+		case status == 404:
 			code, message = "not_found", "The item is unavailable or outside the account scope."
-		case 429, 503:
+		case status == 429 || status == 503:
 			code, message = "busy", "The service is busy or the media is temporarily unavailable."
 		}
-		return nil, &clientError{code, message, resp.StatusCode}
+		return nil, &clientError{code, message, status}
 	}
 	typeName, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err != nil || typeName != accept {
@@ -216,20 +214,18 @@ func (a *apiClient) search(ctx context.Context, query string, libraries []string
 
 func (a *apiClient) clip(ctx context.Context, command, id string, start, end int64) error {
 	path := "/api/clips/" + id
-	var result clip
+	var reply struct {
+		Clip clip `json:"clip"`
+	}
+	result := &reply.Clip
+	var err error
 	if command == "trim" {
-		var reply struct {
-			Clip clip `json:"clip"`
-		}
-		body := object{"start_ms": start, "end_ms": end}
-		if err := a.json(ctx, "POST", path+"/trim", body, &reply); err != nil {
-			return err
-		}
-		result = reply.Clip
+		err = a.json(ctx, "POST", path+"/trim", object{"start_ms": start, "end_ms": end}, &reply)
 	} else {
-		if err := a.json(ctx, "GET", path, nil, &result); err != nil {
-			return err
-		}
+		err = a.json(ctx, "GET", path, nil, result)
+	}
+	if err != nil {
+		return err
 	}
 	if err := result.validate(); err != nil {
 		return err
