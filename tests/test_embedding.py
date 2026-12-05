@@ -1,4 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
+from itertools import product
 import io
 import json
 import math
@@ -334,6 +336,96 @@ class DecodeTests(unittest.TestCase):
         with wave.open(io.BytesIO(sample)) as wav:
             self.assertEqual((wav.getnchannels(), wav.getsampwidth(), wav.getframerate()), (1, 2, 16000))
             self.assertEqual(wav.readframes(320), b'\0\0' * 320)
+
+    def test_generated_dual_pipe_limits_preserve_bytes_and_error_precedence(self):
+        emit = 'import sys; a,b,c=map(int,sys.argv[1:]); sys.stdout.buffer.write(b"v"*a); sys.stderr.buffer.write(b"d"*b); sys.exit(c)'
+        limit, diagnostic_limit = 32 * 1024, 256 * 1024
+        sizes = ((0, 0), (limit, 0), (0, diagnostic_limit), (limit, diagnostic_limit),
+                 (limit + 1, 0), (0, diagnostic_limit + 1), (limit + 1, diagnostic_limit + 1))
+        for (out, err), code in product(sizes, (0, 7)):
+            with self.subTest(out=out, err=err, exit=code):
+                command = [sys.executable, '-c', emit, str(out), str(err), str(code)]
+                if out > limit or err > diagnostic_limit:
+                    with self.assertRaisesRegex(embedding.EmbeddingError, '超过输出上限'):
+                        embedding._run(command, '测试', limit)
+                elif code:
+                    with self.assertRaisesRegex(embedding.EmbeddingError, '退出码 7'):
+                        embedding._run(command, '测试', limit)
+                else:
+                    self.assertEqual(embedding._run(command, '测试', limit), (b'v'*out, b'd'*err))
+
+    def test_timeout_reaps_child_with_open_or_closed_pipes(self):
+        create = subprocess.Popen
+        for close in ('pass', 'os.close(1); os.close(2)'):
+            started = []
+            def remember(*args, **kwargs):
+                process = create(*args, **kwargs)
+                started.append(process)
+                return process
+            with self.subTest(close=close), patch.object(embedding, '_MEDIA_TIMEOUT_SECONDS', 0.35), \
+                 patch.object(embedding.subprocess, 'Popen', side_effect=remember):
+                command = [sys.executable, '-c', f'import os,time; {close}; time.sleep(4)']
+                with self.assertRaisesRegex(embedding.EmbeddingError, '超时'):
+                    embedding._run(command, '测试', 1024)
+                process, = started
+                self.assertIsNotNone(process.poll())
+                self.assertTrue(process.stdout.closed and process.stderr.closed)
+
+    def test_reader_start_failure_kills_decoder_before_joining_readers(self):
+        for started in (0, 1):
+            with self.subTest(started=started):
+                process = Mock(stdout=object(), stderr=object())
+                workers = Mock()
+                workers.submit.side_effect = [Mock()] * started + [RuntimeError('reader could not start')]
+
+                @contextmanager
+                def reader_group():
+                    try:
+                        yield workers
+                    finally:
+                        process.kill.assert_called_once()
+
+                with patch.object(embedding.subprocess, 'Popen', return_value=nullcontext(process)), \
+                     patch.object(embedding, 'ThreadPoolExecutor', return_value=reader_group()):
+                    with self.assertRaisesRegex(RuntimeError, 'reader could not start'):
+                        embedding._run(['ffmpeg'], '测试', 1024)
+                process.wait.assert_not_called()
+
+    def test_pipe_reads_and_process_exit_share_one_timeout_budget(self):
+        process = Mock()
+        process.__enter__ = Mock(return_value=process)
+        process.__exit__ = Mock(return_value=False)
+        process.wait.return_value = 0
+        stdout, stderr = Mock(), Mock()
+        stdout.result.return_value, stderr.result.return_value = b'video', b''
+        pool = Mock()
+        pool.__enter__ = Mock(return_value=pool)
+        pool.__exit__ = Mock(return_value=False)
+        pool.submit.side_effect = (stdout, stderr)
+        with patch.object(embedding.subprocess, 'Popen', return_value=process), \
+             patch.object(embedding, 'ThreadPoolExecutor', return_value=pool), \
+             patch.object(embedding, 'monotonic', side_effect=(0, 1, 4, 7)), \
+             patch.object(embedding, '_MEDIA_TIMEOUT_SECONDS', 10):
+            self.assertEqual(embedding._run(['ffmpeg'], '测试', 1024), (b'video', b''))
+        stdout.result.assert_called_once_with(timeout=9)
+        stderr.result.assert_called_once_with(timeout=6)
+        process.wait.assert_called_once_with(timeout=3)
+        process.kill.assert_not_called()
+
+    def test_generated_rgb_frame_bytes_survive_payload_assembly(self):
+        unit = embedding._FRAME_BYTES
+        pts = (12_345, 1_543_210, 2_012_345, 3_234_567)
+        for count in (1, 2, len(pts)):
+            with self.subTest(count=count):
+                blocks = [bytes([i, i+3, 255-i]) * (unit // 3) for i in range(count)]
+                output = b''.join(blocks)
+                notices = b''.join(f'[Parsed_showinfo_0] n: {i} pts: {value} rest\n'.encode()
+                                   for i, value in enumerate(pts[:count]))
+                with patch.object(embedding, '_run', return_value=(output, notices)):
+                    frames = embedding._frames(['ffmpeg'], 0, 4000)
+                self.assertEqual(frames, [(f'00:{i:02d} ', embedding._PPM_HEADER + block)
+                                          for i, block in enumerate(blocks)])
+                self.assertTrue(all(type(frame) is bytes for _, frame in frames))
 
     def test_subprocess_output_is_bounded(self):
         with self.assertRaisesRegex(embedding.EmbeddingError, '输出上限'):

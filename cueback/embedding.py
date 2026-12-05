@@ -1,7 +1,7 @@
 """Offline EmbeddingGemma 2 queries and timestamped audiovisual clips."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as ReaderTimeout
 import hashlib
 import io
 import json
@@ -12,6 +12,7 @@ import re
 import stat
 import subprocess
 from threading import Lock
+from time import monotonic
 from types import ModuleType
 from typing import TYPE_CHECKING, BinaryIO, Sequence
 import wave
@@ -75,15 +76,18 @@ def _run(command: list[str], action: str, output_limit: int,
 
             assert process.stdout is not None and process.stderr is not None
             diagnostic_limit = 256 * 1024
-            stdout = readers.submit(read, process.stdout, output_limit)
-            stderr = readers.submit(read, process.stderr, diagnostic_limit)
+            deadline = monotonic() + _MEDIA_TIMEOUT_SECONDS
             try:
-                code = process.wait(timeout=_MEDIA_TIMEOUT_SECONDS)
+                stdout = readers.submit(read, process.stdout, output_limit)
+                stderr = readers.submit(read, process.stderr, diagnostic_limit)
+                # Pipe EOF normally arrives with exit, avoiding timed wait polling on POSIX.
+                data = stdout.result(timeout=max(0, deadline - monotonic()))
+                diagnostics = stderr.result(timeout=max(0, deadline - monotonic()))
+                code = process.wait(timeout=max(0, deadline - monotonic()))
             except BaseException:
                 process.kill()
                 raise
-            data, diagnostics = stdout.result(), stderr.result()
-    except subprocess.TimeoutExpired as exc:
+    except (subprocess.TimeoutExpired, ReaderTimeout) as exc:
         raise EmbeddingError(f'{action}超时。') from exc
     except OSError as exc:
         raise EmbeddingError(f'{action}失败。{exc}') from exc
@@ -132,10 +136,11 @@ def _frames(command: list[str], stream: int, duration_ms: int,
             or timestamps[0] < 0 or timestamps[-1] >= end_us):
         raise EmbeddingError('视频帧与时间戳不匹配。')
     frames = []
+    pixels = memoryview(data)
     for index, pts in enumerate(timestamps):
         minutes, seconds = divmod(pts // _FRAME_INTERVAL_US, 60)
         start = index * _FRAME_BYTES
-        frames.append((f'{minutes:02d}:{seconds:02d} ', _PPM_HEADER + data[start:start + _FRAME_BYTES]))
+        frames.append((f'{minutes:02d}:{seconds:02d} ', _PPM_HEADER + pixels[start:start + _FRAME_BYTES]))
     return frames
 
 
