@@ -6,7 +6,7 @@
   const svgNS = 'http://www.w3.org/2000/svg';
   const state = {
     caps: null, libraries: [], scope: new Set(), librariesLoaded: false, libraryError: '',
-    locked: false, query: '', stage: 'boot', problem: '', groups: [], clips: new Map(),
+    locked: false, query: '', stage: 'boot', problem: '', groups: new Map(), clips: new Map(),
     group: null, clip: null, favorites: null, onlySaved: false, favoritesView: false, unavailableFavorites: 0, saving: new Set(),
     panel: 'results', focused: false,
   };
@@ -50,19 +50,13 @@
   }
   function dialogOpen(dialog) { if (!dialog.open) dialog.showModal(); }
   function message(error) { return error.message || '请求失败，请重试。'; }
-  function code(ms) {
+  function code(ms, input = false) {
     const n = Math.max(0, Math.round(ms));
     const hours = Math.floor(n / 3600000);
     const minutes = String(Math.floor(n / 60000) % 60).padStart(2, '0');
     const seconds = String(Math.floor(n / 1000) % 60).padStart(2, '0');
-    return `${hours ? `${hours}:` : ''}${minutes}:${seconds}.${String(n % 1000).padStart(3, '0')}`;
-  }
-  function inputCode(ms) {
-    const n = Math.max(0, Math.round(ms));
-    const hours = Math.floor(n / 3600000);
-    const minutes = String(Math.floor(n / 60000) % 60).padStart(2, '0');
-    const seconds = String(Math.floor(n / 1000) % 60).padStart(2, '0');
-    return `${hours ? `${String(hours).padStart(2, '0')}:` : ''}${minutes}:${seconds}.${String(n % 1000).padStart(3, '0')}`;
+    const hourText = input ? String(hours).padStart(2, '0') : hours;
+    return `${hours ? `${hourText}:` : ''}${minutes}:${seconds}.${String(n % 1000).padStart(3, '0')}`;
   }
   function parseTimeInput(raw) {
     const value = String(raw).trim();
@@ -70,14 +64,16 @@
     const split = value.split('.');
     if (split.length > 2) return { error: '请使用 mm:ss[.fff] 或 hh:mm:ss[.fff] 输入时间。' };
     const clock = split[0].split(':');
-    if (![2, 3].includes(clock.length) || clock.some((part) => !/^\d{1,2}$/.test(part))) {
+    const hour = clock.length === 3 ? clock.shift() : '0';
+    if (clock.length !== 2 || !/^\d{1,10}$/.test(hour) || clock.some((part) => !/^\d{1,2}$/.test(part))) {
       return { error: '请使用 mm:ss[.fff] 或 hh:mm:ss[.fff] 输入时间。' };
     }
     if (split[1] != null && !/^\d{1,3}$/.test(split[1])) return { error: '小数位最多三位，用于表示毫秒。' };
-    const [hours, minutes, seconds] = clock.length === 3 ? clock.map(Number) : [0, ...clock.map(Number)];
+    const hours = Number(hour), [minutes, seconds] = clock.map(Number);
     if (minutes > 59 || seconds > 59) return { error: '分钟和秒必须在 00–59 之间。' };
     const fraction = split[1] || '';
-    return { ms: ((hours * 3600 + minutes * 60 + seconds) * 1000) + Number(fraction.padEnd(3, '0')) };
+    const ms = ((hours * 3600 + minutes * 60 + seconds) * 1000) + Number(fraction.padEnd(3, '0'));
+    return Number.isSafeInteger(ms) ? { ms } : { error: '时间超出可精确表示的范围。' };
   }
   function evidence(clip) {
     const parts = Array.isArray(clip.evidence) ? clip.evidence : [clip.evidence];
@@ -138,7 +134,7 @@
     closeTrimDialog();
     releaseVideo();
     pendingPlay = null;
-    state.groups = [];
+    state.groups = new Map();
     state.clips = new Map();
     state.group = state.clip = null;
     currentView = '';
@@ -318,7 +314,7 @@
       else if (!state.libraries.length) libraryNote(state.caps.can_manage ? '尚未添加片库。' : '当前账号还没有可访问的片库。');
       else libraryNote('');
       renderLibraries();
-      const changed = state.groups.some((group) => !existing.has(String(group.first.library_id))) ||
+      const changed = [...state.groups.values()].some((group) => !existing.has(String(group.first.library_id))) ||
         previousScope !== [...state.scope].sort().join('\n') ||
         (wasLoaded && (previousLibraries.size !== state.libraries.length || state.libraries.some((lib) => {
           const prior = previousLibraries.get(String(lib.id));
@@ -727,6 +723,7 @@
     const film = JSON.stringify([String(item.library_id), String(item.asset_id), String(item.revision)]);
     return { ...(fallback || {}), ...item, key, film };
   }
+  function compareHits(a, b) { return a.start_ms - b.start_ms || a.end_ms - b.end_ms; }
   function groupResults(results) {
     const groups = new Map(), clips = new Map();
     for (const item of results) {
@@ -738,8 +735,8 @@
       if (!groups.has(film)) groups.set(film, { key: film, first: clip, hits: [] });
       groups.get(film).hits.push(clip);
     }
-    for (const group of groups.values()) group.hits.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
-    state.groups = [...groups.values()];
+    for (const group of groups.values()) group.hits.sort(compareHits);
+    state.groups = groups;
     state.clips = clips;
   }
   function search(query) { return loadResults({ query: query.trim() }); }
@@ -804,7 +801,7 @@
     const activeFilm = document.activeElement?.closest('.candidate')?.dataset.film;
     currentView = viewKey();
     const memory = restore ? views.get(currentView) : null;
-    const visible = state.groups.filter((group) => allowedHits(group).length);
+    const visible = [...state.groups.values()].filter((group) => allowedHits(group).length);
     const desired = state.clips.get(memory?.id) || state.clips.get(previous);
     const desiredGroup = visible.find((group) => group.key === desired?.film);
     const group = desiredGroup || visible[0];
@@ -816,7 +813,7 @@
       fragment.append(row);
     }
     list.replaceChildren(fragment);
-    if (clip) selectClip(clip);
+    if (clip) selectClip(clip, true);
     else {
       releaseVideo();
       pendingPlay = null;
@@ -835,17 +832,17 @@
       $('inspect-scroll').scrollTop = memory?.inspectorY || 0;
     }
   }
-  function selectClip(clip) {
+  function selectClip(clip, rebuildHits = false) {
     if (trimContext && (trimContext.clipKey !== clip.key || trimContext.groupKey !== clip.film)) closeTrimDialog();
     const changed = state.clip?.key !== clip.key;
     const filmChanged = state.group?.key !== clip.film;
     if (changed) { pendingPlay = null; releaseVideo(); }
     if (filmChanged && state.group) inspectorPosition.set(state.group.key, $('inspect-scroll').scrollTop);
     state.clip = clip;
-    state.group = state.groups.find((group) => group.key === clip.film);
+    state.group = state.groups.get(clip.film);
     selectionByFilm.set(clip.film, clip.key);
     for (const row of $('result-list').children) {
-      const group = state.groups.find((item) => item.key === row.dataset.film);
+      const group = state.groups.get(row.dataset.film);
       const rep = representative(group);
       row.dataset.clip = rep.key;
       row.setAttribute('aria-current', String(group.key === clip.film));
@@ -855,18 +852,25 @@
       row.title = `预览${rep.title}，${code(rep.start_ms)} 至 ${code(rep.end_ms)}`;
       paintRow(row, rep);
     }
-    if (filmChanged || !$('hit-list').children.length) {
+    const hitList = $('hit-list');
+    if (rebuildHits || filmChanged || !hitList.children.length) {
+      const focusedHit = document.activeElement?.closest('#hit-list [data-clip]')?.dataset.clip;
       const fragment = document.createDocumentFragment();
-      for (const hit of state.group.hits) {
+      for (const hit of allowedHits(state.group)) {
         const row = $('hit-template').content.firstElementChild.cloneNode(true);
         row.dataset.clip = hit.key;
         row.querySelector('.hit-time').textContent = `${code(hit.start_ms)} – ${code(hit.end_ms)}`;
         row.querySelector('.hit-evidence').textContent = evidence(hit);
         fragment.append(row);
       }
-      $('hit-list').replaceChildren(fragment);
+      hitList.replaceChildren(fragment);
+      if (focusedHit) {
+        const rows = [...hitList.children];
+        const target = rows.find((row) => row.dataset.clip === focusedHit) || rows.find((row) => row.dataset.clip === clip.key);
+        target?.focus({ preventScroll: true });
+      }
     }
-    for (const row of $('hit-list').children) {
+    for (const row of hitList.children) {
       row.setAttribute('aria-current', String(row.dataset.clip === clip.key));
       paintRow(row, state.clips.get(row.dataset.clip));
     }
@@ -887,9 +891,13 @@
   function clearTrimFeedback() {
     for (const input of [$('trim-start'), $('trim-end')]) setTrimFieldError(input, '');
     text('trim-error', '');
-    $('trim-form').removeAttribute('aria-busy');
-    $('trim-submit').disabled = false;
-    text('trim-submit', '保存调整');
+    trimBusy(false);
+  }
+  function trimBusy(busy) {
+    if (busy) $('trim-form').setAttribute('aria-busy', 'true');
+    else $('trim-form').removeAttribute('aria-busy');
+    $('trim-submit').disabled = busy;
+    text('trim-submit', busy ? '正在保存…' : '保存调整');
   }
   function resetTrimDialog() {
     const origin = trimOrigin;
@@ -899,9 +907,7 @@
     trimRequest++;
     trimContext = null;
     trimSubmitting = false;
-    $('trim-form').removeAttribute('aria-busy');
-    $('trim-submit').disabled = false;
-    text('trim-submit', '保存调整');
+    trimBusy(false);
     if (origin?.isConnected) requestAnimationFrame(() => {
       if ($('trim-dialog').open || document.querySelector('dialog[open]')) return;
       if (!origin.disabled && origin.getClientRects().length) {
@@ -927,8 +933,8 @@
     trimController = null;
     trimRequest++;
     trimContext = { session, groupKey: group.key, clipKey: clip.key, clipId: clip.id, durationMs: clip.duration_ms };
-    $('trim-start').value = inputCode(clip.start_ms);
-    $('trim-end').value = inputCode(clip.end_ms);
+    $('trim-start').value = code(clip.start_ms, true);
+    $('trim-end').value = code(clip.end_ms, true);
     text('trim-film', clip.title);
     text('trim-source', `原片长度 ${code(clip.duration_ms)}　当前 ${code(clip.start_ms)} – ${code(clip.end_ms)}`);
     text('trim-status', '');
@@ -942,29 +948,23 @@
   }
   function readTrimRange(context) {
     const startInput = $('trim-start'), endInput = $('trim-end');
-    setTrimFieldError(startInput, '');
-    setTrimFieldError(endInput, '');
-    text('trim-error', '');
     const start = parseTimeInput(startInput.value), end = parseTimeInput(endInput.value);
     let startError = start.error || '', endError = end.error || '';
-    if (startError) setTrimFieldError(startInput, startError);
-    if (endError) setTrimFieldError(endInput, endError);
-    if (startError || endError) {
-      text('trim-error', '请检查标出的时间格式。');
-      (startError ? startInput : endInput).focus();
-      (startError ? startInput : endInput).select();
-      return null;
-    }
+    const badFormat = startError || endError;
     const duration = context.durationMs;
-    if (start.ms >= duration) startError = `入点必须早于原片结尾 ${code(duration)}。`;
-    if (end.ms > duration) endError = `出点不能晚于原片结尾 ${code(duration)}。`;
-    if (!startError && !endError && end.ms - start.ms < 1) endError = '出点必须比入点晚至少 1 毫秒。';
-    if (startError) setTrimFieldError(startInput, startError);
-    if (endError) setTrimFieldError(endInput, endError);
+    if (!badFormat) {
+      if (start.ms >= duration) startError = `入点必须早于原片结尾 ${code(duration)}。`;
+      if (end.ms > duration) endError = `出点不能晚于原片结尾 ${code(duration)}。`;
+      if (!startError && !endError && end.ms - start.ms < 1) endError = '出点必须比入点晚至少 1 毫秒。';
+    }
+    setTrimFieldError(startInput, startError);
+    setTrimFieldError(endInput, endError);
+    text('trim-error', '');
     if (startError || endError) {
-      text('trim-error', '请检查标出的时间范围。');
-      (startError ? startInput : endInput).focus();
-      (startError ? startInput : endInput).select();
+      text('trim-error', badFormat ? '请检查标出的时间格式。' : '请检查标出的时间范围。');
+      const invalid = startError ? startInput : endInput;
+      invalid.focus();
+      invalid.select();
       return null;
     }
     if (end.ms - start.ms > 120000) {
@@ -976,13 +976,13 @@
     return { start_ms: start.ms, end_ms: end.ms };
   }
   function addManualClip(clip, groupKey) {
-    const group = state.groups.find((item) => item.key === groupKey);
+    const group = state.groups.get(groupKey);
     if (!group) throw new Error('当前分组已变化，未加入调整片段。');
     state.clips.set(clip.key, clip);
     const existing = group.hits.findIndex((hit) => hit.key === clip.key);
     if (existing >= 0) group.hits[existing] = clip;
     else group.hits.push(clip);
-    group.hits.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+    group.hits.sort(compareHits);
     preparation?.records.delete(clip.key);
     selectionByFilm.set(groupKey, clip.key);
   }
@@ -1003,14 +1003,11 @@
     }
     const range = readTrimRange(context);
     if (!range) return;
-    const form = $('trim-form'), button = $('trim-submit');
     trimSubmitting = true;
     const request = ++trimRequest;
     const controller = new AbortController();
     trimController = controller;
-    form.setAttribute('aria-busy', 'true');
-    button.disabled = true;
-    text('trim-submit', '正在保存…');
+    trimBusy(true);
     text('trim-error', '');
     try {
       const data = await api(`/api/clips/${encodeURIComponent(context.clipId)}/trim`, { method: 'POST', body: range, signal: controller.signal });
@@ -1029,7 +1026,6 @@
       releaseVideo();
       addManualClip(manual, context.groupKey);
       $('trim-dialog').close();
-      $('hit-list').replaceChildren();
       displayResults(manual.key, false);
       if (state.clip?.key !== manual.key) selectClip(manual);
       text('trim-status', `已加入手动调整片段，${code(manual.start_ms)} 至 ${code(manual.end_ms)}，当前已选中。可按播放键试听。`);
@@ -1041,9 +1037,7 @@
       if (request === trimRequest) {
         trimSubmitting = false;
         trimController = null;
-        form.removeAttribute('aria-busy');
-        button.disabled = false;
-        text('trim-submit', '保存调整');
+        trimBusy(false);
       }
     }
   }
@@ -1058,7 +1052,7 @@
       text('film-source', `${filmMeta(clip)}　原片 ${code(clip.duration_ms)}`);
       $('film-source').removeAttribute('title');
       $('trim-open').setAttribute('aria-label', `调整「${clip.title}」的原片入出点`);
-      text('hit-count', `${state.group.hits.length} 段`);
+      text('hit-count', `${allowedHits(state.group).length} 段`);
       text('focus-title', clip.title);
     } else {
       for (const id of ['focus-title', 'film-title', 'film-source', 'hit-count', 'clock', 'clock-end', 'play-state']) text(id, '');
@@ -1131,17 +1125,17 @@
     else if (state.stage === 'error') showEmpty(state.favoritesView ? '收藏读取失败' : '检索失败', state.problem, 'info', state.favoritesView ? showFavorites : () => search(state.query), '重试');
     else if (state.stage !== 'results') showEmpty('开始检索片段', '在上方输入线索，候选将按原片归组。', 'film');
     else {
-      const visible = state.groups.filter((group) => allowedHits(group).length);
-      const count = visible.reduce((total, group) => total + allowedHits(group).length, 0);
-      text('result-count', state.favoritesView ? `${visible.length} 部影片，${count} 段收藏${state.unavailableFavorites ? `，${state.unavailableFavorites} 段暂不可用` : ''}` : state.query ? `${visible.length} 部影片，${count} 段命中` : `${visible.length} 部影片`);
-      if (!state.groups.length && state.favoritesView) showEmpty('还没有可播放的收藏', state.unavailableFavorites ? `${state.unavailableFavorites} 段收藏的原片或版本暂不可用。` : '在片段预览中点击「收藏片段」，下次可从这里打开。', 'bookmark');
-      else if (!state.groups.length) {
+      const sizes = Array.from(state.groups.values(), (group) => allowedHits(group).length).filter(Boolean);
+      const films = sizes.length, count = sizes.reduce((sum, size) => sum + size, 0);
+      text('result-count', state.favoritesView ? `${films} 部影片，${count} 段收藏${state.unavailableFavorites ? `，${state.unavailableFavorites} 段暂不可用` : ''}` : state.query ? `${films} 部影片，${count} 段命中` : `${films} 部影片`);
+      if (!state.groups.size && state.favoritesView) showEmpty('还没有可播放的收藏', state.unavailableFavorites ? `${state.unavailableFavorites} 段收藏的原片或版本暂不可用。` : '在片段预览中点击「收藏片段」，下次可从这里打开。', 'bookmark');
+      else if (!state.groups.size) {
         if (!showLibraryProgress(scope)) {
           if (!state.query) showEmpty('片库还没有可检索的影片', (caps.can_scan ?? caps.can_manage) ? '将视频放入片库目录后，从片库重新扫描。' : '片库扫描完成后仍无影片，请联系管理员。', 'film', showLibraries, '查看片库状态');
           else showEmpty('未找到匹配片段', '试试更短的台词、片名，或调整片库范围。', 'search', () => { $('query').focus(); $('query').select(); }, '修改查询');
         }
       }
-      else if (!visible.length) showEmpty('本次结果中没有收藏', '可在片段预览中收藏命中区间。', 'bookmark', toggleFilter, '查看全部结果');
+      else if (!films) showEmpty('本次结果中没有收藏', '可在片段预览中收藏命中区间。', 'bookmark', toggleFilter, '查看全部结果');
       else $('results-empty').hidden = true;
     }
   }

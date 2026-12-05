@@ -188,6 +188,18 @@ try {
   assert.notEqual(manualId, previewPath.split('/').at(-2));
   await click('#save');
   await waitFor("document.getElementById('save').getAttribute('aria-pressed') === 'true'");
+  await click('#favorite-filter');
+  await waitFor("document.getElementById('favorite-filter').getAttribute('aria-pressed') === 'true'");
+  assert.deepEqual(await js("Array.from(document.querySelectorAll('#hit-list [data-clip]'), row => row.dataset.clip)"), [manualId]);
+  assert.equal(await js("document.getElementById('hit-count').textContent"), '1 段');
+  await click('#save');
+  await waitFor("document.querySelectorAll('#result-list [data-clip]').length === 0 && document.getElementById('empty-title').textContent === '本次结果中没有收藏'");
+  assert.equal(await js("document.querySelectorAll('#hit-list [data-clip]').length"), 0);
+  await click('#favorite-filter');
+  await waitFor("document.querySelectorAll('#hit-list [data-clip]').length >= 2");
+  assert.equal(await js("document.querySelector('#hit-list [aria-current=true]').dataset.clip"), manualId);
+  await click('#save');
+  await waitFor("document.getElementById('save').getAttribute('aria-pressed') === 'true'");
   await click('#play-toggle');
   await waitFor("document.querySelector('video')?.currentTime > 0.1");
   await waitFor("document.querySelector('video')?.ended && !document.getElementById('end-actions').hidden",15000);
@@ -243,6 +255,41 @@ try {
   await deliverSupersededResult(401, {error: 'expired response from the previous request'});
   assert.equal(await js("document.querySelectorAll('.candidate').length"), count);
   assert.equal(await js("document.getElementById('all-favorites').getAttribute('aria-pressed')"), 'false');
+
+  // Use the real workbench controls with generated long-duration metadata and a local API stub.
+  await js(`(() => {
+    const original = window.fetch;
+    window.fetch = async (url, options = {}) => {
+      if (url === '/api/search') {
+        const response = await original(url, options);
+        const data = await response.json();
+        const hit = data.results[0];
+        if (hit) window.longFixture = Object.assign(hit, {
+          start_ms: 360123456, play_start_ms: 360123456, end_ms: 360128456, duration_ms: 360130000
+        });
+        return new Response(JSON.stringify(data), {status: response.status, headers: {'Content-Type': 'application/json'}});
+      }
+      if (String(url).endsWith('/trim')) {
+        window.longTrimRequest = JSON.parse(options.body);
+        const clip = {...window.longFixture, id: 'long-trim-fixture', kind: 'manual',
+          start_ms: window.longTrimRequest.start_ms, play_start_ms: window.longTrimRequest.start_ms,
+          end_ms: window.longTrimRequest.end_ms};
+        return new Response(JSON.stringify({clip}), {status: 201, headers: {'Content-Type': 'application/json'}});
+      }
+      return original(url, options);
+    };
+    window.restoreFixtureFetch = () => { window.fetch = original; };
+    document.getElementById('query').value = ${JSON.stringify(model ? sceneQuery : '慢慢靠近')};
+    document.getElementById('search-form').requestSubmit();
+  })()`);
+  await waitFor("document.getElementById('clock').textContent === '100:02:03.456'");
+  await click('#trim-open');
+  assert.equal(await js("document.getElementById('trim-start').value"), '100:02:03.456');
+  assert.equal(await js("document.getElementById('trim-end').value"), '100:02:08.456');
+  await click('#trim-submit');
+  await waitFor("!document.getElementById('trim-dialog').open && Boolean(window.longTrimRequest)");
+  assert.deepEqual(await js('window.longTrimRequest'), {start_ms: 360123456, end_ms: 360128456});
+  await js('window.restoreFixtureFetch()');
 
   await call('Emulation.setDeviceMetricsOverride',{width:375,height:820,deviceScaleFactor:1,mobile:true});
   assert.ok(await js('document.documentElement.scrollWidth <= 375'));
