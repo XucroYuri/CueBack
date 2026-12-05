@@ -116,6 +116,89 @@ class VectorShapeContractTests(unittest.TestCase):
                             vector_index._data_digest(replace(state, records=(altered,))))
 
 
+class VectorCacheDocumentTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name).resolve()
+
+    def test_bounded_json_read_rejects_growth_and_truncation(self):
+        path = self.base / 'volatile.json'
+        initial = b'{"value":1}'
+        original_open, original_stat = Path.open, os.fstat
+        for limit, after in product((len(initial), len(initial) + 37),
+                                    (b'', initial[:-1], initial + b' ', initial + b'x' * (3 * 1024 * 1024))):
+            with self.subTest(limit=limit, size=len(after)):
+                path.write_bytes(initial)
+                amounts = []
+
+                def open_changed(file, *args, **kwargs):
+                    if file != path or args != ('rb',):
+                        return original_open(file, *args, **kwargs)
+                    stream = original_open(file, *args, **kwargs)
+                    read = stream.read
+
+                    def bounded(amount=-1):
+                        amounts.append(amount)
+                        return read(amount)
+
+                    stream.read = bounded
+                    return stream
+
+                def change_size(descriptor):
+                    info = original_stat(descriptor)
+                    path.write_bytes(after)
+                    return info
+
+                with patch.object(Path, 'open', open_changed), patch.object(os, 'fstat', change_size), \
+                     self.assertRaises(vector_index.VectorIndexError):
+                    vector_index._read_json(path, limit)
+                self.assertEqual(amounts, [len(initial) + 1])
+
+        replacement = path.with_name('replacement.json')
+        for reuse, value in product((False, True), ({}, {'value': 2}, {'value': 'a longer value'})):
+            path.write_bytes(initial)
+            replacement.write_text(json.dumps(value, separators=(',', ':')), encoding='utf-8')
+
+            def replace_before_open(file, *args, **kwargs):
+                if file == path and args == ('rb',):
+                    replacement.replace(file)
+                return original_open(file, *args, **kwargs)
+
+            with patch.object(Path, 'open', replace_before_open):
+                self.assertEqual(vector_index._read_json(path, 64, reuse_manifest=reuse), value)
+        path.write_bytes(initial)
+        self.assertEqual(vector_index._read_json(path, len(initial)), {'value': 1})
+        with self.assertRaises(vector_index.VectorIndexError):
+            vector_index._read_json(path, len(initial) - 1)
+
+    def test_atomic_cache_json_roundtrip_limits_and_cleanup(self):
+        path = self.base / 'publication' / 'document.json'
+        initial = {'value': 'original'}
+        vector_index._write_json_atomic(path, initial, 128)
+        original = path.read_bytes()
+        for value in ('', '片段', 'a' * 100):
+            payload = {'value': value}
+            size = len(vector_index._canonical(payload))
+            for limit in (size - 1, size, size + 1):
+                with self.subTest(value=value, limit=limit):
+                    path.write_bytes(original)
+                    if limit < size:
+                        with self.assertRaises(vector_index.VectorIndexError):
+                            vector_index._write_json_atomic(path, payload, limit)
+                        self.assertEqual(path.read_bytes(), original)
+                    else:
+                        vector_index._write_json_atomic(path, payload, limit)
+                        self.assertEqual(vector_index._read_json(path, limit), payload)
+                    self.assertEqual(list(path.parent.iterdir()), [path])
+        path.write_bytes(original)
+        for step in ('fsync', 'replace'):
+            with self.subTest(failure=step), patch.object(vector_index.os, step, side_effect=OSError(step)):
+                with self.assertRaisesRegex(OSError, step):
+                    vector_index._write_json_atomic(path, {'changed': True}, 128)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
 def _backend():
     return vector_index._Backend(Index=FakeIndex, numpy=np, version="fake-usearch-1")
 
@@ -446,6 +529,100 @@ class VectorIndexTests(unittest.TestCase):
             self.assertEqual(vector_index._decoded_manifest.cache_info(), prior)
         vector_index.clear_process_cache()
         self.assertEqual(vector_index._decoded_manifest.cache_info().currsize, 0)
+
+    def test_invalid_cache_documents_rebuild_instead_of_blocking_refresh(self):
+        clip, = self.add_vectors(self.add_asset(), [[1, 0, 0, 0]])
+        scope = [self.library_id]
+        backend = _backend()
+        index = vector_index.VectorIndex(self.catalog._database, self.cache)
+        key = vector_index._cache_key(self.library_id, self.encoder.fingerprint)
+        pointer = vector_index._pointer_path(self.cache, key)
+        with patch.object(vector_index, '_load_backend', return_value=(backend, None)):
+            index.refresh(scope, self.encoder, allowed_library_ids=scope)
+            for target, invalid in product(('pointer', 'manifest'),
+                                           ('oversized', 'malformed', 'recursive', 'symlink', 'directory')):
+                with self.subTest(target=target, invalid=invalid):
+                    generation = self.current_generation()
+                    cache_file = pointer if target == 'pointer' else generation / 'manifest.json'
+                    limit = vector_index._MAX_POINTER_BYTES if target == 'pointer' else vector_index._MAX_MANIFEST_BYTES
+                    other = self.base / f'{target}-{invalid}.json'
+                    if invalid == 'oversized':
+                        with cache_file.open('wb') as stream:
+                            stream.truncate(limit + 1)
+                    elif invalid == 'malformed':
+                        cache_file.write_bytes(b'{invalid')
+                    elif invalid == 'recursive':
+                        cache_file.write_bytes(b'[' * 1200 + b']' * 1200)
+                    elif invalid == 'symlink':
+                        cache_file.unlink()
+                        other.write_text('{}', encoding='utf-8')
+                        try:
+                            cache_file.symlink_to(other)
+                        except (OSError, NotImplementedError):
+                            self.skipTest('symlinks unavailable')
+                    else:
+                        cache_file.unlink()
+                        cache_file.mkdir()
+                    if invalid == 'directory' and target == 'pointer':
+                        with self.assertRaises(OSError):
+                            index.refresh(scope, self.encoder, allowed_library_ids=scope)
+                        self.assertTrue(cache_file.is_dir())
+                        cache_file.rmdir()
+                        index.refresh(scope, self.encoder, allowed_library_ids=scope)
+                        continue
+                    result, = index.refresh(scope, self.encoder, allowed_library_ids=scope)
+                    self.assertFalse(result.cache_hit)
+                    self.assertEqual(result.vector_count, 1)
+                    self.assertNotEqual(self.current_generation(), generation)
+                    self.assertEqual(index.search('query', scope, 1, self.encoder, allowed_library_ids=scope,
+                                                  fallback=False).candidates[0].clip_id, clip)
+
+    def test_failed_cache_publication_keeps_previous_pointer(self):
+        clip, = self.add_vectors(self.add_asset(), [[1, 0, 0, 0]])
+        scope = [self.library_id]
+        index = vector_index.VectorIndex(self.catalog._database, self.cache)
+        key = vector_index._cache_key(self.library_id, self.encoder.fingerprint)
+        pointer = vector_index._pointer_path(self.cache, key)
+        with patch.object(vector_index, '_load_backend', return_value=(_backend(), None)):
+            index.refresh(scope, self.encoder, allowed_library_ids=scope)
+            for field in ('_MAX_POINTER_BYTES', '_MAX_MANIFEST_BYTES'):
+                with self.subTest(limit=field):
+                    original = pointer.read_bytes()
+                    generation = self.current_generation()
+                    graph_before = (generation / 'index.usearch').read_bytes()
+                    manifest_before = (generation / 'manifest.json').read_bytes()
+                    with patch.object(vector_index, field, 16), self.assertRaises(vector_index.VectorIndexError):
+                        index.refresh(scope, self.encoder, allowed_library_ids=scope, force=True)
+                    self.assertEqual(pointer.read_bytes(), original)
+                    self.assertEqual((generation / 'index.usearch').read_bytes(), graph_before)
+                    self.assertEqual((generation / 'manifest.json').read_bytes(), manifest_before)
+                    self.assertEqual(list((self.cache / 'generations').glob('.tmp-*')), [])
+                    result = index.search('query', scope, 1, self.encoder, allowed_library_ids=scope, fallback=False)
+                    self.assertEqual([item.clip_id for item in result.candidates], [clip])
+
+    def test_unchanged_and_empty_refresh_retain_result_and_pointer_semantics(self):
+        clip, = self.add_vectors(self.add_asset(), [[1, 0, 0, 0]])
+        scope = [self.library_id]
+        index = vector_index.VectorIndex(self.catalog._database, self.cache)
+        key = vector_index._cache_key(self.library_id, self.encoder.fingerprint)
+        pointer = vector_index._pointer_path(self.cache, key)
+        with patch.object(vector_index, '_load_backend', return_value=(_backend(), None)):
+            first, = index.refresh(scope, self.encoder, allowed_library_ids=scope)
+            initial_pointer = pointer.read_bytes()
+            with patch.object(vector_index, '_read_library_state', wraps=vector_index._read_library_state) as read:
+                second, = index.refresh(scope, self.encoder, allowed_library_ids=scope)
+            read.assert_not_called()
+            self.assertTrue(second.cache_hit)
+            self.assertEqual(second.data_digest, first.data_digest)
+            self.assertEqual(pointer.read_bytes(), initial_pointer)
+            with closing(sqlite3.connect(self.catalog._database)) as db, db:
+                db.execute('DELETE FROM vectors WHERE clip_id=?', (clip,))
+            empty, = index.refresh(scope, self.encoder, allowed_library_ids=scope)
+            self.assertEqual((empty.vector_count, empty.dimensions, empty.cache_hit, empty.data_digest), (0, 4, False, None))
+            self.assertIsNotNone(empty.reason)
+            self.assertFalse(pointer.exists())
+            self.assertEqual(index.search('query', scope, 1, self.encoder, allowed_library_ids=scope,
+                                          fallback=False).candidates, ())
 
     def test_index_version_mismatch_rebuilds(self):
         asset_id = self.add_asset()

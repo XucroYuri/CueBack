@@ -17,7 +17,6 @@ import sys
 import tempfile
 import threading
 import time
-import uuid
 from collections import OrderedDict
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field, fields
@@ -247,12 +246,15 @@ def _decoded_manifest(data: bytes) -> Any:
 
 
 def _read_json(path: Path, limit: int, *, reuse_manifest: bool = False) -> Any:
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+    if not stat.S_ISREG(path.lstat().st_mode):
         raise VectorIndexError("索引缓存文件无效")
     with path.open("rb") as stream:
-        data = stream.read()
-    if len(data) > limit:
+        # An atomic replacement can change size before open. Bound the handle we actually read.
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise VectorIndexError("索引缓存文件无效")
+        data = stream.read(info.st_size + 1)
+    if len(data) != info.st_size:
         raise VectorIndexError("索引缓存文件无效")
     if reuse_manifest and len(data) <= _MAX_REUSED_MANIFEST_BYTES:
         return _decoded_manifest(data)
@@ -270,28 +272,21 @@ def _ensure_private_directory(path: Path) -> None:
             pass
 
 
-def _write_json_atomic(path: Path, payload: Any) -> None:
-    _ensure_private_directory(path.parent)
+def _write_json_atomic(path: Path, payload: Any, limit: int) -> None:
     data = _canonical(payload)
-    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    descriptor = os.open(temporary, flags, 0o600)
+    if len(data) > limit:
+        raise VectorIndexError("索引缓存文件超过大小上限")
+    _ensure_private_directory(path.parent)
+    temporary = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False)
     try:
-        with os.fdopen(descriptor, "wb", closefd=False) as stream:
+        with temporary as stream:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        os.replace(temporary.name, path)
         _fsync_directory(path.parent)
     finally:
-        try:
-            os.close(descriptor)
-        except OSError:
-            pass
-        try:
-            temporary.unlink()
-        except FileNotFoundError:
-            pass
+        Path(temporary.name).unlink(missing_ok=True)
 
 
 def _fsync_directory(path: Path) -> None:
@@ -508,15 +503,12 @@ def _pointer_path(cache_dir: Path, key: str) -> Path:
 
 
 def _manifest_for(cache_dir: Path, key: str, library: _Library, fingerprint: str,
-                  backend_version: str) -> _CachedIndex | None:
+                  backend_version: str, signature: dict[str, list[int] | None], *,
+                  verify_graph: bool = False) -> _CachedIndex | None:
     try:
         pointer = _read_json(_pointer_path(cache_dir, key), _MAX_POINTER_BYTES)
-        if not isinstance(pointer, dict):
-            return None
-        if pointer.get("format") != _CACHE_FORMAT:
-            return None
-        if (pointer.get("library_id") != library.id
-                or pointer.get("model_fingerprint") != fingerprint):
+        if (not isinstance(pointer, dict) or pointer.get("format") != _CACHE_FORMAT
+                or pointer.get("library_id") != library.id or pointer.get("model_fingerprint") != fingerprint):
             return None
         generation = pointer.get("generation")
         if not isinstance(generation, str) or len(generation) != 64:
@@ -524,7 +516,7 @@ def _manifest_for(cache_dir: Path, key: str, library: _Library, fingerprint: str
         if any(character not in "0123456789abcdef" for character in generation):
             return None
         generation_dir = cache_dir / "generations" / generation
-        if generation_dir.is_symlink() or not generation_dir.is_dir():
+        if not stat.S_ISDIR(generation_dir.lstat().st_mode):
             return None
         manifest_path = generation_dir / "manifest.json"
         manifest = _read_json(manifest_path, _MAX_MANIFEST_BYTES, reuse_manifest=True)
@@ -544,20 +536,20 @@ def _manifest_for(cache_dir: Path, key: str, library: _Library, fingerprint: str
                 or type(dimensions) is not int or dimensions < 1
                 or not isinstance(records, list) or len(records) != count
                 or not isinstance(manifest.get("index_sha256"), str)
-                or not isinstance(manifest.get("library"), dict)
-                or not isinstance(manifest.get("source_signature"), dict)
+                or manifest.get("source_signature") != signature
+                or manifest.get("library") != _library_payload(library)
+                or manifest.get("index_file") != "index.usearch"
                 or manifest.get("generation") != generation
                 or manifest.get("shape_digest") != pointer.get("shape_digest")
                 or manifest.get("data_digest") != pointer.get("data_digest")):
             return None
-        index_name = manifest.get("index_file")
-        if index_name != "index.usearch":
+        index_path = generation_dir / "index.usearch"
+        if not stat.S_ISREG(index_path.lstat().st_mode):
             return None
-        index_path = generation_dir / index_name
-        if index_path.is_symlink() or not index_path.is_file():
+        if verify_graph and _file_digest(index_path) != manifest["index_sha256"]:
             return None
         return _CachedIndex(index_path, manifest)
-    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+    except (OSError, ValueError, TypeError, KeyError, VectorIndexError, RecursionError):
         return None
 
 
@@ -637,7 +629,7 @@ def _write_index(database: Path, cache_dir: Path, fingerprint: str,
         manifest = _build_manifest(
             state, fingerprint, backend, index_sha256, generation, data_digest, source_signature,
         )
-        _write_json_atomic(temporary / "manifest.json", manifest)
+        _write_json_atomic(temporary / "manifest.json", manifest, _MAX_MANIFEST_BYTES)
         if _source_signature(database) != source_signature:
             raise _SourceChanged("片库在建索引期间发生变化")
         # A reader holding the old pointer can still open that complete generation.
@@ -651,7 +643,7 @@ def _write_index(database: Path, cache_dir: Path, fingerprint: str,
             "library_id": library_id,
             "model_fingerprint": fingerprint,
         }
-        _write_json_atomic(_pointer_path(cache_dir, _cache_key(library_id, fingerprint)), pointer)
+        _write_json_atomic(_pointer_path(cache_dir, _cache_key(library_id, fingerprint)), pointer, _MAX_POINTER_BYTES)
     return data_digest
 
 
@@ -754,55 +746,35 @@ class VectorIndex:
         with _file_lock(lock_path):
             for attempt in range(2):
                 signature = _source_signature(self._database)
-                hot = None
-                no_index = None
+                empty = None
                 with _read_snapshot(self._database) as db:
                     library, = _libraries(db, (library_id,))
                     cached = None if force else _manifest_for(
-                        self._cache_dir, key, library, fingerprint, backend.version,
+                        self._cache_dir, key, library, fingerprint, backend.version, signature, verify_graph=True,
                     )
-                    if (cached is not None
-                            and cached.manifest.get("source_signature") == signature
-                            and cached.manifest.get("library") == _library_payload(library)
-                            and _file_digest(cached.index_path) == cached.manifest.get("index_sha256")):
-                        hot = IndexInfo(
-                            library_id, "usearch", int(cached.manifest["count"]),
-                            int(cached.manifest["dimensions"]), True,
-                            cached.manifest.get("data_digest"),
-                            (time.perf_counter() - started) * 1000,
-                        )
-                    else:
-                        # Both metadata and vector bytes come from this one read snapshot.
+                    if cached is None:
                         state = _read_library_state(db, library, fingerprint)
                         if not state.records:
-                            no_index = IndexInfo(
-                                library_id, "usearch", 0, state.dimensions,
-                                False, None, (time.perf_counter() - started) * 1000,
-                                "片库离线或没有该模型指纹的窗口向量",
-                            )
+                            empty = IndexInfo(library_id, "usearch", 0, state.dimensions, False, None,
+                                              (time.perf_counter() - started) * 1000,
+                                              "片库离线或没有该模型指纹的窗口向量")
                 if _source_signature(self._database) != signature:
                     continue
-                if hot is not None:
-                    return hot
-                if no_index is not None:
-                    try:
-                        _pointer_path(self._cache_dir, key).unlink()
-                    except FileNotFoundError:
-                        pass
-                    return no_index
+                if cached is not None:
+                    manifest = cached.manifest
+                    return IndexInfo(library_id, "usearch", manifest["count"], manifest["dimensions"], True,
+                                     manifest.get("data_digest"), (time.perf_counter() - started) * 1000)
+                if empty is not None:
+                    _pointer_path(self._cache_dir, key).unlink(missing_ok=True)
+                    return empty
                 try:
-                    data_digest = _write_index(
-                        self._database, self._cache_dir, fingerprint, state, backend, signature,
-                    )
+                    digest = _write_index(self._database, self._cache_dir, fingerprint, state, backend, signature)
                 except _SourceChanged:
                     if attempt == 0:
                         continue
                     raise
-                return IndexInfo(
-                    library_id, "usearch", len(state.records), state.dimensions,
-                    False, data_digest,
-                    (time.perf_counter() - started) * 1000,
-                )
+                return IndexInfo(library_id, "usearch", len(state.records), state.dimensions, False, digest,
+                                 (time.perf_counter() - started) * 1000)
         raise VectorIndexError("片库在建索引期间持续变化")
 
     def search(self, query: str, library_ids: Iterable[str], limit: int, encoder: Any, *,
@@ -846,29 +818,20 @@ class VectorIndex:
 
         for attempt in range(2):
             signature = _source_signature(self._database)
-            cached: dict[str, _CachedIndex | None] = {}
+            cached: dict[str, _CachedIndex] = {}
             missing: list[str] = []
             with _read_snapshot(self._database) as db:
                 libraries = _libraries(db, library_ids)
                 for library in libraries:
                     if not library.eligible:
-                        cached[library.id] = None
                         continue
-                    manifest = _manifest_for(
-                        self._cache_dir, _cache_key(library.id, fingerprint),
-                        library, fingerprint, backend.version,
-                    )
-                    if (manifest is not None
-                            and manifest.manifest.get("source_signature") == signature
-                            and manifest.manifest.get("library") == _library_payload(library)):
+                    manifest = _manifest_for(self._cache_dir, _cache_key(library.id, fingerprint), library,
+                                             fingerprint, backend.version, signature)
+                    if manifest is not None:
                         cached[library.id] = manifest
-                        continue
-                    present = db.execute(f"SELECT 1 {_LIBRARY_WINDOW_VECTORS} LIMIT 1",
-                                         (library.id, fingerprint)).fetchone()
-                    if present is not None:
+                    elif db.execute(f"SELECT 1 {_LIBRARY_WINDOW_VECTORS} LIMIT 1",
+                                    (library.id, fingerprint)).fetchone() is not None:
                         missing.append(library.id)
-                    else:
-                        cached[library.id] = None
             if missing:
                 for library_id in missing:
                     self._refresh_one(library_id, fingerprint, backend, False)
@@ -876,8 +839,6 @@ class VectorIndex:
 
             ranked = []
             for library_id, cached_index in cached.items():
-                if cached_index is None:
-                    continue
                 if len(unit) != int(cached_index.manifest["dimensions"]):
                     raise VectorIndexError("查询向量与索引维数不同")
                 loaded = _load_index(cached_index, backend)
