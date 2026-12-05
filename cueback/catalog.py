@@ -726,17 +726,12 @@ def _ensure_vector_generation(db, library_id, fingerprint):
                    (library_id, fingerprint, library_id, fingerprint))
 
 
-def _index_file(db, library_id, token, root, source, sidecars):
-    relpath = source.relative_to(root).as_posix()
-    asset_id = _id(library_id, relpath)
-    with db:
-        db.execute("INSERT INTO seen(id) VALUES (?)", (asset_id,))
+def _index_file(db, library_id, token, source, sidecars, *, asset_id, relpath, file_sig):
     old = db.execute("SELECT * FROM assets WHERE id=?", (asset_id,)).fetchone()
-    file_sig = _signature(_stat(source))
     sub_sig = _subtitle_signature(sidecars)
     same_file = old is not None and old["file_sig"] == file_sig
     if same_file and sub_sig == old["subtitle_sig"]:
-        return asset_id, file_sig
+        return
     revision = old["revision"] if same_file else _media_hash(source, file_sig)
     new_revision = old is None or old["revision"] != revision
     if new_revision and _signature(_stat(source)) != file_sig:
@@ -768,7 +763,6 @@ def _index_file(db, library_id, token, root, source, sidecars):
             db.execute("UPDATE assets SET file_sig=? WHERE id=?", (file_sig, asset_id))
         if _subtitle_signature(sidecars) != sub_sig or _signature(_stat(source)) != file_sig:
             raise CatalogError("素材在扫描期间发生变化")
-    return asset_id, file_sig
 
 
 def _fingerprint(encoder) -> str:
@@ -1137,25 +1131,42 @@ class Catalog:
                     for source, sidecars in _walk(root):
                         if _root_key(_stat(root, directory=True)) != _root_key(initial):
                             raise OSError("片库根目录在扫描期间发生变化")
+                        relpath = source.relative_to(root).as_posix()
+                        asset_id = _id(library_id, relpath)
                         try:
-                            asset_id, file_sig = _index_file(db, library_id, token, root, source, sidecars)
-                            if encoder is not None:
-                                with db:
-                                    db.execute('UPDATE seen SET relpath=?,file_sig=? WHERE id=?',
-                                               (source.relative_to(root).as_posix(), file_sig, asset_id))
+                            file_sig = _signature(_stat(source))
+                        except _Superseded:
+                            raise
+                        except (OSError, CatalogError) as exc:
+                            file_sig = None
+                            error = error or exc
+                            error_count += 1
+                        # Reserve the ID before processing, so a repeated path cannot publish twice.
+                        with db:
+                            db.execute('INSERT INTO seen VALUES (?,?,?)',
+                                       (asset_id, relpath if encoder is not None and file_sig is not None else None,
+                                        file_sig if encoder is not None else None))
+                        if file_sig is None:
+                            continue
+                        try:
+                            _index_file(db, library_id, token, source, sidecars,
+                                        asset_id=asset_id, relpath=relpath, file_sig=file_sig)
                         except _Superseded:
                             raise
                         except (OSError, CatalogError) as exc:
                             error = error or exc
                             error_count += 1
+                            if encoder is not None:
+                                with db:
+                                    db.execute('UPDATE seen SET relpath=NULL,file_sig=NULL WHERE id=?', (asset_id,))
                     complete = True
                 except _Superseded:
                     raise
                 except OSError as exc:
                     error = error or exc
                     error_count += 1
-            # The TEMP table records only metadata that was successfully published. Read it in
-            # discovery order; inference holds no main-database read snapshot between assets.
+            # Failed metadata clears its provisional queue entry before inference begins.
+            # Read in discovery order without holding a main-database snapshot between assets.
             if encoder is not None and initial is not None:
                 for asset_id, relpath, file_sig in db.execute(
                     'SELECT id,relpath,file_sig FROM seen WHERE relpath IS NOT NULL ORDER BY rowid'

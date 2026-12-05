@@ -690,6 +690,88 @@ print(json.dumps(catalog.generation(sys.argv[2], sys.argv[3]), ensure_ascii=True
                        (self.lid,))
         self.assertEqual(self.catalog.generation(self.lid, encoder.fingerprint), before)
 
+    def test_discovery_failures_preserve_assets_and_queue_only_successes(self):
+        for use_encoder in (False, True):
+            with self.subTest(encoder=use_encoder), patch.object(catalog, '_duration_ms', return_value=1000):
+                root = self.base / f'scan-{use_encoder}'
+                root.mkdir()
+                sources = [root / f'{name}.mp4' for name in ('a-stat', 'b-subtitle', 'c-good', 'd-good')]
+                for source in sources:
+                    source.write_bytes(source.name.encode())
+                    source.with_suffix('.srt').write_text(
+                        '1\n00:00:00,100 --> 00:00:00,900\n台词\n', encoding='utf-8')
+                library = self.catalog.add_library(str(root))['id']
+                self.catalog.scan(library, TestEncoder())
+                windows = self.catalog.search('', [library], 10)
+                self.assertEqual(len(windows), 4)
+                manual = self.catalog.create_manual_clip(windows[0]['id'], 100, 700)
+                with closing(self.catalog._connect()) as db, db:
+                    db.execute('''DELETE FROM vectors WHERE clip_id IN (
+                                  SELECT c.id FROM clips c JOIN assets a ON c.asset_id=a.id
+                                  WHERE a.library_id=?)''', (library,))
+                encoder = TestEncoder()
+                sources[1].write_bytes(b'changed before interrupted hash')
+                original_stat, original_hash = catalog._stat, catalog._media_hash
+                statements, connect = [], self.catalog._connect
+
+                def stat(path, *, directory=False):
+                    if path == sources[0]:
+                        raise OSError('stat failure')
+                    return original_stat(path, directory=directory)
+
+                def hash_source(path, expected):
+                    if path == sources[1]:
+                        raise CatalogError('hash failure')
+                    return original_hash(path, expected)
+
+                def traced_connection():
+                    db = connect()
+                    db.set_trace_callback(statements.append)
+                    return db
+
+                discovered = [(source, [source.with_suffix('.srt')]) for source in sources]
+                with patch.object(catalog, '_walk', return_value=iter(discovered)), \
+                     patch.object(catalog, '_stat', side_effect=stat), \
+                     patch.object(catalog, '_media_hash', side_effect=hash_source), \
+                     patch.object(self.catalog, '_connect', side_effect=traced_connection):
+                    with self.assertRaisesRegex(CatalogError, '扫描有 2 项失败'):
+                        self.catalog.scan(library, encoder if use_encoder else None)
+                seen_inserts = [sql for sql in statements if sql.lstrip().upper().startswith('INSERT INTO SEEN')]
+                seen_updates = [sql for sql in statements if sql.lstrip().upper().startswith('UPDATE SEEN')]
+                self.assertEqual(len(seen_inserts), 4)
+                self.assertEqual(len(seen_updates), int(use_encoder))
+                self.assertEqual([clip[0] for clip in encoder.clips], ['c-good', 'd-good'] if use_encoder else [])
+                self.assertEqual(self.catalog.generation(library, encoder.fingerprint)['missing_vectors'],
+                                 2 if use_encoder else 4)
+                with closing(self.catalog._connect()) as db:
+                    retained = db.execute('''SELECT c.id FROM clips c JOIN assets a ON a.id=c.asset_id
+                                             WHERE a.library_id=? AND c.kind='window' ''', (library,))
+                    self.assertEqual({row['id'] for row in retained}, {item['id'] for item in windows})
+                self.assertEqual(self.catalog.resolve(manual['id'])['id'], manual['id'])
+                self.assertEqual(self.catalog.scan(library, encoder)['status'], 'ready')
+                self.assertEqual(self.catalog.generation(library, encoder.fingerprint)['missing_vectors'], 0)
+                self.assertEqual(len(encoder.clips), 4)
+
+    def test_repeated_discovery_cannot_publish_twice(self):
+        source = self.movie()
+        encoder = TestEncoder()
+        self.scan(encoder, duration=1000)
+        with closing(self.connect()) as db:
+            before = [tuple(row) for row in db.execute('SELECT * FROM assets')]
+        encoded = len(encoder.clips)
+
+        def duplicate(root):
+            yield source, []
+            source.write_bytes(b'changed before duplicate discovery')
+            yield source, []
+
+        with patch.object(catalog, '_walk', side_effect=duplicate):
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.scan(encoder, duration=1000)
+        with closing(self.connect()) as db:
+            self.assertEqual([tuple(row) for row in db.execute('SELECT * FROM assets')], before)
+        self.assertEqual(len(encoder.clips), encoded)
+
     def test_metadata_changes_during_publication_roll_back_and_retry(self):
         connect = self.catalog._connect
         tables = ('assets', 'clips', 'vectors', 'models', 'library_generations', 'vector_generations')
