@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 from contextlib import contextmanager
 import json
@@ -35,7 +35,7 @@ def executable(name: str) -> str:
 INPUT_FORMATS = 'mov,matroska,avi,mpeg,mpegts,mpegvideo,asf,flv,ogg,mxf'
 _PLATFORM = os.name
 WINDOWS_FD_INPUT = 'fd:'
-_WINDOWS_LINK_TAGS = frozenset((0xA0000003, 0xA000000C))  # mount point / junction, symlink
+_WINDOWS_NAME_SURROGATE = 0x20000000  # IsReparseTagNameSurrogate (WinNT.h)
 _FAST_SEEK_FORMATS = frozenset(('mov', 'mp4', 'm4a', '3gp', '3g2', 'mj2'))
 _FAST_SEEK_PREROLL_MS = 1000
 
@@ -139,7 +139,7 @@ def _windows_handle_metadata(handle) -> FileMetadata:
         tag = _FILE_ATTRIBUTE_TAG_INFO()
         if not kernel32.GetFileInformationByHandleEx(handle, 9, ctypes.byref(tag), ctypes.sizeof(tag)):
             raise ctypes.WinError(ctypes.get_last_error())
-        if tag.ReparseTag in _WINDOWS_LINK_TAGS:
+        if tag.ReparseTag & _WINDOWS_NAME_SURROGATE:
             raise FileNotFoundError('路径含符号链接或目录联接')
     mode = stat.S_IFDIR if info.dwFileAttributes & 0x10 else stat.S_IFREG
     return FileMetadata(
@@ -177,19 +177,14 @@ def _windows_path_metadata(path: Path) -> FileMetadata:
     if not candidate.is_absolute():
         raise FileNotFoundError('路径不是绝对路径')
     candidate = Path(os.path.abspath(candidate))
-    parts = candidate.parts
-    current = Path(parts[0])
-    for index, part in enumerate(parts):
-        if index:
-            current /= part
+    for current in reversed((candidate, *candidate.parents)):
         handle = _windows_open(current, reparse_point=True)
         try:
             info = _windows_handle_metadata(handle)
-            if index + 1 < len(parts) and not stat.S_ISDIR(info.st_mode):
+            if current == candidate:
+                return replace(info, path=_windows_final_path(handle))
+            if not stat.S_ISDIR(info.st_mode):
                 raise FileNotFoundError('路径组件不是目录')
-            if index + 1 == len(parts):
-                return FileMetadata(_windows_final_path(handle), info.st_mode, info.st_dev, info.st_ino,
-                                    info.st_size, info.st_mtime_ns, info.st_ctime_ns)
         finally:
             _kernel32().CloseHandle(handle)
     raise FileNotFoundError('目录或普通文件不可用')
