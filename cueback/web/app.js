@@ -7,9 +7,10 @@
   const state = {
     caps: null, libraries: [], scope: new Set(), librariesLoaded: false, libraryError: '',
     locked: false, query: '', stage: 'boot', problem: '', groups: new Map(), clips: new Map(),
-    group: null, clip: null, favorites: null, onlySaved: false, favoritesView: false, unavailableFavorites: 0, saving: new Set(),
+    clip: null, favorites: null, onlySaved: false, favoritesView: false, unavailableFavorites: 0, saving: new Set(),
     panel: 'results', focused: false,
   };
+  const candidateRows = new Map(), hitRows = new Map();
   const selectionByFilm = new Map();
   const inspectorPosition = new Map();
   const views = new Map();
@@ -136,11 +137,11 @@
     pendingPlay = null;
     state.groups = new Map();
     state.clips = new Map();
-    state.group = state.clip = null;
+    state.clip = null;
     currentView = '';
     resetPreparation();
-    $('result-list').replaceChildren();
-    $('hit-list').replaceChildren();
+    replaceRows($('result-list'), candidateRows, 'film');
+    replaceRows($('hit-list'), hitRows, 'clip');
     renderInspector();
   }
   function lockSession() {
@@ -329,6 +330,8 @@
           state.stage = 'idle';
           clearResults();
         }
+      } else if (state.stage === 'results' && state.libraries.some((lib) => previousLibraries.get(String(lib.id))?.name !== lib.name)) {
+        displayResults(state.clip?.key);
       }
       if (scanning) scanTimer = setTimeout(loadLibraries, 2200);
     } catch (error) {
@@ -790,11 +793,8 @@
   function allowedHits(group) { return state.onlySaved ? group.hits.filter((clip) => state.favorites?.has(clip.key)) : group.hits; }
   function representative(group) {
     const remembered = state.clips.get(selectionByFilm.get(group.key));
-    if (remembered && (!state.onlySaved || state.favorites?.has(remembered.key))) return remembered;
+    if (remembered?.film === group.key && (!state.onlySaved || state.favorites?.has(remembered.key))) return remembered;
     return state.onlySaved ? allowedHits(group)[0] : group.first;
-  }
-  function filmMeta(clip) {
-    return libraryName(clip.library_id);
   }
   function displayResults(previous, restore = false) {
     const list = $('result-list');
@@ -807,76 +807,79 @@
     const group = desiredGroup || visible[0];
     const clip = group && (desiredGroup && (!state.onlySaved || state.favorites?.has(desired.key)) ? desired : representative(group));
     const fragment = document.createDocumentFragment();
-    for (const item of visible) {
+    for (const group of visible) {
       const row = $('candidate-template').content.firstElementChild.cloneNode(true);
-      row.dataset.film = item.key;
+      const selected = group.key === clip?.film;
+      row.dataset.film = group.key;
+      paintCandidate(row, group, selected ? clip : representative(group), selected);
       fragment.append(row);
     }
-    list.replaceChildren(fragment);
+    replaceRows(list, candidateRows, 'film', fragment);
     if (clip) selectClip(clip, true);
     else {
       releaseVideo();
       pendingPlay = null;
-      state.clip = state.group = null;
-      $('hit-list').replaceChildren();
+      state.clip = null;
+      replaceRows($('hit-list'), hitRows, 'clip');
       renderInspector();
       if (state.focused || state.panel === 'preview') {
         applyView('results', false);
         writeHistory('replaceState', false);
-      } else watchRows();
+      } else refreshPreparation();
     }
     renderWorkspace();
-    if (activeFilm) [...list.children].find((row) => row.dataset.film === activeFilm)?.focus({ preventScroll: true });
+    candidateRows.get(activeFilm)?.focus({ preventScroll: true });
     if (restore) {
       $('results-scroll').scrollTop = memory?.resultsY || 0;
       $('inspect-scroll').scrollTop = memory?.inspectorY || 0;
     }
   }
-  function selectClip(clip, rebuildHits = false) {
+  function paintCandidate(row, group, clip, selected) {
+    row.setAttribute('aria-current', String(selected));
+    // Result and filter changes replace the row. Selection can reuse its clip details.
+    if (row.dataset.clip === clip.key) return;
+    row.dataset.clip = clip.key;
+    row.querySelector('.candidate-title').textContent = clip.title;
+    row.querySelector('.candidate-meta').textContent = `${libraryName(clip.library_id)}　${allowedHits(group).length} 段${state.favoritesView ? '收藏' : '命中'}`;
+    row.querySelector('.evidence').textContent = evidence(clip);
+    row.title = `预览${clip.title}，${code(clip.start_ms)} 至 ${code(clip.end_ms)}`;
+    paintRow(row, clip);
+  }
+  function selectClip(clip, resultsChanged = false) {
     if (trimContext && (trimContext.clipKey !== clip.key || trimContext.groupKey !== clip.film)) closeTrimDialog();
-    const changed = state.clip?.key !== clip.key;
-    const filmChanged = state.group?.key !== clip.film;
+    const previous = state.clip;
+    const changed = previous?.key !== clip.key;
+    const filmChanged = previous?.film !== clip.film;
     if (changed) { pendingPlay = null; releaseVideo(); }
-    if (filmChanged && state.group) inspectorPosition.set(state.group.key, $('inspect-scroll').scrollTop);
+    if (filmChanged && previous) inspectorPosition.set(previous.film, $('inspect-scroll').scrollTop);
     state.clip = clip;
-    state.group = state.groups.get(clip.film);
+    const group = state.groups.get(clip.film);
     selectionByFilm.set(clip.film, clip.key);
-    for (const row of $('result-list').children) {
-      const group = state.groups.get(row.dataset.film);
-      const rep = representative(group);
-      row.dataset.clip = rep.key;
-      row.setAttribute('aria-current', String(group.key === clip.film));
-      row.querySelector('.candidate-title').textContent = rep.title;
-      row.querySelector('.candidate-meta').textContent = `${filmMeta(rep)}　${allowedHits(group).length} 段${state.favoritesView ? '收藏' : '命中'}`;
-      row.querySelector('.evidence').textContent = evidence(rep);
-      row.title = `预览${rep.title}，${code(rep.start_ms)} 至 ${code(rep.end_ms)}`;
-      paintRow(row, rep);
+    if (!resultsChanged && changed) {
+      if (filmChanged) candidateRows.get(previous?.film)?.setAttribute('aria-current', 'false');
+      paintCandidate(candidateRows.get(clip.film), group, clip, true);
     }
-    const hitList = $('hit-list');
-    if (rebuildHits || filmChanged || !hitList.children.length) {
-      const focusedHit = document.activeElement?.closest('#hit-list [data-clip]')?.dataset.clip;
+    if (resultsChanged || filmChanged) {
+      const focused = document.activeElement?.closest('#hit-list [data-clip]')?.dataset.clip;
       const fragment = document.createDocumentFragment();
-      for (const hit of allowedHits(state.group)) {
+      for (const hit of allowedHits(group)) {
         const row = $('hit-template').content.firstElementChild.cloneNode(true);
         row.dataset.clip = hit.key;
+        row.setAttribute('aria-current', String(hit.key === clip.key));
         row.querySelector('.hit-time').textContent = `${code(hit.start_ms)} – ${code(hit.end_ms)}`;
         row.querySelector('.hit-evidence').textContent = evidence(hit);
+        paintRow(row, hit);
         fragment.append(row);
       }
-      hitList.replaceChildren(fragment);
-      if (focusedHit) {
-        const rows = [...hitList.children];
-        const target = rows.find((row) => row.dataset.clip === focusedHit) || rows.find((row) => row.dataset.clip === clip.key);
-        target?.focus({ preventScroll: true });
-      }
-    }
-    for (const row of hitList.children) {
-      row.setAttribute('aria-current', String(row.dataset.clip === clip.key));
-      paintRow(row, state.clips.get(row.dataset.clip));
+      replaceRows($('hit-list'), hitRows, 'clip', fragment);
+      if (focused) (hitRows.get(focused) || hitRows.get(clip.key))?.focus({ preventScroll: true });
+    } else if (changed) {
+      hitRows.get(previous.key)?.setAttribute('aria-current', 'false');
+      hitRows.get(clip.key)?.setAttribute('aria-current', 'true');
     }
     renderInspector();
     if (filmChanged) $('inspect-scroll').scrollTop = inspectorPosition.get(clip.film) || 0;
-    watchRows();
+    refreshPreparation();
   }
   function setTrimFieldError(input, value) {
     text(`${input.id}-error`, value);
@@ -925,14 +928,14 @@
     else resetTrimDialog();
   }
   function openTrimDialog() {
-    const clip = state.clip, group = state.group;
-    if (!clip || !group || trimSubmitting || !Number.isFinite(clip.duration_ms)) return;
+    const clip = state.clip;
+    if (!clip || trimSubmitting || !Number.isFinite(clip.duration_ms)) return;
     player.video?.pause();
     trimOrigin = $('trim-open');
     trimController?.abort();
     trimController = null;
     trimRequest++;
-    trimContext = { session, groupKey: group.key, clipKey: clip.key, clipId: clip.id, durationMs: clip.duration_ms };
+    trimContext = { session, groupKey: clip.film, clipKey: clip.key, clipId: clip.id, durationMs: clip.duration_ms };
     $('trim-start').value = code(clip.start_ms, true);
     $('trim-end').value = code(clip.end_ms, true);
     text('trim-film', clip.title);
@@ -996,7 +999,7 @@
     event.preventDefault();
     if (trimSubmitting) return;
     const context = trimContext;
-    if (!context || context.session !== session || state.clip?.key !== context.clipKey || state.group?.key !== context.groupKey) {
+    if (!context || context.session !== session || state.clip?.key !== context.clipKey || state.clip?.film !== context.groupKey) {
       text('trim-error', '当前片段或分组已变化，请关闭后重新打开调整。');
       $('trim-error').focus();
       return;
@@ -1012,7 +1015,7 @@
     try {
       const data = await api(`/api/clips/${encodeURIComponent(context.clipId)}/trim`, { method: 'POST', body: range, signal: controller.signal });
       if (request !== trimRequest || context.session !== session) return;
-      if (trimContext !== context || state.clip?.key !== context.clipKey || state.group?.key !== context.groupKey) {
+      if (trimContext !== context || state.clip?.key !== context.clipKey || state.clip?.film !== context.groupKey) {
         text('trim-error', '当前片段或分组已变化，新片段未加入列表。');
         return;
       }
@@ -1049,10 +1052,10 @@
     document.querySelector('[data-view="preview"]').disabled = !clip;
     if (clip) {
       text('film-title', clip.title);
-      text('film-source', `${filmMeta(clip)}　原片 ${code(clip.duration_ms)}`);
+      text('film-source', `${libraryName(clip.library_id)}　原片 ${code(clip.duration_ms)}`);
       $('film-source').removeAttribute('title');
       $('trim-open').setAttribute('aria-label', `调整「${clip.title}」的原片入出点`);
-      text('hit-count', `${allowedHits(state.group).length} 段`);
+      text('hit-count', `${hitRows.size} 段`);
       text('focus-title', clip.title);
     } else {
       for (const id of ['focus-title', 'film-title', 'film-source', 'hit-count', 'clock', 'clock-end', 'play-state']) text(id, '');
@@ -1153,25 +1156,34 @@
       preparation.observer?.disconnect();
       preparation.controller.abort();
     }
-    preparation = { records: new Map(), visible: new Set(), active: 0, timer: 0, observer: null, controller: new AbortController() };
+    const batch = preparation = { records: new Map(), visible: new Set(), active: 0, timer: 0, observer: null, controller: new AbortController() };
+    if (window.IntersectionObserver) batch.observer = new IntersectionObserver((entries) => {
+      if (batch !== preparation) return;
+      // A notification can arrive after the corresponding row has been replaced.
+      for (const { target, isIntersecting } of entries) {
+        if (target.isConnected && isIntersecting) batch.visible.add(target);
+        else batch.visible.delete(target);
+      }
+      pumpPreparation(batch);
+    });
   }
-  function watchRows() {
+  function replaceRows(list, index, key, fragment = document.createDocumentFragment()) {
+    for (const row of index.values()) {
+      preparation.observer?.unobserve(row);
+      preparation.visible.delete(row);
+    }
+    list.replaceChildren(fragment);
+    index.clear();
+    for (const row of list.children) {
+      index.set(row.dataset[key], row);
+      preparation.observer?.observe(row);
+    }
+  }
+  function refreshPreparation() {
     const batch = preparation;
-    batch.observer?.disconnect();
-    batch.visible.clear();
-    const rows = document.querySelectorAll('#result-list [data-clip], #hit-list [data-clip]');
-    if (window.IntersectionObserver) {
-      batch.observer = new IntersectionObserver((entries, observer) => {
-        if (batch !== preparation || observer !== batch.observer) return;
-        for (const entry of entries) {
-          if (entry.isIntersecting) batch.visible.add(entry.target);
-          else batch.visible.delete(entry.target);
-        }
-        pumpPreparation(batch);
-      });
-      for (const row of rows) batch.observer.observe(row);
-    } else {
-      for (const row of rows) {
+    if (!batch.observer) {
+      batch.visible.clear();
+      for (const row of [...candidateRows.values(), ...hitRows.values()]) {
         const box = row.getBoundingClientRect();
         if (box.height > 0 && box.bottom > 0 && box.top < innerHeight) batch.visible.add(row);
       }
@@ -1247,9 +1259,10 @@
     }
   }
   function updatePreparedRows(key) {
-    for (const row of document.querySelectorAll('#result-list [data-clip], #hit-list [data-clip]')) {
-      if (row.dataset.clip === key) paintRow(row, state.clips.get(key));
-    }
+    const clip = state.clips.get(key);
+    const candidate = candidateRows.get(clip?.film), hit = hitRows.get(key);
+    if (candidate?.dataset.clip === key) paintRow(candidate, clip);
+    if (hit) paintRow(hit, clip);
     if (state.clip?.key === key) renderPlayer();
   }
   document.addEventListener('load', (event) => {
@@ -1433,7 +1446,7 @@
     if (focused) ($('play-toggle').disabled ? $('viewer') : $('play-toggle')).focus({ preventScroll: true });
     else if (leavingPreview && previewOrigin?.isConnected) previewOrigin.focus({ preventScroll: true });
     else if (leavingFocus && focusOrigin?.isConnected) focusOrigin.focus({ preventScroll: true });
-    if (preparation) watchRows();
+    if (preparation && !preparation.observer) refreshPreparation();
   }
   function goPanel(panel) {
     if (state.panel === panel && !state.focused) return;
@@ -1488,10 +1501,10 @@
         return;
       }
       if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-      const rows = [...$(id).children], position = rows.indexOf(row);
-      const index = { ArrowDown: Math.min(rows.length - 1, position + 1), ArrowUp: Math.max(0, position - 1), Home: 0, End: rows.length - 1 }[event.key];
+      const next = { ArrowDown: row.nextElementSibling, ArrowUp: row.previousElementSibling,
+        Home: $(id).firstElementChild, End: $(id).lastElementChild }[event.key] || row;
       event.preventDefault();
-      rows[index].focus(); selectClip(state.clips.get(rows[index].dataset.clip));
+      next.focus(); selectClip(state.clips.get(next.dataset.clip));
     });
   }
   $('search-form').addEventListener('submit', (event) => {
@@ -1650,8 +1663,8 @@
     }
   });
   if (!window.IntersectionObserver) {
-    for (const id of ['results-scroll', 'inspect-scroll']) $(id).addEventListener('scroll', watchRows, { passive: true });
-    addEventListener('resize', watchRows, { passive: true });
+    for (const id of ['results-scroll', 'inspect-scroll']) $(id).addEventListener('scroll', refreshPreparation, { passive: true });
+    addEventListener('resize', refreshPreparation, { passive: true });
   }
   resetPreparation();
   writeHistory('replaceState', false);

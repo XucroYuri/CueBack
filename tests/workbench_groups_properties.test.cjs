@@ -18,7 +18,7 @@ vm.runInContext(`
   const selectionByFilm = new Map();
   let preparation = null;
   ${extract('  function clipRecord(', '  function search(')}
-  ${extract('  function allowedHits(', '  function filmMeta(')}
+  ${extract('  function allowedHits(', '  function displayResults(')}
   ${extract('  function addManualClip(', '  function trimFailure(')}
   globalThis.subject = {state, selectionByFilm, groupResults, allowedHits, representative, addManualClip};
 `, api);
@@ -75,6 +75,19 @@ test('group order, duplicate clips, selections, and favorites match the referenc
   }
 });
 
+test('a reused clip ID cannot make another film its remembered representative', () => {
+  const early = makeItem(0, 0), later = makeItem(1, 0);
+  Object.assign(later, {library_id: early.library_id, asset_id: early.asset_id, revision: early.revision});
+  impl.state.onlySaved = false;
+  impl.groupResults([early, later]);
+  const [group] = impl.state.groups.values();
+  impl.selectionByFilm.set(group.key, later.id);
+  impl.groupResults([early, {...later, revision: 'new-revision'}]);
+  const refreshed = impl.state.groups.get(group.key);
+  assert.equal(impl.representative(refreshed).key, early.id);
+  assert.equal(impl.representative(refreshed).film, refreshed.key);
+});
+
 test('replacing and adding manual clips preserve group order and remembered selection', () => {
   const original = [makeItem(0, 0), makeItem(12, 0)];
   // Place the two distinct clips into one source revision.
@@ -94,4 +107,83 @@ test('replacing and adding manual clips preserve group order and remembered sele
   const starts = Array.from(group.hits, item => item.start_ms);
   assert.deepEqual(starts, [...starts].sort((a, b) => a - b));
   assert.throws(() => impl.addManualClip(extra, 'missing film'));
+});
+
+test('previews track live rows across film selections, rebuilds, and stale observer deliveries', () => {
+  class Observer {
+    watched = new Set();
+    constructor(deliver) { this.deliver = deliver; }
+    observe(row) { this.watched.add(row); }
+    unobserve(row) { this.watched.delete(row); }
+    disconnect() { this.watched.clear(); }
+  }
+  class List {
+    children = [];
+    replaceChildren(children) {
+      for (const row of this.children) row.isConnected = false;
+      for (const row of children) row.isConnected = true;
+      this.children = children;
+    }
+  }
+  const painters = [], pumps = [];
+  const context = vm.createContext({
+    IntersectionObserver: Observer, window: {IntersectionObserver: Observer},
+    document: {createDocumentFragment: () => []}, innerHeight: 600, AbortController, clearTimeout,
+    paintRow: (row, clip) => painters.push([row, clip.key]), renderPlayer: () => {},
+    pumpPreparation: batch => pumps.push(batch),
+  });
+  vm.runInContext(`
+    const state = {clips: new Map()};
+    let preparation;
+    const candidateRows = new Map(), hitRows = new Map();
+    ${extract('  function resetPreparation(', '  function pumpPreparation(')}
+    ${extract('  function updatePreparedRows(', "  document.addEventListener('load'")}
+    globalThis.subject = {state, get batch() {return preparation;}, candidateRows, hitRows,
+      resetPreparation, replaceRows, refreshPreparation, updatePreparedRows};
+  `, context);
+  const subject = context.subject;
+  const candidates = new List(), hits = new List();
+  const makeRow = (film, clip) => ({dataset: {film, clip}, isConnected: false});
+  const mark = rows => rows.map(target => ({target, isIntersecting: true}));
+  for (let n = 1; n <= 40; n++) {
+    const oldBatch = subject.batch;
+    const oldRows = [...candidates.children, ...hits.children];
+    subject.resetPreparation();
+    const {observer, visible} = subject.batch;
+    const films = Array.from({length: n}, (_, i) => makeRow(`film${i}`, `clip${i}`));
+    subject.state.clips = new Map(films.map(row => [row.dataset.clip, {key: row.dataset.clip, film: row.dataset.film}]));
+    subject.replaceRows(candidates, subject.candidateRows, 'film', films);
+    const firstHit = makeRow('film0', 'clip0');
+    subject.replaceRows(hits, subject.hitRows, 'clip', [firstHit]);
+    pumps.length = 0;
+    observer.deliver(mark([...films, firstHit]));
+    oldBatch?.observer.deliver(mark([...oldRows, firstHit]));
+    assert.deepEqual(pumps, [subject.batch]);
+    assert.equal(oldBatch?.observer.watched.size || 0, 0);
+    assert.deepEqual([...visible], [...films, firstHit]);
+    const nextHit = makeRow('film0', 'clip0');
+    subject.replaceRows(hits, subject.hitRows, 'clip', [nextHit]);
+    observer.deliver(mark([firstHit, nextHit]));
+    assert.deepEqual([...observer.watched], [...films, nextHit]);
+    assert.deepEqual([...visible], [...films, nextHit]);
+    painters.length = 0;
+    subject.updatePreparedRows('clip0');
+    assert.deepEqual(painters, [[films[0], 'clip0'], [nextHit, 'clip0']]);
+    films[0].dataset.clip = 'new-representative';
+    painters.length = 0;
+    subject.updatePreparedRows('clip0');
+    assert.deepEqual(painters, [[nextHit, 'clip0']]);
+  }
+  context.window.IntersectionObserver = undefined;
+  subject.resetPreparation();
+  const near = makeRow('near', 'near'), far = makeRow('far', 'far');
+  near.getBoundingClientRect = () => ({top: 100, bottom: 130, height: 30});
+  far.getBoundingClientRect = () => ({top: 700, bottom: 730, height: 30});
+  subject.replaceRows(candidates, subject.candidateRows, 'film', [near, far]);
+  subject.replaceRows(hits, subject.hitRows, 'clip');
+  subject.refreshPreparation();
+  assert.deepEqual([...subject.batch.visible], [near]);
+  near.getBoundingClientRect = () => ({top: -50, bottom: -20, height: 30});
+  subject.refreshPreparation();
+  assert.equal(subject.batch.visible.size, 0);
 });

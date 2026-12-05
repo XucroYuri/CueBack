@@ -186,12 +186,49 @@ try {
   assert.ok(await js("!document.querySelector('video') || document.querySelector('video').paused"));
   const manualId = await js("document.querySelector('#hit-list [aria-current=true]').dataset.clip");
   assert.notEqual(manualId, previewPath.split('/').at(-2));
+  assert.ok(await js(`(() => {
+    const rows = [...document.querySelectorAll('#hit-list button')];
+    const manual = rows.findIndex(row => row.dataset.clip === ${JSON.stringify(manualId)});
+    const [nextKey, returnKey, adjacent] = manual > 0
+      ? ['ArrowUp', 'ArrowDown', rows[manual - 1]] : ['ArrowDown', 'ArrowUp', rows[1]];
+    const watch = new MutationObserver(() => {});
+    watch.observe(document.getElementById('hit-list'), {subtree: true, attributes: true, childList: true});
+    const select = (row, key) => row.dispatchEvent(new KeyboardEvent('keydown', {key, bubbles: true, cancelable: true}));
+    select(rows[manual], nextKey);
+    const moved = document.activeElement === adjacent && adjacent.getAttribute('aria-current') === 'true';
+    select(adjacent, returnKey);
+    const returned = document.activeElement === rows[manual] && rows[manual].getAttribute('aria-current') === 'true';
+    const changes = watch.takeRecords().filter(change => change.attributeName === 'aria-current');
+    select(rows[manual], 'Home');
+    watch.takeRecords();
+    select(rows[0], 'ArrowUp');
+    const edgeStayed = document.activeElement === rows[0] && watch.takeRecords().every(change => change.attributeName !== 'aria-current');
+    select(rows[0], 'End');
+    const reachedEnd = document.activeElement === rows.at(-1) && rows.at(-1).getAttribute('aria-current') === 'true';
+    watch.disconnect();
+    select(adjacent, returnKey);
+    return moved && returned && changes.length === 4 && edgeStayed && reachedEnd
+      && document.activeElement === rows[manual];
+  })()`), 'Keyboard selection should repaint only the two selected hit states');
   await click('#save');
   await waitFor("document.getElementById('save').getAttribute('aria-pressed') === 'true'");
   await click('#favorite-filter');
   await waitFor("document.getElementById('favorite-filter').getAttribute('aria-pressed') === 'true'");
   assert.deepEqual(await js("Array.from(document.querySelectorAll('#hit-list [data-clip]'), row => row.dataset.clip)"), [manualId]);
   assert.equal(await js("document.getElementById('hit-count').textContent"), '1 段');
+  await js(`(() => {
+    const original = window.fetch;
+    window.fetch = async (url, options) => {
+      if (url !== '/api/libraries') return original(url, options);
+      window.fetch = original;
+      const response = await original(url, options), data = await response.json();
+      data.libraries[0].name = 'Updated fixture name';
+      return new Response(JSON.stringify(data), {status: response.status});
+    };
+    document.getElementById('refresh-libraries').click();
+  })()`);
+  await waitFor("document.querySelector('.candidate-meta')?.textContent.includes('Updated fixture name')");
+  assert.equal(await js("document.querySelector('#hit-list [aria-current=true]').dataset.clip"), manualId);
   await js(`(() => {
     const list = document.getElementById('hit-list');
     window.focusedHitBeforeRefresh = list.firstElementChild;
