@@ -1020,16 +1020,20 @@ class Catalog:
                        (library_id, str(root), root.name or str(root), _root_key(info)))
             return dict(db.execute(_LIBRARY + " WHERE l.id=?", (library_id,)).fetchone())
 
-    def libraries(self, *, details=True, allows=None) -> list[dict]:
+    def libraries(self, *, details=True, allows=None, library_id=None) -> list[dict]:
         """List registered libraries, applying an optional ID predicate before counts."""
         query = _LIBRARY if details else 'SELECT l.id,l.path FROM libraries l'
+        params = () if library_id is None else (library_id,)
+        conditions = ['l.id=?'] if params else []
         with closing(self._connect()) as db:
             if allows is not None:
                 db.create_function('allowed_library', 1, allows, deterministic=True)
-                query += ' WHERE allowed_library(l.id)'
+                conditions.append('allowed_library(l.id)')
+            if conditions:
+                query += ' WHERE ' + ' AND '.join(conditions)
             if details:
                 query += ' ORDER BY l.name,l.path'
-            rows = [dict(row) for row in db.execute(query)]
+            rows = [dict(row) for row in db.execute(query, params)]
         if not details:
             return rows
         for row in rows:

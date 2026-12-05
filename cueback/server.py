@@ -302,10 +302,12 @@ class Application:
             failed = False
             try:
                 if self.access.config:
-                    library = next((row for row in self.catalog.libraries(details=False) if row['id'] == library_id), None)
-                    if library is None:
+                    if library_id is None:
                         raise KeyError(library_id)
-                    with self.directories.checked(Path(library['path'])):
+                    libraries = self.catalog.libraries(details=False, library_id=library_id)
+                    if not libraries:
+                        raise KeyError(library_id)
+                    with self.directories.checked(Path(libraries[0]['path'])):
                         pass
                 self.catalog.scan(library_id, encoder=self.encoder)
             except Exception as exc:
@@ -483,9 +485,9 @@ class Handler(BaseHTTPRequestHandler):
             raise APIError(401, '请连接团队服务或使用个人助手的新启动链接。')
         return user
 
-    def allowed_libraries(self, user, *, details=False):
+    def allowed_libraries(self, user, *, details=False, library_id=None):
         allows = None if user.fixed('*') else user.allows
-        libraries = self.app.catalog.libraries(details=details, allows=allows)
+        libraries = self.app.catalog.libraries(details=details, allows=allows, library_id=library_id)
         if self.app.access.config:
             directories = self.app.directories
             roots = directories.roots()
@@ -541,7 +543,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def clip(self, clip_id, user):
         clip = self.app.catalog.resolve(clip_id)
-        if clip['library_id'] not in {row['id'] for row in self.allowed_libraries(user)}:
+        if not self.allowed_libraries(user, library_id=clip['library_id']):
             raise KeyError(clip_id)
         return clip
 
@@ -660,7 +662,7 @@ class Handler(BaseHTTPRequestHandler):
         if scan and self.command == 'POST':
             if not user.manage or not user.allows(scan[1]):
                 raise PermissionError('无此目录的管理权限。')
-            if scan[1] not in {row['id'] for row in self.allowed_libraries(user)}:
+            if not self.allowed_libraries(user, library_id=scan[1]):
                 raise KeyError()
             self.app.scan(scan[1])
             return self.reply(202, {'status':'scanning'})
@@ -669,7 +671,8 @@ class Handler(BaseHTTPRequestHandler):
             query = req.get('query',''); ids = req.get('library_ids',[]); limit=req.get('limit',60)
             if not isinstance(query,str) or len(query)>2048 or not isinstance(ids,list) or not all(isinstance(k,str) for k in ids) or type(limit) is not int or limit<1:
                 raise ValueError('查询参数无效。')
-            allowed = [r['id'] for r in self.allowed_libraries(user) if not ids or r['id'] in ids]
+            target = ids[0] if len(ids) == 1 else None
+            allowed = [r['id'] for r in self.allowed_libraries(user, library_id=target) if not ids or r['id'] in ids]
             options = {'encoder': self.app.encoder}
             if self.app.candidate_index is not None:
                 options['candidate_index'] = self.app.candidate_index
@@ -710,8 +713,9 @@ class Handler(BaseHTTPRequestHandler):
                     db.execute('INSERT OR IGNORE INTO favorite VALUES (?,?,?)',(user.name,clip_id,clip['library_id']))
                 else:
                     record = db.execute('SELECT library FROM favorite WHERE owner=? AND clip=?', (user.name, clip_id)).fetchone()
-                    if self.app.access.config and record and record[0] not in {row['id'] for row in self.allowed_libraries(user)}:
-                        raise KeyError(clip_id)
+                    if self.app.access.config and record:
+                        if record[0] is None or not self.allowed_libraries(user, library_id=record[0]):
+                            raise KeyError(clip_id)
                     db.execute('DELETE FROM favorite WHERE owner=? AND clip=?',(user.name,clip_id))
                 db.commit()
                 return self.reply(200,{'saved':saved})

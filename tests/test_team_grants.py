@@ -259,6 +259,76 @@ class TeamGrantsTests(unittest.TestCase):
                 body = {} if suffix in ('/prepare', '/trim') else None
                 self.api('/api/clips/' + hit['id'] + suffix, body, status=404, **auth)
 
+    def test_single_library_routes_use_only_the_target_authorization(self):
+        self.save(['viewer', 'maintainer'])
+        self.save(['viewer'], route=f'/api/libraries/{self.other}/members')
+        with patch.object(catalog, '_duration_ms', return_value=2000):
+            (self.first / 'first.mp4').write_bytes(b'first fixture')
+            self.app.catalog.scan(self.library)
+            (self.second / 'second.mp4').write_bytes(b'second fixture')
+            self.app.catalog.scan(self.other)
+        first, = self.app.catalog.search('', [self.library], 1)
+        second, = self.app.catalog.search('', [self.other], 1)
+        observed = []
+        libraries = self.app.catalog.libraries
+
+        def traced(*args, **kwargs):
+            selected = libraries(*args, **kwargs)
+            observed.append((kwargs.get('library_id'), [row['id'] for row in selected]))
+            return selected
+
+        def call(route, body=None, *, actor='viewer', status=200, target=None, **kwargs):
+            observed.clear()
+            with patch.object(self.app.catalog, 'libraries', side_effect=traced):
+                response = self.api(route, body, actor=actor, status=status, **kwargs)
+            self.assertEqual(len(observed), 1, (route, observed))
+            self.assertEqual(observed[0][0], target, route)
+            self.assertTrue(target is None or all(item == target for item in observed[0][1]))
+            return response
+
+        for actor in ('admin', 'wildcard', 'viewer', 'fixed'):
+            with self.subTest(actor=actor):
+                result = call('/api/clips/' + first['id'], actor=actor, target=self.library)
+                self.assertEqual(result['id'], first['id'])
+                search = call('/api/search', {'query': '', 'library_ids': [self.library]}, actor=actor, target=self.library)
+                self.assertEqual([row['id'] for row in search['results']], [first['id']])
+        for query_ids in ([], [self.library, self.other], [self.library, self.library]):
+            result = call('/api/search', {'query': '', 'library_ids': query_ids}, target=None)
+            expected = {first['id'], second['id']} if len(set(query_ids)) != 1 else {first['id']}
+            self.assertEqual({row['id'] for row in result['results']}, expected)
+        unknown = call('/api/search', {'query': '', 'library_ids': ['unknown']}, target='unknown')
+        self.assertEqual(unknown['results'], [])
+        call('/api/favorites', {'id': first['id'], 'saved': True}, target=self.library)
+        call('/api/favorites', {'id': first['id'], 'saved': False}, target=self.library)
+        self.api('/api/favorites', {'id': first['id'], 'saved': True}, actor='viewer')
+        with patch.object(self.app, 'scan', return_value='queued') as scan:
+            call(f'/api/libraries/{self.library}/scan', {}, actor='maintainer', status=202, target=self.library)
+            scan.assert_called_once_with(self.library)
+        observed.clear()
+        with patch.object(self.app.catalog, 'libraries', side_effect=traced), \
+             patch.object(self.app.catalog, 'scan') as scan:
+            self.app.scan(self.library)
+            self.app.executor.submit(lambda: None).result(timeout=5)
+            scan.assert_called_once()
+        self.assertEqual(observed, [(self.library, [self.library])])
+        with closing(self.app.favorite_db()) as db, db:
+            db.execute('INSERT INTO favorite VALUES (?,?,NULL)', ('viewer', 'missing-owner-library'))
+        self.api('/api/favorites', {'id': 'missing-owner-library', 'saved': False}, actor='viewer', status=404)
+        with closing(self.app.favorite_db()) as db:
+            self.assertIsNotNone(db.execute('SELECT 1 FROM favorite WHERE clip=?', ('missing-owner-library',)).fetchone())
+        self.save([])
+        for route, body in (('/api/clips/' + first['id'], None),
+                            ('/api/favorites', {'id': first['id'], 'saved': False})):
+            call(route, body, status=404, target=self.library)
+        call('/api/search', {'query': '', 'library_ids': [self.library]}, target=self.library)
+        parked = self.media / 'parked-original'
+        self.first.rename(parked)
+        self.first.mkdir()
+        with self.assertRaises(FileNotFoundError):
+            self.app.catalog.resolve(first['id'])
+        for actor in ('fixed', 'admin', 'viewer'):
+            self.api('/api/clips/' + first['id'], actor=actor, status=404)
+
     def test_restart_opt_out_rotation_deletion_and_identity_reuse(self):
         self.save(['viewer', 'maintainer'])
         self.stop()
