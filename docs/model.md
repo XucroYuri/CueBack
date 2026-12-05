@@ -38,7 +38,7 @@ printf '%s  %s\n' "$sha256" "$model" | sha256sum -c -
 python3 -B -m unittest discover -s tests -p test_embedding.py -v
 ```
 
-支持 GPU 的设备可以用 `--model-backend gpu` 启动服务。该选项会向 LiteRT-LM 为主模型、视觉和音频都请求 GPU，已在 Apple M4 上验证。CPU 和 GPU 向量分别按指纹保存。切换后从工作台重新扫描片库，语义检索即可使用新后端生成的向量。切回 CPU 可继续使用已有的 CPU 向量。
+支持 GPU 的设备可以用 `--model-backend gpu` 启动服务。该选项会向 LiteRT-LM 为主模型、视觉和音频都请求 GPU，已在 Apple M4 上验证。若运行时无法初始化 GPU，服务会报告错误；使用 `--model-backend cpu` 可切回 CPU。CPU 和 GPU 向量分别按指纹保存，首次切换需要重新扫描片库并额外占用向量存储。旧片段数据仍在，切回 CPU 后可继续使用已有的 CPU 向量。不同后端的向量和排序可能不同，请用自己的素材验证结果。
 
 在支持 Bubblewrap 的 Linux 上，可以用只读文件系统和独立网络命名空间运行同一 [合成片验证](../验证/模型推理.py)。脚本使用临时目录生成两段颜色和音调不同的片段，另保存同画面的无音轨对照。它核对维数、单位模长、中文查询的余弦排序、音轨对向量的影响和重复输出，并输出可跨进程核对的向量摘要。
 
