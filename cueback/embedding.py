@@ -402,8 +402,9 @@ def make_encoder(model_path: str | Path, *, backend: str = 'cpu') -> _Encoder:
         if backend == 'gpu':
             compute = vision = audio = api.Backend.GPU()
         else:
-            compute = audio = api.Backend.CPU(thread_count=_CPU_THREADS)
+            compute = api.Backend.CPU(thread_count=_CPU_THREADS)
             vision = api.Backend.CPU()
+            audio = api.Backend.CPU(thread_count=_CPU_THREADS)
         native = api.EmbeddingEngine(
             model_path=str(path), backend=compute, vision_backend=vision, audio_backend=audio,
             cache_dir=':nocache', max_input_length=_CONTEXT_TOKENS, vision_tokens_per_image=_VISION_TOKENS,

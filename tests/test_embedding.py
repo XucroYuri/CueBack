@@ -322,6 +322,7 @@ class EncoderTests(unittest.TestCase):
             cpu = api.EmbeddingEngine.call_args.kwargs
             self.assertEqual(cpu['backend'].thread_count, embedding._CPU_THREADS)
             self.assertEqual(cpu['audio_backend'].thread_count, embedding._CPU_THREADS)
+            self.assertIsNot(cpu['backend'], cpu['audio_backend'])
             self.assertFalse(hasattr(cpu['vision_backend'], 'thread_count'))
             gpu = embedding.make_encoder(first, backend='gpu').fingerprint
             configured = api.EmbeddingEngine.call_args.kwargs

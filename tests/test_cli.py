@@ -61,7 +61,7 @@ def capture(path, **options):
 
 with patch('cueback.media.executable'), patch('cueback.embedding.make_encoder', side_effect=capture):
     try:
-        main.main()
+        raise SystemExit(main.main())
     except Captured:
         pass
 '''
@@ -80,6 +80,16 @@ with patch('cueback.media.executable'), patch('cueback.embedding.make_encoder', 
                                   capture_output=True, text=True, timeout=10)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(json.loads(proc.stdout), {'path': str(model), 'backend': 'gpu'})
+            relative = subprocess.run([sys.executable, '-c', script, 'serve', '--model', 'fixture.litertlm'], cwd=folder,
+                                      env=dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1])),
+                                      capture_output=True, text=True, timeout=10)
+            self.assertEqual(relative.returncode, 0, relative.stderr)
+            self.assertEqual(json.loads(relative.stdout), {'path': str(model), 'backend': 'cpu'})
+            missing = subprocess.run([sys.executable, '-c', script, 'serve', '--model', 'missing.litertlm'], cwd=folder,
+                                     env=dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1])),
+                                     capture_output=True, text=True, timeout=10)
+            self.assertEqual(missing.returncode, 1)
+            self.assertEqual(missing.stdout, '')
 
     def test_team_token_yields_verifiable_digest(self):
         import hashlib

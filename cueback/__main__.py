@@ -56,7 +56,8 @@ def serve(args):
     encoder = None
     if model_path:
         from .embedding import make_encoder
-        encoder = make_encoder(model_path, backend=args.model_backend)
+        path = Path(model_path).expanduser().resolve(strict=True)
+        encoder = make_encoder(path, backend=args.model_backend)
     with ExitStack() as stack:
         app = Application(args.data_dir.expanduser().resolve(), args.team_config, encoder,
                           vector_index=args.vector_index == 'usearch')
