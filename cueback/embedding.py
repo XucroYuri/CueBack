@@ -74,7 +74,12 @@ def _threaded_pipes(process, output_limit: int, deadline: float) -> tuple[bytes,
             process.kill()
         return data
 
-    with ThreadPoolExecutor(2) as readers:
+    try:
+        pool = ThreadPoolExecutor(2)
+    except BaseException:
+        process.kill()
+        raise
+    with pool as readers:
         try:
             stdout = readers.submit(read, process.stdout, output_limit)
             stderr = readers.submit(read, process.stderr, 256 * 1024)
@@ -126,15 +131,15 @@ def _run(command: list[str], action: str, output_limit: int,
         with subprocess.Popen(command, **options) as process:
             assert process.stdout is not None and process.stderr is not None
             deadline = monotonic() + _MEDIA_TIMEOUT_SECONDS
-            try:
-                if _PLATFORM == 'posix':
+            if _PLATFORM == 'posix':
+                try:
                     data, diagnostics = _selected_pipes(process, output_limit, deadline)
                     code = process.wait(timeout=max(0, deadline - monotonic()))
-                else:
-                    data, diagnostics, code = _threaded_pipes(process, output_limit, deadline)
-            except BaseException:
-                process.kill()
-                raise
+                except BaseException:
+                    process.kill()
+                    raise
+            else:
+                data, diagnostics, code = _threaded_pipes(process, output_limit, deadline)
     except _PipeLimitError as exc:
         raise EmbeddingError(f'{action}超过输出上限。') from exc
     except (subprocess.TimeoutExpired, ReaderTimeout) as exc:

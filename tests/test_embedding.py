@@ -552,6 +552,7 @@ os.write(1, b'x' * 4097)
                     with self.assertRaisesRegex(embedding.EmbeddingError, 'pipe read failed'):
                         embedding._run(['ffmpeg'], '测试', 1024)
                 process.wait.assert_not_called()
+                process.kill.assert_called_once()
 
     def test_reader_start_failure_kills_decoder_before_joining_readers(self):
         for started in (0, 1):
@@ -573,6 +574,33 @@ os.write(1, b'x' * 4097)
                     with self.assertRaisesRegex(RuntimeError, 'reader could not start'):
                         embedding._run(['ffmpeg'], '测试', 1024)
                 process.wait.assert_not_called()
+                process.kill.assert_called_once()
+
+    def test_fallback_pool_construction_failure_reaps_once(self):
+        process = Mock(stdout=object(), stderr=object())
+        with patch.object(embedding.subprocess, 'Popen', return_value=nullcontext(process)), \
+             patch.object(embedding, '_PLATFORM', 'nt'), \
+             patch.object(embedding, 'ThreadPoolExecutor', side_effect=RuntimeError('worker init failed')):
+            with self.assertRaisesRegex(RuntimeError, 'worker init failed'):
+                embedding._run(['ffmpeg'], '测试', 1024)
+        process.kill.assert_called_once()
+
+    def test_fallback_wait_failure_reaps_once(self):
+        process = Mock()
+        process.__enter__ = Mock(return_value=process)
+        process.__exit__ = Mock(return_value=False)
+        process.wait.side_effect = subprocess.TimeoutExpired(['fixture'], 1)
+        stdout, stderr = Mock(), Mock()
+        stdout.result.return_value, stderr.result.return_value = b'', b''
+        pool = Mock()
+        pool.__enter__ = Mock(return_value=pool)
+        pool.__exit__ = Mock(return_value=False)
+        pool.submit.side_effect = (stdout, stderr)
+        with patch.object(embedding.subprocess, 'Popen', return_value=process), \
+             patch.object(embedding, 'ThreadPoolExecutor', return_value=pool), patch.object(embedding, '_PLATFORM', 'nt'):
+            with self.assertRaisesRegex(embedding.EmbeddingError, '超时'):
+                embedding._run(['fixture'], '测试', 1024)
+        process.kill.assert_called_once()
 
     def test_pipe_reads_and_process_exit_share_one_timeout_budget(self):
         process = Mock()
