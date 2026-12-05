@@ -3,6 +3,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.cookiejar import CookieJar
+from itertools import permutations
 import json
 from pathlib import Path
 import shutil
@@ -187,6 +188,62 @@ class ManualCatalogTests(unittest.TestCase):
                 self.assertEqual(self.source.read_bytes(), b'changed during result construction')
                 self.assertEqual(self.manual_count(), int(registered))
                 self.assertEqual(self.catalog.generation(self.lid, 'test-v1'), before)
+
+    def test_manual_insert_rechecks_library_and_asset_from_the_final_row(self):
+        replacement = self.base / 'replacement'
+        replacement.mkdir()
+        replacement_key = catalog._root_key(catalog._root_info(replacement))
+        source_id = self.source_clip['id']
+        original = self.catalog.resolve(source_id)
+        generation = self.catalog.generation(self.lid, 'test-v1')
+        connect = self.catalog._connect
+        library = 'WHERE id=(SELECT library_id FROM assets WHERE id=NEW.asset_id)'
+        asset = 'WHERE id=NEW.asset_id'
+        for change, expected in (
+                (f"UPDATE libraries SET status='offline' {library}", FileNotFoundError),
+                (f"UPDATE libraries SET root_key=NULL {library}", FileNotFoundError),
+                (f"UPDATE libraries SET path=other_path(),root_key=other_key() {library}", FileNotFoundError),
+                (f"UPDATE assets SET revision='changed' {asset}", FileNotFoundError),
+                (f"UPDATE assets SET relpath='other.mp4' {asset}", FileNotFoundError),
+                (f"UPDATE assets SET file_sig='changed' {asset}", FileNotFoundError),
+                (f"UPDATE assets SET duration_ms=1 {asset}", FileNotFoundError),
+                ('DELETE FROM clips WHERE id=NEW.id', ValueError)):
+            def changing_connection():
+                db = connect()
+                db.create_function('other_path', 0, lambda: str(replacement))
+                db.create_function('other_key', 0, lambda: replacement_key)
+                db.execute(f"""CREATE TEMP TRIGGER change_on_manual AFTER INSERT ON clips
+                               WHEN NEW.kind='manual' BEGIN {change}; END""")
+                return db
+
+            with self.subTest(change=change):
+                with patch.object(self.catalog, '_connect', side_effect=changing_connection):
+                    with self.assertRaises(expected):
+                        self.catalog.create_manual_clip(source_id, 0, 1000)
+                self.assertEqual(self.manual_count(), 0)
+                self.assertEqual(self.catalog.resolve(source_id), original)
+                self.assertEqual(self.catalog.generation(self.lid, 'test-v1'), generation)
+        created = self.catalog.create_manual_clip(source_id, 0, 1000)
+        self.assertEqual(self.catalog.resolve(created['id'])['kind'], 'manual')
+
+    def test_favorite_order_and_unavailable_count_include_each_occurrence(self):
+        manual = self.catalog.create_manual_clip(self.source_clip['id'], 0, 1000)
+        records = [(self.source_clip['id'], self.lid), (manual['id'], self.lid),
+                   ('missing', self.lid), (self.source_clip['id'], 'different-library')]
+        visible = {records[0]: self.source_clip, records[1]: manual}
+        for state in ('ready', 'offline', 'changed file'):
+            if state == 'changed file':
+                self.source.write_bytes(b'edited after scanning')
+            with closing(self.connect()) as db, db:
+                db.execute('UPDATE libraries SET status=? WHERE id=?',
+                           ('offline' if state == 'offline' else 'ready', self.lid))
+            for order in permutations(records):
+                saved = [*order, order[0]]
+                with self.subTest(state=state, saved=saved):
+                    results, unavailable = self.catalog.resolve_favorites(saved)
+                    expected = [visible[pair] for pair in saved if state == 'ready' and pair in visible]
+                    self.assertEqual(results, expected)
+                    self.assertEqual(unavailable, len(saved) - saved.count(records[3]) - len(expected))
 
     def test_manual_id_collision_never_replaces_a_foreign_clip(self):
         other_root = self.base / 'other'

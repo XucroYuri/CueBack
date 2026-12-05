@@ -359,10 +359,10 @@ FROM libraries l
 _CLIP_FIELDS = """c.id, a.library_id, a.id AS asset_id, a.revision, a.title,
                   c.start_ms, c.end_ms, a.duration_ms, c.evidence, c.kind,
                   l.path AS root, a.relpath, a.file_sig"""
-_RESULT = f"""
-SELECT {_CLIP_FIELDS}
-FROM clips c JOIN assets a ON a.id = c.asset_id JOIN libraries l ON l.id = a.library_id
-"""
+_CLIP_JOINS = "FROM clips c JOIN assets a ON a.id = c.asset_id JOIN libraries l ON l.id = a.library_id"
+_RESULT = f"SELECT {_CLIP_FIELDS} {_CLIP_JOINS}"
+_RESOLVE_FIELDS = _CLIP_FIELDS + ", l.status, l.root_key"
+_CLIP_BY_ID = f"SELECT {_RESOLVE_FIELDS} {_CLIP_JOINS} WHERE c.id=?"
 _LOCKS = weakref.WeakValueDictionary()
 _LOCK_GUARD = threading.Lock()
 
@@ -1226,12 +1226,10 @@ class Catalog:
         if not isinstance(clip_id, str):
             raise ValueError("片段 ID 无效")
         with closing(self._connect()) as db:
-            db.execute('BEGIN')
-            row = db.execute(_RESULT + " WHERE c.id=?", (clip_id,)).fetchone()
+            row = db.execute(_CLIP_BY_ID, (clip_id,)).fetchone()
             if row is None:
                 raise KeyError(clip_id)
-            library = db.execute('SELECT status,root_key FROM libraries WHERE id=?', (row['library_id'],)).fetchone()
-            _require_library_root(row['root'], library)
+            _require_library_root(row['root'], row)
             result = _result(row)
             result["path"] = str(_current_path(row))
             result["file_sig"] = row["file_sig"]
@@ -1248,7 +1246,7 @@ class Catalog:
         with closing(self._connect()) as db:
             db.execute('CREATE TEMP TABLE saved_clips (clip_id TEXT, library_id TEXT)')
             db.executemany('INSERT INTO saved_clips VALUES (?,?)', records)
-            rows = db.execute(f"""SELECT {_CLIP_FIELDS}, l.status, l.root_key, s.library_id AS saved_library
+            rows = db.execute(f"""SELECT {_RESOLVE_FIELDS}, s.library_id AS saved_library
                                   FROM saved_clips s
                                   LEFT JOIN clips c ON c.id=s.clip_id
                                   LEFT JOIN assets a ON a.id=c.asset_id
@@ -1258,21 +1256,16 @@ class Catalog:
                 library_id = row['library_id']
                 if library_id is not None and library_id != row['saved_library']:
                     continue
-                if row['root'] is None:
-                    unavailable += 1
-                    continue
                 if library_id not in roots:
-                    roots[library_id] = _library_root_available(row['root'], row)
-                if not roots[library_id]:
-                    unavailable += 1
-                    continue
-                asset_id = row['asset_id']
-                if asset_id not in sources:
-                    sources[asset_id] = _source_available(row)
-                if sources[asset_id]:
-                    results.append(_result(row))
-                else:
-                    unavailable += 1
+                    roots[library_id] = row['root'] is not None and _library_root_available(row['root'], row)
+                if roots[library_id]:
+                    asset_id = row['asset_id']
+                    if asset_id not in sources:
+                        sources[asset_id] = _source_available(row)
+                    if sources[asset_id]:
+                        results.append(_result(row))
+                        continue
+                unavailable += 1
         return results, unavailable
 
     def create_manual_clip(self, source_clip_id: str, start_ms: int, end_ms: int) -> dict:
@@ -1281,29 +1274,29 @@ class Catalog:
             raise ValueError("源片段 ID 无效")
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            source = db.execute(_RESULT + " WHERE c.id=?", (source_clip_id,)).fetchone()
+            source = db.execute(_CLIP_BY_ID, (source_clip_id,)).fetchone()
             if source is None:
                 raise KeyError(source_clip_id)
-            library = db.execute("SELECT status,root_key FROM libraries WHERE id=?",
-                                 (source["library_id"],)).fetchone()
             _manual_range(start_ms, end_ms, source["duration_ms"])
-            _require_library_root(source["root"], library)
+            _require_library_root(source["root"], source)
             clip_id = _id(source["asset_id"], source["revision"], _MANUAL_KIND, start_ms, end_ms)
             fields = ("asset_id", "kind", "start_ms", "end_ms", "evidence")
             values = (source["asset_id"], _MANUAL_KIND, start_ms, end_ms, _MANUAL_EVIDENCE)
             try:
                 # The source checks finish before the surrounding transaction commits.
                 with _open_verified_file(_source_path(source), source["file_sig"]):
-                    row = db.execute(_RESULT + " WHERE c.id=?", (clip_id,)).fetchone()
+                    row = db.execute(_CLIP_BY_ID, (clip_id,)).fetchone()
                     if row is None:
                         db.execute("INSERT INTO clips(id,asset_id,kind,start_ms,end_ms,evidence) VALUES(?,?,?,?,?,?)",
                                    (clip_id, *values))
-                        row = db.execute(_RESULT + " WHERE c.id=?", (clip_id,)).fetchone()
-                    elif tuple(row[field] for field in fields) != values:
-                        # A matching asset ID already implies the same revision and library in this transaction.
+                        row = db.execute(_CLIP_BY_ID, (clip_id,)).fetchone()
+                    if row is None or tuple(row[field] for field in fields) != values:
                         raise ValueError("片段 ID 冲突")
+                    source_fields = ("library_id", "root", "root_key", "revision", "relpath", "file_sig", "duration_ms")
+                    if any(row[field] != source[field] for field in source_fields):
+                        raise FileNotFoundError("片库或素材在裁剪期间已更改。")
                     result = _result(row)
-                    _require_library_root(source["root"], library)
+                    _require_library_root(row["root"], row)
                     return result
             except FileNotFoundError:
                 raise
