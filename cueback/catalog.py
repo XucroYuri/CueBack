@@ -1008,6 +1008,36 @@ def _select_results(rows, query, limit):
     return results
 
 
+def _prepare_browse_scope(db, library_ids):
+    # SQLite adapters and str subclasses can change binding and equality; retain the sequential path.
+    if ((str, sqlite3.PrepareProtocol) in sqlite3.adapters
+            or any(type(library_id) is not str for library_id in library_ids)):
+        for library_id in dict.fromkeys(library_ids):
+            lib = db.execute("SELECT status FROM libraries WHERE id=?", (library_id,)).fetchone()
+            if lib is None:
+                raise KeyError(library_id)
+            if lib['status'] != 'offline':
+                db.execute('INSERT INTO scope VALUES (?)', (library_id,))
+        return
+    pending = None
+    try:
+        db.executemany('INSERT INTO scope VALUES (?)', ((library_id,) for library_id in dict.fromkeys(library_ids)))
+    except UnicodeEncodeError as exc:
+        # SQLite has already staged the encodable prefix. An earlier unknown ID wins.
+        pending = exc
+    with closing(db.execute("""SELECT s.id,l.id AS registered FROM scope s
+                               LEFT JOIN libraries l ON l.id=s.id
+                               WHERE l.id IS NULL OR l.status='offline' ORDER BY s.rowid""")) as rows:
+        offline = []
+        for library_id, registered in rows:
+            if registered is None:
+                raise KeyError(library_id)
+            offline.append((library_id,))
+    if pending is not None:
+        raise pending
+    db.executemany('DELETE FROM scope WHERE id=?', offline)
+
+
 def _browse_rows(db):
     libraries = tuple(row[0] for row in db.execute(
         'SELECT id FROM scope LIMIT ?', (_MAX_BROWSE_MERGE_LIBRARIES + 1,)))
@@ -1213,20 +1243,17 @@ class Catalog:
             # Hold one read snapshot across selecting scope, ranking and resolving candidate metadata.
             db.execute("BEGIN")
             db.execute("CREATE TEMP TABLE scope (id TEXT PRIMARY KEY)")
+            if not query:
+                _prepare_browse_scope(db, library_ids)
+                with closing(_browse_rows(db)) as rows:
+                    return _select_results(_browse_valid_roots(rows), query, limit)
             for library_id in dict.fromkeys(library_ids):
                 lib = db.execute("SELECT path,status,root_key FROM libraries WHERE id=?", (library_id,)).fetchone()
                 if lib is None:
                     raise KeyError(library_id)
-                if not query:
-                    if lib['status'] != 'offline':
-                        db.execute('INSERT INTO scope VALUES (?)', (library_id,))
-                else:
-                    root_info = _root_info(Path(lib['path']))
-                    if lib['status'] != 'offline' and root_info is not None and lib['root_key'] == _root_key(root_info):
-                        db.execute('INSERT INTO scope VALUES (?)', (library_id,))
-            if not query:
-                with closing(_browse_rows(db)) as rows:
-                    return _select_results(_browse_valid_roots(rows), query, limit)
+                root_info = _root_info(Path(lib['path']))
+                if lib['status'] != 'offline' and root_info is not None and lib['root_key'] == _root_key(root_info):
+                    db.execute('INSERT INTO scope VALUES (?)', (library_id,))
             model_query = None
             if encoder is not None:
                 fingerprint = _fingerprint(encoder)

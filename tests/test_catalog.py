@@ -13,6 +13,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 
@@ -292,6 +293,71 @@ class CatalogTests(unittest.TestCase):
         with patch.object(catalog, '_root_info', wraps=catalog._root_info) as roots:
             self.catalog.search('second', libraries, 1)
         self.assertEqual(len(roots.call_args_list), len(libraries))
+
+    def test_browse_scope_preserves_id_error_order_and_offline_filtering(self):
+        other = self.base / 'other-scope'
+        other.mkdir()
+        other_id = self.catalog.add_library(str(other))['id']
+        with closing(self.catalog._connect()) as db, db:
+            db.execute("UPDATE libraries SET status='offline' WHERE id=?", (other_id,))
+        values = (self.lid, other_id, 'missing-a', 'missing-b', '\ud800')
+        for size in range(1, 4):
+            for ids in product(values, repeat=size):
+                expected = None
+                for item in dict.fromkeys(ids):
+                    if item == '\ud800':
+                        expected = UnicodeEncodeError
+                        break
+                    if item.startswith('missing-'):
+                        expected = KeyError
+                        break
+                with self.subTest(ids=ids):
+                    if expected is None:
+                        self.assertEqual(self.catalog.search('', list(ids), 1), [])
+                    else:
+                        with self.assertRaises(expected) as error:
+                            self.catalog.search('', list(ids), 1)
+                        if expected is KeyError:
+                            self.assertEqual(error.exception.args, (next(item for item in ids if item.startswith('missing-')),))
+        with closing(self.catalog._connect()) as db:
+            db.execute('CREATE TEMP TABLE scope(id TEXT PRIMARY KEY)')
+            catalog._prepare_browse_scope(db, [other_id, self.lid, other_id])
+            self.assertEqual([row['id'] for row in db.execute('SELECT id FROM scope ORDER BY rowid')], [self.lid])
+
+    def test_browse_scope_preserves_string_subclass_bindings_and_error_precedence(self):
+        class Ref(str):
+            pass
+
+        sqlite3.register_adapter(Ref, lambda value: object() if value == 'invalid' else str(value))
+        class EqualRefs(str):
+            def __eq__(self, other):
+                return isinstance(other, EqualRefs)
+            def __hash__(self):
+                return 1
+
+        sqlite3.register_adapter(EqualRefs, str)
+        try:
+            self.assertEqual(self.catalog.search('', [Ref(self.lid), EqualRefs('missing')], 0), [])
+            self.assertEqual(self.catalog.search('', [EqualRefs(self.lid), EqualRefs('missing')], 1), [])
+            with self.assertRaises(KeyError) as missing:
+                self.catalog.search('', ['missing-first', Ref('invalid')], 1)
+            self.assertEqual(missing.exception.args, ('missing-first',))
+            with self.assertRaises(sqlite3.ProgrammingError):
+                self.catalog.search('', [Ref(self.lid), Ref('invalid'), 'missing-last'], 1)
+        finally:
+            sqlite3.adapters.pop((Ref, sqlite3.PrepareProtocol), None)
+            sqlite3.adapters.pop((EqualRefs, sqlite3.PrepareProtocol), None)
+        old_adapter = sqlite3.adapters.get((str, sqlite3.PrepareProtocol))
+        sqlite3.register_adapter(str, lambda value: 'mapped' if value == self.lid else value)
+        try:
+            with self.assertRaises(KeyError) as missing:
+                self.catalog.search('', [self.lid], 1)
+            self.assertEqual(missing.exception.args, (self.lid,))
+        finally:
+            if old_adapter is None:
+                sqlite3.adapters.pop((str, sqlite3.PrepareProtocol), None)
+            else:
+                sqlite3.register_adapter(str, old_adapter)
 
     def test_browse_rejects_root_swapped_after_first_candidate(self):
         other = self.base / 'second-root'
